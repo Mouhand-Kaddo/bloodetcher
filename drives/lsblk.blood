@@ -1,0 +1,180 @@
+namespace drives
+
+priv const LSBLK_COLUMNS: str = "PATH,SIZE,TYPE,TRAN,RM,RO,HOTPLUG,MODEL,VENDOR,SERIAL,MOUNTPOINTS,FSTYPE,UUID,LABEL"
+priv const SEQUENCE_COLUMN: str = "DISK-SEQ"
+priv const INTERNAL_BUSES: [str; 9] = ["sata", "ata", "nvme", "sas", "spi", "fc", "fcoe", "iscsi", "virtio"]
+
+@derive(std.Json)
+priv struct Listing { blockdevices: Vec<Device> }
+
+@derive(std.Json)
+priv struct Device {
+    path: Option<str>
+    size: Option<u64>
+    @std.Json(rename: "type") kind: Option<str>
+    tran: Option<str>
+    rm: Option<bool>
+    ro: Option<bool>
+    hotplug: Option<bool>
+    model: Option<str>
+    vendor: Option<str>
+    serial: Option<str>
+    mountpoints: Option<Vec<Option<str>>>
+    fstype: Option<str>
+    uuid: Option<str>
+    label: Option<str>
+    @std.Json(rename: "disk-seq") sequence: Option<u64>
+    children: Option<Vec<Device>>
+}
+
+priv struct Pool { uuid: str, mounts: Vec<str> }
+
+priv fn lsblk_args(with_sequence: bool) -> Vec<str> {
+    let columns: str = if with_sequence { "$LSBLK_COLUMNS,$SEQUENCE_COLUMN" } else { LSBLK_COLUMNS.clone() }
+    ["--json", "--bytes", "--tree=PATH", "--output", columns]
+}
+
+/// The whole disks in the text `lsblk` printed.
+priv fn parse_lsblk(text: str) -> Vec<etch.Drive> fails { Unavailable } {
+    let listing = std.json.decode<Listing>(text) catch {
+        std.json.Bad { .. } => fail Unavailable { message: "The list of drives could not be understood. Update util-linux and try again." }
+    }
+    for device in listing.blockdevices {
+        if must_have_parent(device.kind ?? "") {
+            fail Unavailable { message: "The list of drives is incomplete, so no drive is safe to pick. Update util-linux and try again." }
+        }
+    }
+    let pools: Vec<Pool> = []
+    collect_pools(listing.blockdevices, mut pools)
+    let boot_areas: Vec<str> = []
+    for device in listing.blockdevices {
+        let path = device.path ?? ""
+        if is_mmc(path) && path.contains("boot") { boot_areas.push(path.clone()) }
+    }
+    let found: Vec<etch.Drive> = []
+    for device in listing.blockdevices {
+        if is_pickable(device) { found.push(to_drive(device, pools, boot_areas)) }
+    }
+    found
+}
+
+priv fn must_have_parent(kind: str) -> bool {
+    kind == "part" || kind == "crypt" || kind == "lvm" || kind.starts_with("raid")
+}
+
+priv fn collect_pools(devices: [Device], mut pools: Vec<Pool>) {
+    for device in devices {
+        if pool_id(device) is .Some(uuid) {
+            let own: Vec<str> = []
+            add_mountpoints(device, mut own)
+            pools.push(Pool { uuid, mounts: own })
+        }
+        if device.children is .Some(children) { collect_pools(children, mut pools) }
+    }
+}
+
+priv fn pool_id(device: Device) -> Option<str> {
+    let fstype = device.fstype ?? ""
+    let uuid = device.uuid ?? ""
+    if (fstype == "btrfs" || fstype == "bcachefs") && uuid != "" { .Some(uuid.clone()) } else { .None }
+}
+
+priv fn is_pickable(device: Device) -> bool {
+    let path = device.path ?? ""
+    let is_disk = (device.kind ?? "") == "disk" && path.starts_with("/dev/")
+    let is_empty_slot = (device.size ?? 0) == 0 && !((device.rm ?? false) || (device.hotplug ?? false))
+    is_disk && !is_empty_slot && !is_internal_device(path)
+}
+
+priv fn is_internal_device(path: str) -> bool {
+    for prefix in ["/dev/zram", "/dev/ram", "/dev/loop", "/dev/sr", "/dev/mtdblock"] {
+        if path.starts_with(prefix) { return true }
+    }
+    is_mmc(path) && (path.contains("boot") || path.contains("rpmb") || path.contains("gp"))
+}
+
+/// Linux calls disks on hot-plug ports of these buses removable, although they sit inside the computer.
+priv fn is_internal_bus(transport: str) -> bool {
+    for bus in INTERNAL_BUSES { if transport == bus { return true } }
+    false
+}
+
+priv fn is_mmc(path: str) -> bool { path.starts_with("/dev/mmcblk") }
+
+priv fn to_drive(device: Device, pools: [Pool], boot_areas: [str]) -> etch.Drive {
+    let path = device.path ?? ""
+    let mounts: Vec<str> = []
+    gather_mounts(device, pools, mut mounts)
+    let volumes: Vec<str> = []
+    gather_volumes(device, mut volumes)
+    let is_card = is_mmc(path)
+    let is_soldered = boot_areas.any { area => area.starts_with("${path}boot") }
+    let transport = device.tran ?? (if is_card { "mmc" } else { "" })
+    let is_internal = is_internal_bus(transport)
+    let is_detachable = (device.hotplug ?? false) || transport == "usb" || transport == "mmc"
+    etch.Drive {
+        model: readable(device.model ?? "")
+        vendor: readable(device.vendor ?? "")
+        serial: (device.serial ?? "").clone()
+        size: device.size ?? 0
+        removable: !is_internal && ((device.rm ?? false) || (is_detachable && !is_soldered))
+        read_only: device.ro ?? false
+        system: holds_hidden_pool(device) || mounts.any { mount => !is_user_mount(mount) }
+        practice: false
+        mounts: mounts.filter { mount => mount.starts_with("/") }
+        transport: transport.clone()
+        sequence: device.sequence ?? 0
+        volumes
+        path: path.clone()
+    }
+}
+
+priv fn gather_mounts(device: Device, pools: [Pool], mut mounts: Vec<str>) {
+    add_mountpoints(device, mut mounts)
+    if pool_id(device) is .Some(uuid) {
+        for pool in pools {
+            if pool.uuid == uuid {
+                for mount in pool.mounts { add_once(mut mounts, mount) }
+            }
+        }
+    }
+    if device.children is .Some(children) {
+        for child in children { gather_mounts(child, pools, mut mounts) }
+    }
+}
+
+priv fn gather_volumes(device: Device, mut volumes: Vec<str>) {
+    let label = readable(device.label ?? "")
+    let kind = readable(device.fstype ?? "")
+    if !label.is_empty() { volumes.push(label) } else if !kind.is_empty() { volumes.push(kind) }
+    if device.children is .Some(children) {
+        for child in children { gather_volumes(child, mut volumes) }
+    }
+}
+
+priv fn add_mountpoints(device: Device, mut mounts: Vec<str>) {
+    if device.mountpoints is .Some(points) {
+        for point in points {
+            if point is .Some(mount) { add_once(mut mounts, mount) }
+        }
+    }
+}
+
+priv fn add_once(mut mounts: Vec<str>, mount: str) {
+    if mount != "" && !mounts.contains(mount) { mounts.push(mount.clone()) }
+}
+
+priv fn holds_hidden_pool(device: Device) -> bool {
+    if (device.fstype ?? "") == "zfs_member" { return true }
+    if device.children is .Some(children) { children.any { child => holds_hidden_pool(child) } } else { false }
+}
+
+priv fn is_user_mount(mount: str) -> bool {
+    is_at_or_under(mount, "/media") || is_at_or_under(mount, "/mnt") || is_at_or_under(mount, "/run/media")
+}
+
+priv fn is_at_or_under(path: str, dir: str) -> bool {
+    path == dir || std.path.is_under_in(flavor_of(dir), path, dir)
+}
+
+priv fn flavor_of(path: str) -> std.path.PathFlavor { if path.starts_with("/") { .Posix } else { .Windows } }

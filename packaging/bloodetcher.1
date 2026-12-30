@@ -1,0 +1,81 @@
+.TH BLOODETCHER 1 "@DATE@" "BloodEtcher @VERSION@" "User Commands"
+.SH NAME
+bloodetcher \- write operating system images to USB sticks and SD cards
+.SH SYNOPSIS
+.B bloodetcher
+.RI [ IMAGE ]
+.br
+.B bloodetcher
+.I COMMAND
+.RI [ OPTION ...]
+.SH DESCRIPTION
+Without a command, BloodEtcher opens its window, with
+.I IMAGE
+already chosen if one is given.
+With a command it works in the terminal.
+.PP
+.B Writing erases the whole drive.
+System drives cannot be picked. Every drive is compared with the image after it was written, unless
+.B \-\-no\-verify
+is given.
+.SH COMMANDS
+.TP
+.B drives
+List the drives, and say why a drive cannot be written.
+.TP
+.BI inspect " IMAGE"
+Describe an image. With
+.B \-\-checksums
+it also prints its checksums.
+.TP
+.BI plan " IMAGE " \-\-to " DRIVE"
+Show what would be erased, and print the id of the plan. Nothing is changed.
+.TP
+.BR write " [" \fIIMAGE\fR " " \-\-to " " \fIDRIVE\fR " " \-\-plan " " \fIID\fR ]
+Write the image. Without
+.B \-\-plan
+it only shows the plan. Without anything else it asks, step by step.
+.TP
+.BI format " " \-\-to " DRIVE"
+Empty a drive so that it is ready for files.
+.TP
+.BI save " FILE " \-\-from " DRIVE"
+Copy a whole drive into a new file.
+.TP
+.BI eject " DRIVE"
+Unmount a removable drive and power it down.
+.TP
+.B guide
+Print the guide for scripts and agents, with the JSON shapes and exit codes.
+.PP
+Each command explains its options with
+.BR \-\-help .
+.SH OPTIONS
+.TP
+.B \-\-help
+Show a summary.
+.TP
+.B \-\-version
+Show the version.
+.TP
+.BI \-\-practice " DIR"
+Write to the
+.I *.drive
+files in
+.IR DIR ,
+never to a real drive.
+.SH PERMISSIONS
+The window and the command run as you. Only the part that writes runs as administrator, started with
+.BR pkexec (1),
+.BR sudo (8)
+or doas.
+.SH EXAMPLES
+.nf
+bloodetcher ~/Downloads/some.iso
+bloodetcher plan some.iso \-\-to /dev/sdX
+bloodetcher write some.iso \-\-to /dev/sdX \-\-plan ID
+.fi
+.SH BUGS
+Report them at
+.UR https://github.com/Mouhand-Kaddo/bloodetcher/issues
+.UE .

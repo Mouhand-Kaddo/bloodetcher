@@ -1,0 +1,254 @@
+/// Help for each verb and the guide written for agents.
+namespace command
+
+priv const COMMON_HELP: str = """
+
+  --json           print only JSON on standard output
+  --practice DIR   use the *.drive files in DIR instead of real drives
+  --help           show this help
+"""
+
+priv const DRIVES_HELP: str = """
+bloodetcher drives [--all] [--image PATH]
+
+Lists the drives that are connected and says which can be written.
+
+  --all            include the drives this computer runs from
+  --image PATH     also check whether this image fits
+"""
+
+priv const INSPECT_HELP: str = """
+bloodetcher inspect IMAGE
+
+Describes an image file: how it is packed, its size and whether it looks bootable.
+
+  --checksums           print its MD5, SHA-1, SHA-256 and SHA-512 values
+  --checksum HEX        compare the file with this SHA-256 or SHA-512 value
+  --checksum-file FILE  compare it with its line in a file such as SHA256SUMS
+"""
+
+priv const PLAN_HELP: str = """
+bloodetcher plan IMAGE --to PATH [--to PATH ...]
+
+Shows exactly what would be erased and prints a plan id. Changes nothing.
+
+  --to PATH        a drive to erase; repeat it for more drives
+  --no-verify      do not check the drives after writing
+  --no-eject       leave the drives connected at the end
+  --checksum HEX        compare the image with this SHA-256 or SHA-512 value first
+  --checksum-file FILE  compare it with its line in a file such as SHA256SUMS
+"""
+
+priv const WRITE_HELP: str = """
+bloodetcher write [IMAGE]
+bloodetcher write IMAGE --to PATH [--to PATH ...] --plan ID
+
+At a terminal, the first form asks for everything that is missing and for a final yes.
+The second form never asks. It erases the drives and writes the image, if nothing
+changed since the plan was made.
+
+  --to PATH        a drive to erase; repeat it for more drives
+  --no-verify      do not check the drives after writing
+  --no-eject       leave the drives connected at the end
+  --plan ID        the id that plan printed; without it nothing is written
+  --allow-unusual  agree to a built-in or very large drive
+  --elevate HOW    auto, pkexec, sudo, doas or none; auto uses pkexec on a desktop, else sudo
+  --checksum HEX        compare the image with this SHA-256 or SHA-512 value first
+  --checksum-file FILE  compare it with its line in a file such as SHA256SUMS
+"""
+
+priv const WRITE_OPTIONS_HELP: str = """
+Options that change what is written. Leave one out and BloodEtcher picks what works.
+
+Any image:
+  --test TIMES        test the drives 1 to 4 times first; finds bad spots and fake sticks
+"""
+
+priv const KEEP_FILES_HELP: str = """
+A Linux .iso:
+  --keep-files SIZE   room where the live system keeps files, such as 8GB
+"""
+
+priv const RUN_WINDOWS_HELP: str = """
+  --run-from-stick    Windows runs from the stick itself instead of being installed
+"""
+
+priv const WINDOWS_OPTIONS_HELP: str = """
+  --computers WHICH   auto, uefi, bios or both; auto is both when the image can
+  --name TEXT         the name the drive shows
+  --file-system KIND  auto, fat32 or ntfs
+  --table KIND        auto, gpt or mbr; old BIOS computers cannot start from gpt
+  --cluster-size SIZE auto, 512, 1K, 2K, 4K, 8K, 16K, 32K, 64K or 128K
+  --short-name-only   no longer name or icon in Windows
+  --full-format       overwrite the whole drive first; much slower
+  --skip-checks       install without TPM, Secure Boot, enough memory or a listed processor
+  --no-online-account finish Windows Setup without a Microsoft account
+  --account NAME      make this local account
+  --language TAG      here for this computer's language, or one such as en-GB
+  --time-zone ZONE    here for this computer's time zone, or one such as Europe/London
+  --less-data         answer the privacy questions with the choice that sends the least
+  --no-encryption     Windows does not encrypt the drive by itself
+  --no-extras         leave out Copilot, Teams, Outlook and other extras
+"""
+
+priv const FORMAT_HELP: str = """
+bloodetcher format
+bloodetcher format --to PATH [--to PATH ...] --plan ID
+
+Erases drives and leaves them empty and ready for files. At a terminal, the first form
+asks which. The second never asks. Without --plan it prints the plan and changes nothing.
+
+  --to PATH        a drive to erase; repeat it for more drives
+  --no-eject       leave the drives connected at the end
+  --plan ID        the id from the plan; without it nothing is erased
+  --allow-unusual  agree to a built-in or very large drive
+  --elevate HOW    auto, pkexec, sudo, doas or none; auto uses pkexec on a desktop, else sudo
+
+Options that change what is written. Leave one out and BloodEtcher picks what works.
+
+  --name TEXT         the name the drive shows
+  --file-system KIND  auto, fat32, exfat, ntfs, udf, ext4 or refs
+  --table KIND        auto, gpt or mbr
+  --cluster-size SIZE auto, 512, 1K, 2K, 4K, 8K, 16K, 32K, 64K or 128K
+  --short-name-only   no longer name or icon in Windows
+  --full-format       overwrite the whole drive first; much slower
+  --test TIMES        test the drives 1 to 4 times first; finds bad spots and fake sticks
+"""
+
+priv const SAVE_HELP: str = """
+bloodetcher save
+bloodetcher save FILE --from PATH --plan ID
+
+Copies a whole drive into the new file FILE. The drive is only read. At a terminal, the
+first form asks for both. Without --plan it prints the plan and changes nothing.
+
+  --from PATH      the drive to save
+  --no-verify      do not compare the file with the drive afterwards
+  --no-eject       leave the drive connected at the end
+  --plan ID        the id from the plan; without it nothing is saved
+  --elevate HOW    auto, pkexec, sudo, doas or none; auto uses pkexec on a desktop, else sudo
+"""
+
+priv const EJECT_HELP: str = """
+bloodetcher eject PATH
+
+Unmounts a removable drive and powers it down.
+"""
+
+priv const GUIDE_HELP: str = """
+bloodetcher guide
+
+Prints the guide for agents: the safe workflow, the JSON shapes and the exit codes.
+"""
+
+priv const GUIDE: str = """
+BloodEtcher writes OS images to USB sticks and SD cards. Writing erases the whole drive.
+
+WORKFLOW
+1. bloodetcher drives --json --image IMAGE
+   Pick drives with "writable": true. Never guess: if several fit, ask the user.
+2. bloodetcher plan IMAGE --to /dev/sdX --json
+   Changes nothing. Returns what would be erased and a plan id.
+3. Show the user the plan: image, and the name, size, serial and path of every drive.
+   Wait for a clear yes. Everything on those drives will be lost.
+4. bloodetcher write IMAGE --to /dev/sdX --plan ID --json
+   Use the same image, drives and options as in the plan. If anything changed, it
+   writes nothing and exits 3 with a new plan. Go back to step 3.
+If the publisher gives a checksum, add --checksum sha256:HEX (or sha512:HEX) or
+--checksum-file SHA256SUMS to plan and write. It is checked before anything is erased.
+When "checksum_file_beside" names a file, ask the user whether to check against it.
+Always pass --json or --plan: write IMAGE alone, at a terminal, asks a person questions.
+Other tasks work the same way. Without --plan they change nothing, exit 3 and print the plan:
+  bloodetcher format --to /dev/sdX --json        erases drives and leaves one empty file system
+  bloodetcher save FILE --from /dev/sdX --json   copies a drive into a new file, only reads it
+Everything else is automatic and works for most people. Add an option only when the user asks
+for what it does; plan --help and format --help list them. A changed option changes the plan id.
+The user may have to type a password. pkexec opens a window on their desktop. sudo
+and doas ask only in a terminal; without one they exit 5 instead of waiting.
+To stop a write, send SIGINT or SIGTERM and wait for the result line.
+To try things safely, add --practice DIR, where DIR holds files named *.drive. DIR stands
+in for all drives, and no password is needed.
+
+JSON (standard output holds nothing else; messages for people go to standard error)
+drives   {"ok":true,"drives":[DRIVE],"hidden_system_drives":1}
+inspect  {"ok":true,"image":IMAGE,"checksum":CHECKSUM,"checksum_file_beside":null}
+         with --checksums also "checksums":{"md5":"","sha1":"","sha256":"","sha512":""}
+plan     {"ok":true,"plan":PLAN}
+eject    {"ok":true,"ejected":"/dev/sdb"}
+guide    {"ok":true,"text":"..."}, as does --help
+failure  {"ok":false,"error":{"code":"usage","message":"..."}}
+write, format, save
+         one object per line. The line with "ok" is the last one.
+  {"event":"progress","path":"/dev/sdb","stage":"writing","bytes":1,"total":2,"bytes_per_second":3}
+  {"ok":true,"event":"result","cancelled":false,"blake3":"...","seconds":42,
+   "drives":[RESULT],"warnings":["..."]}
+  A failed or cancelled result adds "error". A write that never began prints a failure.
+  Without a matching --plan, the failure also holds "plan":PLAN.
+
+DRIVE    path, name, model, vendor, serial, transport, size, removable, read_only, system,
+         mounts, writable, needs_allow_unusual, concerns [{code, blocks, message}]
+IMAGE    path, name, packing, packed_size, unpacked_size (null if unknown), bootable,
+         windows_install_stick, starts (which computers the stick starts, in one sentence;
+         null when that is not known)
+PLAN     id, task (write, format, save), image (null unless write), erases [DRIVE],
+         reads [DRIVE] (save), saves_to (save), options (the changed ones, in plain words),
+         layout, windows_setup, test_passes, verify, eject, practice, needs_allow_unusual,
+         checksum, checksum_file_beside (path or null)
+CHECKSUM algorithm, value, matches; null when none was given
+RESULT   path, name, outcome (done, failed, cancelled), message, blake3, seconds
+blake3 is the hash of the unpacked image. warnings, such as a drive that could not be
+ejected, do not change the exit code; pass them on to the user.
+When windows_install_stick is true, the drives get an install stick built from the image: unless
+options say otherwise one FAT32 partition for computers with UEFI and, when the image has files for them, old BIOS ones. unpacked_size is then
+the smallest drive that holds it, and blake3 is the hash of the stick up to its last file.
+Sizes are in bytes. total is 0 when the unpacked size is not known yet.
+stage    waiting, unpacking (only a packed Windows ISO), testing, writing, flushing, verifying, done, failed, cancelled
+concerns system, read_only, too_small, no_media, holds_image can never be overridden.
+         not_removable, very_large need --allow-unusual; ask the user about them first.
+errors   usage, image_unreadable, checksum_unreadable, checksum_mismatch,
+         drives_unavailable, drive_not_found, drive_unsafe, unusual_drive, file_refused, region_unknown,
+         plan_needed, plan_changed, permission_refused, writer_unavailable, writer_stopped,
+         unpack_failed, write_failed, drives_failed, eject_failed, terminal_unavailable, cancelled
+
+EXIT CODES
+0    ok
+1    failed: something could not be read, or some or all drives failed
+2    wrong usage, or options that do not go together
+3    plan needed or changed; nothing was written
+4    refused as unsafe, the new file already exists, or the checksum does not match; nothing was written
+5    permission refused; nothing was written
+130  cancelled
+"""
+
+priv fn write_options_help() -> str {
+    let parts: Vec<str> = [WRITE_OPTIONS_HELP]
+    if Topic.KeepFiles.is_offered() { parts.push(KEEP_FILES_HELP.clone()) }
+    parts.push("A Windows install image:")
+    if Topic.Use.is_offered() { parts.push(RUN_WINDOWS_HELP.clone()) }
+    parts.push(WINDOWS_OPTIONS_HELP.clone())
+    std.text.join(parts, "\n")
+}
+
+priv fn help_for(verb: Verb) -> str {
+    let about = match verb {
+        .Drives => DRIVES_HELP
+        .Inspect => INSPECT_HELP
+        .Plan => "$PLAN_HELP${write_options_help()}"
+        .Write => "$WRITE_HELP${write_options_help()}"
+        .Format => FORMAT_HELP
+        .Save => SAVE_HELP
+        .Eject => EJECT_HELP
+        .Guide => GUIDE_HELP
+    }
+    for_this_system("$about$COMMON_HELP")
+}
+
+/// The same text with the paths and password tools of the system it runs on.
+priv fn for_this_system(text: str) -> str {
+    if !(std.os.target() is .Windows) { return text.clone() }
+    text.replace("\"/dev/sdb\"", r#""\\\\.\\PhysicalDrive2""#).replace("/dev/sdX", r#"\\.\PhysicalDriveN"#)
+        .replace("auto, pkexec, sudo, doas or none; auto uses pkexec on a desktop, else sudo", "auto or none; auto lets Windows ask for administrator rights")
+        .replace("ntfs, udf, ext4 or refs", "ntfs or udf")
+        .replace("The user may have to type a password. pkexec opens a window on their desktop. sudo\nand doas ask only in a terminal; without one they exit 5 instead of waiting.", "Windows asks the user for administrator rights on their desktop, once per run. A drive\nletter such as E: also names a drive.")
+        .replace("To stop a write, send SIGINT or SIGTERM and wait", "To stop a write, send Ctrl+C or Ctrl+Break and wait")
+}

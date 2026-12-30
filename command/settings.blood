@@ -1,0 +1,542 @@
+/// Every option beside the image and the drives: what it is called, when it applies, and what it cannot go with.
+/// The window and the terminal both ask here, so they offer and refuse the same things in the same words.
+namespace command
+
+priv const KIB: u64 = 1024
+priv const MIB: u64 = 1_048_576
+pub const GB: u64 = 1_000_000_000
+priv const PLAIN_SECTOR: u64 = 512
+priv const TYPICAL_DRIVE: u64 = 64 * GB
+priv const FEWEST_FAT32_CLUSTERS: u64 = 65_525
+priv const TYPICAL_WRITE_SPEED: u64 = 30_000_000
+priv const TYPICAL_READ_SPEED: u64 = 100_000_000
+priv const FAT_FORBIDS: str = "\"*+,./:;<=>?[\\]|"
+priv const CLUSTERS: [u64; 10] = [0, 512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536, 131_072]
+priv const ROOMS: [u64; 7] = [0, 2 * GB, 4 * GB, 8 * GB, 16 * GB, 32 * GB, 64 * GB]
+
+/// What the writer still refuses, so the window, the terminal and the help leave it out. Take a topic off this list once the writer does it.
+priv const NOT_YET_OFFERED: Vec<Topic> = [.Use, .KeepFiles]
+
+/// All options as chosen. The default leaves everything automatic.
+@derive(std.Json, Eq, Show)
+pub struct Wishes {
+    pub layout: etch.Layout = etch.Layout {}
+    pub setup: etch.SetupAnswers = etch.SetupAnswers {}
+    pub surface_passes: u64 = 0
+}
+
+/// What the options are for. The drive sizes are of the smallest and largest one picked, or 0 before that.
+@derive(Eq, Show)
+pub struct Subject {
+    pub task: etch.Task
+    pub image: Option<etch.Image> = .None
+    pub smallest_drive: u64 = 0
+    pub largest_drive: u64 = 0
+}
+
+pub fn Subject.about(task: etch.Task, image: Option<etch.Image>, drives: [etch.Drive]) -> Subject {
+    let smallest: u64 = 0
+    let largest: u64 = 0
+    for drive in drives {
+        if smallest == 0 || drive.size < smallest { smallest = drive.size }
+        largest = std.num.max(largest, drive.size)
+    }
+    Subject { task, image: if task is .Write { image.clone() } else { .None }, smallest_drive: smallest, largest_drive: largest }
+}
+
+/// One option set to one value.
+@derive(Eq, Show)
+pub enum Setting {
+    Use(etch.WindowsUse)
+    Computers(etch.Firmware)
+    Table(etch.PartitionTable)
+    FileSystem(etch.FileSystem)
+    Cluster(u64)
+    Name(str)
+    LongName(bool)
+    FullFormat(bool)
+    KeepFiles(u64)
+    Test(u64)
+    Requirements(bool)
+    OnlineAccount(bool)
+    Account(str)
+    ThisRegion(Region)
+    Data(bool)
+    Encryption(bool)
+    Extras(bool)
+}
+
+/// One option, whatever its value.
+@derive(Copy, Eq, Show)
+pub enum Topic {
+    Use, Computers, Table, FileSystem, Cluster, Name, LongName, FullFormat, KeepFiles, Test
+    Requirements, OnlineAccount, Account, ThisRegion, Data, Encryption, Extras
+}
+
+pub fn Setting.topic(setting: Setting) -> Topic {
+    match setting {
+        .Use(_) => .Use
+        .Computers(_) => .Computers
+        .Table(_) => .Table
+        .FileSystem(_) => .FileSystem
+        .Cluster(_) => .Cluster
+        .Name(_) => .Name
+        .LongName(_) => .LongName
+        .FullFormat(_) => .FullFormat
+        .KeepFiles(_) => .KeepFiles
+        .Test(_) => .Test
+        .Requirements(_) => .Requirements
+        .OnlineAccount(_) => .OnlineAccount
+        .Account(_) => .Account
+        .ThisRegion(_) => .ThisRegion
+        .Data(_) => .Data
+        .Encryption(_) => .Encryption
+        .Extras(_) => .Extras
+    }
+}
+
+pub fn Topic.is_offered(topic: Topic) -> bool { !NOT_YET_OFFERED.contains(topic) }
+
+/// The options on offer that mean something for this image and task, the ones people ask for first.
+pub fn Subject.topics(subject: Subject, wishes: Wishes) -> Vec<Topic> { [topic for topic in fitting_topics(subject, wishes) if topic.is_offered()] }
+
+priv fn fitting_topics(subject: Subject, wishes: Wishes) -> Vec<Topic> {
+    match subject.task {
+        .Save => []
+        .Format => [.Name, .FileSystem, .Test, .Table, .Cluster, .LongName, .FullFormat]
+        .Write => {
+            let .Some(image) = subject.image else { return [] }
+            if !image.windows { return if may_keep_files(image) { [.KeepFiles, .Test] } else { [.Test] } }
+            let topics: Vec<Topic> = [.Use, .Computers, .Name, .Account, .OnlineAccount, .Requirements, .ThisRegion, .Data, .Encryption, .Extras, .Test, .FileSystem, .Table, .Cluster, .LongName, .FullFormat]
+            [topic for topic in topics if !(topic is .Requirements && wishes.layout.windows_use is .Portable)]
+        }
+    }
+}
+
+/// Whether a live Linux system could keep files beside this image. Only the writer knows for sure.
+priv fn may_keep_files(image: etch.Image) -> bool { image.bootable && std.text.ascii_lower_str(image.name).contains(".iso") }
+
+pub fn Wishes.get(wishes: Wishes, topic: Topic) -> Setting {
+    match topic {
+        .Use => .Use(wishes.layout.windows_use)
+        .Computers => .Computers(wishes.layout.firmware)
+        .Table => .Table(wishes.layout.table)
+        .FileSystem => .FileSystem(wishes.layout.file_system)
+        .Cluster => .Cluster(wishes.layout.cluster_bytes)
+        .Name => .Name(wishes.layout.label.clone())
+        .LongName => .LongName(wishes.layout.branded)
+        .FullFormat => .FullFormat(wishes.layout.full_format)
+        .KeepFiles => .KeepFiles(wishes.layout.persistence_bytes)
+        .Test => .Test(wishes.surface_passes)
+        .Requirements => .Requirements(wishes.setup.skips_requirements)
+        .OnlineAccount => .OnlineAccount(wishes.setup.skips_online_account)
+        .Account => .Account(wishes.setup.account_name.clone())
+        .ThisRegion => .ThisRegion(Region { locale: wishes.setup.locale.clone(), time_zone: wishes.setup.time_zone.clone() })
+        .Data => .Data(wishes.setup.declines_data_collection)
+        .Encryption => .Encryption(wishes.setup.skips_device_encryption)
+        .Extras => .Extras(wishes.setup.skips_extras)
+    }
+}
+
+pub fn Wishes.set(mut wishes: Wishes, setting: Setting) {
+    match setting {
+        .Use(use) => wishes.layout.windows_use = use
+        .Computers(firmware) => wishes.layout.firmware = firmware
+        .Table(table) => wishes.layout.table = table
+        .FileSystem(file_system) => wishes.layout.file_system = file_system
+        .Cluster(bytes) => wishes.layout.cluster_bytes = bytes
+        .Name(name) => wishes.layout.label = name.clone()
+        .LongName(on) => wishes.layout.branded = on
+        .FullFormat(on) => wishes.layout.full_format = on
+        .KeepFiles(bytes) => wishes.layout.persistence_bytes = bytes
+        .Test(passes) => wishes.surface_passes = passes
+        .Requirements(on) => wishes.setup.skips_requirements = on
+        .OnlineAccount(on) => wishes.setup.skips_online_account = on
+        .Account(name) => wishes.setup.account_name = name.clone()
+        .ThisRegion(own) => {
+            wishes.setup.locale = own.locale.clone()
+            wishes.setup.time_zone = own.time_zone.clone()
+        }
+        .Data(on) => wishes.setup.declines_data_collection = on
+        .Encryption(on) => wishes.setup.skips_device_encryption = on
+        .Extras(on) => wishes.setup.skips_extras = on
+    }
+}
+
+priv const ALL_TOPICS: [Topic; 17] = [
+    .Use, .Computers, .Name, .Account, .OnlineAccount, .Requirements, .ThisRegion, .Data, .Encryption, .Extras
+    .KeepFiles, .Test, .FileSystem, .Table, .Cluster, .LongName, .FullFormat
+]
+
+/// The options that are not automatic.
+pub fn Wishes.changed(wishes: Wishes) -> Vec<Setting> {
+    let untouched = Wishes {}
+    [wishes.get(topic) for topic in ALL_TOPICS if wishes.get(topic) != untouched.get(topic)]
+}
+
+/// The wishes that mean something for `subject`, with everything else automatic.
+pub fn Wishes.only_for(wishes: Wishes, subject: Subject) -> Wishes {
+    let kept = Wishes {}
+    let topics = subject.topics(wishes)
+    for setting in wishes.changed() { if topics.contains(setting.topic()) { kept.set(setting) } }
+    kept
+}
+
+/// Why these options cannot be carried out together, or empty.
+pub fn Wishes.problem(wishes: Wishes, subject: Subject) -> str {
+    for setting in wishes.changed() {
+        let why = why_not(setting, wishes, subject)
+        if !why.is_empty() { return why }
+    }
+    ""
+}
+
+/// The file system the drive gets, with Automatic worked out.
+priv fn file_system_for(wishes: Wishes, subject: Subject) -> etch.FileSystem {
+    if !(wishes.layout.file_system is .Automatic) { return wishes.layout.file_system }
+    if subject.task is .Format { return blank.automatic_file_system(subject.largest_drive, PLAIN_SECTOR) }
+    if wishes.layout.windows_use is .Portable { .Ntfs } else { .Fat32 }
+}
+
+pub fn file_system_name(file_system: etch.FileSystem) -> str {
+    match file_system {
+        .Automatic => "Automatic"
+        .Fat32 => "FAT32"
+        .ExFat => "exFAT"
+        .Ntfs => "NTFS"
+        .Udf => "UDF"
+        .Ext4 => "ext4"
+        .ReFs => "ReFS"
+    }
+}
+
+/// Why `setting` cannot be picked beside the other wishes, or empty when it can.
+pub fn why_not(setting: Setting, wishes: Wishes, subject: Subject) -> str {
+    let layout = wishes.layout
+    if subject.task is .Format && setting is .Table(_) | .FileSystem(_) | .Cluster(_) | .Name(_) { return why_not_blank(setting, layout, subject) }
+    match setting {
+        .Use(.Portable) => if layout.file_system is .Automatic | .Ntfs { "" } else { "Needs the file system NTFS or Automatic." }
+        .Computers(.Bios | .UefiAndBios) if subject.image is .Some(image) && image.starts_on is .Uefi => "This image has nothing for old BIOS computers."
+        .Computers(.Bios | .UefiAndBios) if layout.outgrows_mbr(subject.largest_drive) => "Old BIOS computers cannot start from NTFS on a drive over 2.2 TB."
+        .Computers(.Bios | .UefiAndBios) => if layout.table is .Gpt { "Needs the partition table MBR or Automatic." } else { "" }
+        .Table(table) => why_not_table(table, wishes, subject)
+        .FileSystem(file_system) => why_not_file_system(file_system, wishes, subject)
+        .Cluster(bytes) => why_not_cluster(bytes, file_system_for(wishes, subject), subject)
+        .Name(name) => why_not_name(name, file_system_for(wishes, subject))
+        .Account(name) => why_not_account(name)
+        .KeepFiles(bytes) => why_not_room(bytes, subject)
+        .Test(passes) => if passes > etch.MAX_SURFACE_PASSES { "A drive is tested at most ${etch.MAX_SURFACE_PASSES} times." } else { "" }
+        .Use(_) | .Computers(_) | .LongName(_) | .FullFormat(_) | .Requirements(_) | .OnlineAccount(_) | .ThisRegion(_) | .Data(_) | .Encryption(_) | .Extras(_) => ""
+    }
+}
+
+/// Asks the part that plans empty drives, so that nothing is offered here that the writer refuses.
+priv fn why_not_blank(setting: Setting, layout: etch.Layout, subject: Subject) -> str {
+    match setting {
+        .Table(table) => refusal_for(etch.Layout { table }, subject)
+        .Cluster(cluster_bytes) => refusal_for(etch.Layout { file_system: layout.file_system, cluster_bytes }, subject)
+        .Name(label) => refusal_for(etch.Layout { file_system: layout.file_system, label: label.clone(), branded: layout.branded }, subject)
+        .FileSystem(file_system) => {
+            if file_system is .Automatic { return "" }
+            let never = refusal_for(etch.Layout { file_system }, subject)
+            if !never.is_empty() { return never }
+            if !refusal_for(etch.Layout { file_system, cluster_bytes: layout.cluster_bytes }, subject).is_empty() {
+                return "This does not go with a cluster size of ${cluster_name(layout.cluster_bytes)}."
+            }
+            if refusal_for(etch.Layout { file_system, label: layout.label.clone(), branded: layout.branded }, subject).is_empty() { "" } else { "The chosen name of the drive does not fit." }
+        }
+        _ => ""
+    }
+}
+
+priv fn refusal_for(layout: etch.Layout, subject: Subject) -> str {
+    let sizes: Vec<u64> = if subject.largest_drive == 0 { [TYPICAL_DRIVE] } else { [subject.smallest_drive, subject.largest_drive] }
+    for size in sizes {
+        if size == 0 { continue }
+        if (try blank.shape_for(layout, size, PLAIN_SECTOR)) is .Err(refusal) { return refusal.message.clone() }
+    }
+    ""
+}
+
+priv fn why_not_table(table: etch.PartitionTable, wishes: Wishes, subject: Subject) -> str {
+    match table {
+        .Automatic => ""
+        .Gpt => if subject.task is .Write && wishes.layout.firmware is .Bios | .UefiAndBios { "Old BIOS computers cannot start from GPT." } else { "" }
+        .Mbr => if subject.largest_drive > etch.MBR_REACH { "MBR reaches only the first 2.2 TB of a drive." } else { "" }
+    }
+}
+
+priv fn why_not_file_system(file_system: etch.FileSystem, wishes: Wishes, subject: Subject) -> str {
+    if file_system is .Automatic { return "" }
+    if subject.task is .Write {
+        if wishes.layout.windows_use is .Portable && !(file_system is .Ntfs) { return "Windows runs only from NTFS." }
+        if !(file_system is .Fat32 | .Ntfs) { return "Windows Setup starts only from FAT32 or NTFS." }
+    }
+    if file_system is .Fat32 && subject.largest_drive > etch.MBR_REACH { return "FAT32 reaches only the first 2.2 TB of a drive." }
+    let cluster = why_not_cluster(wishes.layout.cluster_bytes, file_system, subject)
+    if !cluster.is_empty() { return "Does not go with ${cluster_name(wishes.layout.cluster_bytes)} clusters." }
+    if !why_not_name(wishes.layout.label, file_system).is_empty() && why_not_name(wishes.layout.label, .Ntfs).is_empty() {
+        return "The drive name does not fit."
+    }
+    ""
+}
+
+priv fn why_not_cluster(bytes: u64, file_system: etch.FileSystem, subject: Subject) -> str {
+    if bytes == 0 { return "" }
+    let name = file_system_name(file_system)
+    if !CLUSTERS.to_vec().contains(bytes) { return "Clusters can be 512 bytes, or 1, 2, 4, 8, 16, 32, 64 or 128 KB." }
+    let (least, most) = match file_system {
+        .Fat32 | .Ntfs => (512u64, 64 * KIB)
+        .ExFat | .Automatic => (512u64, 128 * KIB)
+        .Ext4 => (KIB, 4 * KIB)
+        .ReFs => (4 * KIB, 64 * KIB)
+        .Udf => return "UDF chooses its own cluster size."
+    }
+    if bytes < least || bytes > most { return "$name uses clusters from ${cluster_name(least)} to ${cluster_name(most)}." }
+    if file_system is .ReFs && bytes != least && bytes != most { return "ReFS uses clusters of 4 KB or 64 KB." }
+    if file_system is .Fat32 && subject.smallest_drive > 0 && subject.smallest_drive / bytes < FEWEST_FAT32_CLUSTERS {
+        return "The drive is too small for FAT32 with ${cluster_name(bytes)} clusters."
+    }
+    if file_system is .Fat32 && subject.largest_drive / bytes >= 268_435_445 { return "The drive is too large for FAT32 with ${cluster_name(bytes)} clusters." }
+    ""
+}
+
+priv fn has_hidden(text: str) -> bool { drives.readable("|$text|") != "|$text|" }
+
+priv fn has_any_of(text: str, forbidden: str) -> bool {
+    for c in text.chars() {
+        for banned in forbidden.chars() { if c == banned { return true } }
+    }
+    false
+}
+
+priv fn letters_in(text: str) -> u64 {
+    let found: u64 = 0
+    for c in text.chars() { found += if c > 0xffff { 2u64 } else { 1 } }
+    found
+}
+
+priv fn is_ascii(text: str) -> bool { std.bytes.of_str(text).all { b => b < 128 } }
+
+priv fn why_not_name(name: str, file_system: etch.FileSystem) -> str {
+    if name.is_empty() { return "" }
+    if name.trim().is_empty() { return "Type a name, or leave it empty." }
+    if has_hidden(name) { return "The name has hidden characters in it. Type it again by hand." }
+    let kind = file_system_name(file_system)
+    let most: u64 = match file_system {
+        .Fat32 | .ExFat => 11
+        .Ext4 => 16
+        .Automatic | .Ntfs | .ReFs | .Udf => 32
+    }
+    let length = if file_system is .Ext4 { name.len() } else { letters_in(name) }
+    if length > most { return "A name on $kind has at most $most letters." }
+    if file_system is .Fat32 && !is_ascii(name) { return "A name on FAT32 can only have the letters A to Z, digits, spaces and dashes." }
+    if (file_system is .Fat32 | .ExFat | .Automatic) && has_any_of(name, FAT_FORBIDS) { return "A name on $kind cannot have any of  $FAT_FORBIDS" }
+    ""
+}
+
+priv fn why_not_account(name: str) -> str {
+    match try setupanswers.check(etch.SetupAnswers { account_name: name.clone(), ..etch.SetupAnswers {} }) {
+        .Ok(_) => ""
+        .Err(refusal) => refusal.message.clone()
+    }
+}
+
+priv fn why_not_room(bytes: u64, subject: Subject) -> str {
+    let .Some(image) = subject.image else { return "" }
+    let needed = image.unpacked_size ?? image.packed_size
+    if bytes == 0 || subject.smallest_drive == 0 || subject.smallest_drive >= needed + bytes { return "" }
+    "The drive has only ${size_text(subject.smallest_drive.saturating_sub(needed))} left beside the image."
+}
+
+/// The values to choose from, the automatic one first. Empty for text and for plain yes or no.
+pub fn Topic.values(topic: Topic, wishes: Wishes, subject: Subject) -> Vec<Setting> {
+    match topic {
+        .Use => [.Use(.Install), .Use(.Portable)]
+        .Computers => {
+            let same = automatic_firmware(wishes, subject)
+            let kinds: Vec<etch.Firmware> = [.Automatic, .Uefi, .Bios, .UefiAndBios]
+            [Setting.Computers(kind) for kind in kinds if kind is .Automatic || kind == wishes.layout.firmware || kind != same]
+        }
+        .Table => [.Table(.Automatic), .Table(.Gpt), .Table(.Mbr)]
+        .FileSystem => {
+            let kinds: Vec<etch.FileSystem> = if subject.task is .Write { [.Automatic, .Fat32, .Ntfs] } else if std.os.target() is .Windows { [.Automatic, .Fat32, .ExFat, .Ntfs, .Udf] } else { [.Automatic, .Fat32, .ExFat, .Ntfs, .Udf, .Ext4, .ReFs] }
+            [Setting.FileSystem(kind) for kind in kinds]
+        }
+        .Cluster => {
+            let file_system = file_system_for(wishes, subject)
+            if subject.task is .Format {
+                let sizes: Vec<u64> = [0]
+                sizes.append_move(blank.cluster_sizes(file_system, if subject.largest_drive == 0 { TYPICAL_DRIVE } else { subject.largest_drive }, PLAIN_SECTOR))
+                if !sizes.contains(wishes.layout.cluster_bytes) { sizes.push(wishes.layout.cluster_bytes) }
+                return [Setting.Cluster(bytes) for bytes in sizes]
+            }
+            [Setting.Cluster(bytes) for bytes in CLUSTERS if bytes == wishes.layout.cluster_bytes || why_not_cluster(bytes, file_system, Subject { smallest_drive: 0, largest_drive: 0, ..subject.clone() }).is_empty()]
+        }
+        .KeepFiles => {
+            let sizes = ROOMS.to_vec()
+            if !sizes.contains(wishes.layout.persistence_bytes) { sizes.push(wishes.layout.persistence_bytes) }
+            [Setting.KeepFiles(bytes) for bytes in sizes]
+        }
+        .Test => [Setting.Test(passes) for passes in 0..etch.MAX_SURFACE_PASSES + 1]
+        .Name | .LongName | .FullFormat | .Requirements | .OnlineAccount | .Account | .ThisRegion | .Data | .Encryption | .Extras => []
+    }
+}
+
+pub fn cluster_name(bytes: u64) -> str {
+    if bytes == 0 { "Automatic" } else if bytes < KIB { "$bytes bytes" } else if bytes < MIB { "${bytes / KIB} KB" } else { "${bytes / MIB} MB" }
+}
+
+pub fn times(passes: u64) -> str {
+    match passes {
+        0 => "Off"
+        n => "$n×"
+    }
+}
+
+/// The value as a word or two.
+pub fn Setting.short(setting: Setting) -> str {
+    match setting {
+        .Use(.Install) => "Install Windows"
+        .Use(.Portable) => "Run Windows"
+        .Computers(.Automatic) | .Table(.Automatic) => "Automatic"
+        .Computers(.Uefi) => "UEFI"
+        .Computers(.Bios) => "Old BIOS"
+        .Computers(.UefiAndBios) => "Both"
+        .Table(.Gpt) => "GPT"
+        .Table(.Mbr) => "MBR"
+        .FileSystem(file_system) => file_system_name(file_system)
+        .Cluster(bytes) => cluster_name(bytes)
+        .Name(name) => if name.is_empty() { "Automatic" } else { name.clone() }
+        .Account(name) => if name.is_empty() { "None" } else { name.clone() }
+        .KeepFiles(bytes) => if bytes == 0 { "None" } else { size_text(bytes) }
+        .Test(passes) => times(passes)
+        .ThisRegion(own) => if !own.is_known() { "Off" } else { std.text.join([part.clone() for part in [own.locale.clone(), own.time_zone.clone()] if !part.is_empty()], ", ") }
+        .LongName(on) | .FullFormat(on) | .Requirements(on) | .OnlineAccount(on) | .Data(on) | .Encryption(on) | .Extras(on) => if on { "On" } else { "Off" }
+    }
+}
+
+pub fn Topic.title(topic: Topic) -> str {
+    match topic {
+        .Use => "Use the stick to"
+        .Computers => "Works on"
+        .Table => "Partition table"
+        .FileSystem => "File system"
+        .Cluster => "Cluster size"
+        .Name => "Drive name"
+        .LongName => "Long name and icon in Windows"
+        .FullFormat => "Overwrite whole drive (slow)"
+        .KeepFiles => "Room to keep files"
+        .Test => "Test drive first"
+        .Requirements => "Skip TPM and Secure Boot checks"
+        .OnlineAccount => "No Microsoft account"
+        .Account => "Local account"
+        .ThisRegion => "This computer's region and time zone"
+        .Data => "Send less data to Microsoft"
+        .Encryption => "No automatic BitLocker"
+        .Extras => "No Copilot, Teams or Outlook"
+    }
+}
+
+/// One sentence for the few options whose label leaves a question open, or empty.
+pub fn Topic.hint(topic: Topic, task: etch.Task) -> str {
+    match topic {
+        .Computers => "Computers from before about 2012 have old BIOS, newer ones have UEFI."
+        .KeepFiles => "Without it, a live Linux system forgets everything when it shuts down."
+        .Test => "Finds bad spots, and fake sticks that hold less than they claim."
+        .Use => "Run Windows starts it from the stick and installs nothing on the computer."
+        .FileSystem if task is .Format => "FAT32 works nearly everywhere but not with files over 4 GB, which exFAT can hold."
+        .Table => "Old BIOS computers and some devices need MBR."
+        .Cluster => "The least space a file takes up. Automatic suits nearly everyone."
+        .OnlineAccount => "Name a local account too. Without one, Windows for work or school still asks you to sign in while it is online."
+        .Account => "Windows signs in to it once without a password, then has you choose one."
+        .ThisRegion => "Sets the keyboard, formats and clock. Windows itself stays in the language of the image."
+        .FileSystem | .Requirements | .Name | .LongName | .FullFormat | .Data | .Encryption | .Extras => ""
+    }
+}
+
+/// Whether the option is one of the rarely needed ones about how the drive is laid out.
+pub fn Topic.is_advanced(topic: Topic, task: etch.Task) -> bool {
+    match topic {
+        .FileSystem => !(task is .Format)
+        .Table | .Cluster | .LongName | .FullFormat => true
+        .Use | .Computers | .Name | .KeepFiles | .Test | .Requirements | .OnlineAccount | .Account | .ThisRegion | .Data | .Encryption | .Extras => false
+    }
+}
+
+/// Which computers a stick starts when that is left automatic, or `.Automatic` when the image has to be unpacked to know.
+priv fn automatic_firmware(wishes: Wishes, subject: Subject) -> etch.Firmware {
+    let .Some(image) = subject.image else { return .Automatic }
+    etch.firmware_of(image, etch.Layout { firmware: .Automatic, ..wishes.layout.clone() }, subject.smallest_drive)
+}
+
+priv fn automatic_table(wishes: Wishes, subject: Subject) -> str {
+    let .Some(image) = subject.image else { return "" }
+    match etch.firmware_of(image, etch.Layout { table: .Automatic, ..wishes.layout.clone() }, subject.smallest_drive) {
+        .Automatic => ""
+        .Uefi => "GPT"
+        .Bios | .UefiAndBios => "MBR"
+    }
+}
+
+/// What a choice is called in a list. An automatic one says what it picks, when that is certain.
+pub fn Setting.choice(setting: Setting, wishes: Wishes, subject: Subject) -> str {
+    let automatic = Wishes { layout: etch.Layout { file_system: .Automatic, ..wishes.layout.clone() }, ..wishes.clone() }
+    let picks: str = match setting {
+        .Computers(.Automatic) => match automatic_firmware(wishes, subject) {
+            .Automatic => ""
+            .Uefi => "UEFI"
+            .Bios => "old BIOS"
+            .UefiAndBios => "both"
+        }
+        .Table(.Automatic) => if subject.task is .Write { automatic_table(wishes, subject) } else { "MBR" }
+        .FileSystem(.Automatic) => {
+            let is_mixed = subject.task is .Format && (subject.largest_drive == 0 || blank.automatic_file_system(subject.smallest_drive, PLAIN_SECTOR) != blank.automatic_file_system(subject.largest_drive, PLAIN_SECTOR))
+            if is_mixed { "" } else { file_system_name(file_system_for(automatic, subject)) }
+        }
+        _ => ""
+    }
+    if picks.is_empty() { setting.short() } else { "Automatic ($picks)" }
+}
+
+/// Seconds that testing the largest drive takes with a typical stick.
+pub fn test_seconds(passes: u64, bytes: u64) -> u64 { passes * (bytes / TYPICAL_WRITE_SPEED + bytes / TYPICAL_READ_SPEED) }
+
+priv fn roughly(seconds: u64) -> str {
+    let minutes = std.num.max((seconds + 30) / 60, 1)
+    if minutes < 90 { return if minutes == 1 { "1 minute" } else { "$minutes minutes" } }
+    let hours = (minutes + 30) / 60
+    "$hours hours"
+}
+
+/// "about 2 hours" for the chosen test, or empty while there is nothing to say.
+pub fn test_time(wishes: Wishes, subject: Subject) -> str {
+    if wishes.surface_passes == 0 || subject.largest_drive == 0 { return "" }
+    "about ${roughly(test_seconds(wishes.surface_passes, subject.largest_drive))}"
+}
+
+/// A changed option in a few plain words, such as "Works on old BIOS computers".
+pub fn Setting.words(setting: Setting) -> str {
+    match setting {
+        .Use(.Install) => "Installs Windows"
+        .Use(.Portable) => "Runs Windows from the stick"
+        .Computers(.Automatic) => "Works on new and old computers"
+        .Computers(.Uefi) => "Works only on UEFI computers"
+        .Computers(.Bios) => "Works on old BIOS computers"
+        .Computers(.UefiAndBios) => "Works on UEFI and old BIOS computers"
+        .Table(_) => "Partition table: ${setting.short()}"
+        .FileSystem(_) => "File system: ${setting.short()}"
+        .Cluster(_) => "Cluster size: ${setting.short()}"
+        .Name(name) => "Drive name: ${drives.readable(name)}"
+        .LongName(on) => if on { "Long name and icon in Windows" } else { "No long name or icon in Windows" }
+        .FullFormat(_) => "Whole drive overwritten first"
+        .KeepFiles(_) => "${setting.short()} to keep files"
+        .Test(passes) => "Drive tested ${times(passes)} first"
+        .Requirements(_) => "No TPM or Secure Boot checks"
+        .Account(name) => "Local account: ${drives.readable(name)}"
+        .ThisRegion(_) => "Region and time zone: ${setting.short()}"
+        .OnlineAccount(_) | .Data(_) | .Encryption(_) | .Extras(_) => setting.topic().title()
+    }
+}
+
+pub fn changed_text(count: u64) -> str { if count == 1 { "1 option changed" } else { "$count options changed" } }

@@ -1,0 +1,60 @@
+namespace source
+
+priv fn open_image(path: str, name: str) -> std.os.Fd needs { std.sys.Fs } fails { Unreadable } {
+    let found = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { e => fail unopenable(name, e.kind) }
+    refuse_unless_regular(found.kind, name)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { e => fail unopenable(name, e.kind) }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let opened = std.sys.Fs.stat_fd(fd) catch { e => fail unopenable(name, e.kind) }
+    refuse_unless_regular(opened.kind, name)?
+    fd
+}
+
+priv fn refuse_unless_regular(kind: std.sys.FileKind, name: str) fails { Unreadable } {
+    match kind {
+        .File => {}
+        .Dir => fail Unreadable { message: "$name is a folder. Pick an image file instead." }
+        .Symlink | .Other => fail Unreadable { message: "$name is a device or special file. Pick an image file instead." }
+    }
+}
+
+priv fn size_of(fd: std.os.Fd, name: str) -> u64 needs { std.sys.Fs } fails { Unreadable } {
+    let size = std.sys.Fs.size(fd) catch { e => fail read_failed(name, e.kind) }
+    if size == 0 { fail Unreadable { message: "$name is empty. Download it again or pick another image." } }
+    size
+}
+
+priv fn read_range(fd: std.os.Fd, at: u64, len: u64, name: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Unreadable } {
+    let bytes = std.bytes.Bytes.with_capacity(len)
+    let _ = read_into(fd, at, len, name, mut bytes)?
+    bytes
+}
+
+priv fn read_into(fd: std.os.Fd, at: u64, len: u64, name: str, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Unreadable } {
+    into.clear()
+    std.sys.Fs.read_at(fd, at, len, mut into) catch { e => fail read_failed(name, e.kind) }
+}
+
+/// Whether `len` bytes starting at `at` lie inside the first `size` bytes, for untrusted offsets.
+priv fn fits(at: u64, len: u64, size: u64) -> bool { at <= size && len <= size - at }
+
+priv fn unopenable(name: str, kind: std.sys.IoKind) -> Unreadable {
+    let message = match kind {
+        .NotFound | .NotDir => "$name was not found. It may have been moved or deleted."
+        .Denied | .NotPermitted => "You do not have permission to read $name. Change its permissions or copy it to your home folder."
+        _ => "$name could not be opened: ${kind.message()}."
+    }
+    Unreadable { message }
+}
+
+priv fn read_failed(name: str, kind: std.sys.IoKind) -> Unreadable {
+    Unreadable { message: "$name could not be read: ${kind.message()}. Copy it to another disk and try again." }
+}
+
+priv fn damaged(name: str) -> Unreadable {
+    Unreadable { message: "$name is damaged or incomplete. Download it again." }
+}
+
+priv fn changed(name: str) -> Unreadable {
+    Unreadable { message: "$name changed while it was in use. Pick it again." }
+}

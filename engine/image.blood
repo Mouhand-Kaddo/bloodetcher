@@ -1,0 +1,161 @@
+namespace engine
+
+priv const NO_IMAGE: str = "The image could not be found. Pick it again."
+priv const KEEP_OPEN_IN_CHILDREN: u64 = 0x5450
+priv const NO_IMAGE_HERE: str = "The image could not be found. If it is on a network drive, copy it to this computer first."
+priv const IMAGE_CHANGED: str = "The image changed while it was being prepared. Pick it again."
+priv const NOT_YOURS: str = "Your own account cannot read this image. Copy it to your home folder, make sure you own the copy, and try again."
+priv const STOPPED: str = "Stopped before the image was fully checked. Write the drive again."
+priv const OUT_OF_REACH: str = "Administrator tools cannot read images in this folder, such as a network share. Copy the image to this computer and try again."
+priv const BAD_CHECKSUM: str = "The checksum is not a SHA-256 or SHA-512 value. Copy it again."
+priv const WRONG_CHECKSUM: str = "The image does not match its checksum. Download it again."
+priv const NO_CHECKSUM_TOOL: str = "The checksum could not be checked. Install coreutils and try again."
+
+/// Keeps a file from being changed for as long as it is open. A loose one belongs to a file that its owner may still remove.
+pub linear struct Grip { fd: std.os.Fd, is_loose: bool }
+
+/// The image file, held open so that everything that reads it gets the very file that was checked.
+pub linear struct HeldImage {
+    described: etch.Image
+    fd: std.os.Fd
+    checksum: str
+    hashers: Vec<std.sys.ReadPipeChild>
+    pins: Vec<std.os.Fd>
+}
+
+/// `keep` may answer with a grip that protects the file for as long as it is open.
+priv fn hold_image(job: etch.Job, caller: Option<str>, keep: std.os.Fd -> Result<Option<Grip>, str>) -> HeldImage needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Refused } {
+    let is_vouched_for = is_held_by_own_front(job.image)
+    let readable: Option<Vec<std.sys.FileId>> = match caller {
+        .Some(who) => if is_vouched_for { .None } else { .Some(files_opened_by(who, job.image)?) }
+        .None => .None
+    }
+    let real_path = if source.is_held_open(job.image) { job.image.clone() } else { std.sys.Fs.resolve(job.image) catch { std.sys.IoError { kind, .. } => fail Refused { message: image_problem(kind) } } }
+    let fd = std.sys.Fs.open(real_path, .ReadNonBlock) catch { std.sys.IoError { kind, .. } => fail Refused { message: image_problem(kind) } }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let pins: Vec<std.os.Fd> = Vec.new_linear()
+    errdefer close_all(move pins)
+    let is_loose = false
+    match keep(fd) {
+        .Ok(.Some(grip)) => {
+            let Grip { fd: pinned, is_loose: is_removable } = move grip
+            pins.push_linear(move pinned)
+            is_loose = is_removable
+        }
+        .Ok(.None) => {}
+        .Err(message) => fail Refused { message }
+    }
+    let described = source.inspect(real_path) catch { source.Unreadable { message } => fail Refused { message } }
+    let is_as_picked = job.image_size == 0 || (described.packed_size == job.image_size && described.modified_ns == job.image_modified_ns)
+    let is_open_to_caller = readable.is_none() || (identity(fd) is .Some(id) && (readable ?? []).contains(id))
+    let is_read_by_path = !(described.windows && described.packing is .Raw && job.checksum.is_empty())
+    if is_loose && is_read_by_path { fail Refused { message: IMAGE_IN_USE } }
+    if !is_shared_with_tools(fd) { fail Refused { message: NO_IMAGE } }
+    if !is_as_picked || !is_open_to_caller || !is_unchanged(fd, described) { fail Refused { message: IMAGE_CHANGED } }
+    let hashers: Vec<std.sys.ReadPipeChild> = Vec.new_linear()
+    if checksum_words(job.checksum, held_path(fd, real_path)) is .Some(words) {
+        match try start_tool(words) {
+            .Ok(child) => hashers.push_linear(move child)
+            .Err(_) => {
+                Vec.drain_with(move hashers) { move child => child.abort() }
+                fail Refused { message: NO_CHECKSUM_TOOL }
+            }
+        }
+    }
+    HeldImage { described, fd: move fd, checksum: checksum_digits(job.checksum), hashers: move hashers, pins: move pins }
+}
+
+priv fn close_all(move fds: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    Vec.drain_with(move fds) { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn image_problem(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => if std.os.current_euid() == .Some(0) { OUT_OF_REACH } else { NOT_YOURS }
+        _ => if std.os.target() is .Windows { NO_IMAGE_HERE } else { NO_IMAGE }
+    }
+}
+
+priv fn identity(fd: std.os.Fd) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return .None }
+    stat.file_id()
+}
+
+priv fn is_unchanged(fd: std.os.Fd, described: etch.Image) -> bool needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat_fd(fd) else { return false }
+    stat.kind is .File && stat.len == described.packed_size && std.num.max(stat.modified.ns, 0).to_u64() == described.modified_ns
+}
+
+/// Lets the programs this one starts inherit the file. A recent xz may not open the files of another program.
+/// Windows needs nothing here: the pin lets every program open the image by its path.
+priv fn is_shared_with_tools(fd: std.os.Fd) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { return true }
+    let unused = std.os.SockValue { bytes: [0; 128] }
+    (try std.os.Libc.ioctl(fd.borrow().raw_fd(), KEEP_OPEN_IN_CHILDREN, mut unused)).is_ok()
+}
+
+/// Opening this path, here or in a program started from here, gives the held file, even when another
+/// file has taken its place on disk. On Windows the pin keeps any other file from taking the place of `real_path`.
+priv fn held_path(fd: std.os.Fd, real_path: str) -> str {
+    if std.os.target() is .Windows { return real_path.clone() }
+    "/proc/self/fd/${fd.borrow().raw_fd()}"
+}
+
+/// The image under a path that always opens the held file.
+pub fn HeldImage.as_open(held: HeldImage) -> etch.Image {
+    etch.Image { path: held_path(held.fd, held.described.path), ..held.described.clone() }
+}
+
+/// Fails unless the file is still the one that was checked and its checksum is the expected one.
+/// A job stopped before that is known fails too.
+pub fn HeldImage.confirm(mut held: HeldImage, desk: Desk) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let printed = std.bytes.Bytes.new()
+    let is_checked = !held.hashers.is_empty_linear()
+    Vec.drain_with(std.mem.replace(mut held.hashers, Vec.new_linear())) { move child =>
+        while !desk.is_stopped() {
+            match try child.read_within(mut printed, TICK_NS) {
+                .Ok(0) => break
+                .Ok(_) | .Err(std.sys.IoError { kind: .TimedOut, .. }) => {}
+                .Err(_) => break
+            }
+        }
+        child.abort()
+    }
+    if desk.is_stopped() { fail Refused { message: STOPPED } }
+    if is_checked && printed.is_empty() { fail Refused { message: NO_CHECKSUM_TOOL } }
+    if is_checked && !(printed.to_str() ?? "").starts_with("${held.checksum} ") { fail Refused { message: WRONG_CHECKSUM } }
+    if !is_unchanged(held.fd, held.described) { fail Refused { message: IMAGE_CHANGED } }
+}
+
+/// Closes the file and stops a checksum still running.
+pub fn HeldImage.release(move held: HeldImage) needs { std.sys.Fs, std.sys.Process } {
+    let HeldImage { fd, hashers, pins, .. } = move held
+    Vec.drain_with(move hashers) { move child => child.abort() }
+    close_all(move pins)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The command that prints the checksum of `path`, or nothing when none is wanted.
+priv fn checksum_words(checksum: str, path: str) -> Option<Vec<str>> needs { std.sys.Process } {
+    let algorithm = checksum[0..checksum.find(":") ?? 0].clone()
+    if algorithm.is_empty() { return .None }
+    if std.os.target() is .Windows {
+        let own_path = std.sys.Process.self_path() ?? ""
+        return .Some([own_path, DIGEST_OPTION.clone(), algorithm, path.clone()])
+    }
+    .Some(["/usr/bin/${algorithm}sum", "--", path.clone()])
+}
+
+priv fn checksum_digits(checksum: str) -> str { checksum.strip_prefix("sha256:") ?? checksum.strip_prefix("sha512:") ?? "" }
+
+priv fn is_usable_checksum(checksum: str) -> bool {
+    let digits = checksum_digits(checksum)
+    let wanted: u64 = if checksum.starts_with("sha256:") { 64 } else { 128 }
+    checksum.is_empty() || (digits.len() == wanted && std.bytes.of_str(digits).all { digit => (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f') })
+}
+
+priv fn start_tool(words: Vec<str>) -> std.sys.ReadPipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(word)) for word in words]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true }
+    std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), options)?
+}

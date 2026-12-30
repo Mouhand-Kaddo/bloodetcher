@@ -1,0 +1,826 @@
+namespace app
+
+priv const GIGABYTE: u64 = 1000000000
+
+priv fn stick(path: str, serial: str, size: u64) -> etch.Drive {
+    etch.Drive {
+        path: path.clone(), model: "Stick $serial", vendor: "", serial: serial.clone(), transport: "usb", size
+        removable: true, read_only: false, system: false, practice: false, mounts: []
+    }
+}
+
+priv fn an_image(size: u64) -> etch.Image {
+    etch.Image { path: "/tmp/a.img", name: "a.img", packing: .Raw, packed_size: size, unpacked_size: .Some(size), bootable: true, modified_ns: 7 }
+}
+
+priv fn two_sticks() -> Vec<etch.Drive> { [stick("/dev/sdx", "A", 8 * GIGABYTE), stick("/dev/sdy", "B", 16 * GIGABYTE)] }
+
+priv fn ready() -> State {
+    let s = State {}
+    update(mut s, .DrivesListed(two_sticks()))
+    update(mut s, .ImageChosen("/tmp/a.img"))
+    update(mut s, .ImageRead { path: "/tmp/a.img", image: an_image(4 * GIGABYTE) })
+    s.orders.clear()
+    s
+}
+
+priv fn pick_all(mut s: State) { for d in two_sticks() { update(mut s, .ToggleDrive(target_of(d))) } }
+
+priv fn hear(mut s: State, event: etch.Event) { update(mut s, .WriterSaid(std.json.encode(event))) }
+
+priv fn writing() -> State {
+    let s = ready()
+    pick_all(mut s)
+    update(mut s, .AskToWrite)
+    update(mut s, .ConfirmWrite)
+    s
+}
+
+test "nothing is ever picked by itself" {
+    assert ready().picked.is_empty()
+    assert !ready().can_ask()
+}
+
+test "picking toggles, and a refreshed list keeps the pick" {
+    let s = ready()
+    pick_all(mut s)
+    assert s.picked.len() == 2
+    update(mut s, .DrivesListed(two_sticks()))
+    assert s.picked.len() == 2
+    update(mut s, .ToggleDrive(target_of(two_sticks()[0])))
+    assert s.picked.len() == 1
+}
+
+test "a blocked drive cannot be picked" {
+    let locked = etch.Drive { read_only: true, ..stick("/dev/sdx", "A", 8 * GIGABYTE) }
+    let system = etch.Drive { system: true, ..stick("/dev/sdy", "B", 8 * GIGABYTE) }
+    let s = ready()
+    update(mut s, .DrivesListed([locked.clone(), system.clone()]))
+    update(mut s, .ToggleDrive(target_of(locked)))
+    update(mut s, .ToggleDrive(target_of(system)))
+    assert s.picked.is_empty()
+}
+
+test "a larger image unpicks a drive it does not fit on and says why" {
+    let s = ready()
+    pick_all(mut s)
+    update(mut s, .ImageChosen("/tmp/b.img"))
+    update(mut s, .ImageRead { path: "/tmp/b.img", image: an_image(12 * GIGABYTE) })
+    assert s.picked == [target_of(two_sticks()[1])]
+    assert s.notice.contains("too small")
+}
+
+test "a drive that vanishes, or is swapped at the same path, is unpicked" {
+    let s = ready()
+    pick_all(mut s)
+    update(mut s, .AskToWrite)
+    let swapped = stick("/dev/sdx", "OTHER", 8 * GIGABYTE)
+    update(mut s, .DrivesListed([swapped]))
+    assert s.picked.is_empty()
+    assert s.phase == .Choosing
+    assert !s.notice.is_empty()
+}
+
+test "another card in the same reader loses the tick" {
+    let s = ready()
+    let card = etch.Drive { sequence: 11, ..stick("/dev/sdx", "READER", 8 * GIGABYTE) }
+    update(mut s, .DrivesListed([card.clone()]))
+    update(mut s, .ToggleDrive(target_of(card)))
+    assert s.picked.len() == 1
+    update(mut s, .DrivesListed([etch.Drive { sequence: 12, ..card }]))
+    assert s.picked.is_empty()
+}
+
+test "an answer for an image nobody is waiting for is ignored" {
+    let s = ready()
+    update(mut s, .ImageRead { path: "/tmp/old.img", image: an_image(1) })
+    assert s.image == .Some(an_image(4 * GIGABYTE))
+}
+
+test "confirming sends one job with what was picked" {
+    let s = writing()
+    assert s.phase == .Writing
+    assert s.orders.len() == 1
+    let .Write(Assignment { job, .. }) = s.orders[0].clone() else { assert false; return }
+    assert job.targets == [target_of(d) for d in two_sticks()]
+    assert job.verify && job.eject
+    assert job.image_size == 4 * GIGABYTE && job.image_modified_ns == 7 && job.checksum.is_empty()
+    assert job.max_bytes_per_second == 0
+}
+
+test "only a packed Windows image is unpacked before the writer starts" {
+    for (packing, windows, is_unpacked) in [(etch.Packing.Raw, true, false), (.Gzip, true, true), (.Gzip, false, false)] {
+        let s = ready()
+        s.image = .Some(etch.Image { packing, windows, ..an_image(4 * GIGABYTE) })
+        pick_all(mut s)
+        update(mut s, .AskToWrite)
+        update(mut s, .ConfirmWrite)
+        let .Write(Assignment { packed, .. }) = s.orders[0].clone() else { assert false; return }
+        assert packed.is_some() == is_unpacked
+    }
+}
+
+test "while the image is unpacked nothing says that a password is asked for" {
+    let s = writing()
+    update(mut s, .WriterSaid(std.json.encode<etch.Event>(.Progress { target: 0, stage: .Unpacking, bytes: 5, total: 10, bytes_per_second: 1 })))
+    assert sentence(s) == "Unpacking the image."
+    update(mut s, .WriterSaid(std.json.encode<etch.Event>(.Progress { target: 0, stage: .Waiting, bytes: 0, total: 0, bytes_per_second: 0 })))
+    assert sentence(s) == (if std.os.target() is .Windows { "Waiting for your permission." } else { "Waiting for your password." })
+    update(mut s, .StopWriting)
+    update(mut s, .WriterEnded(.Killed))
+    assert s.phase == .Choosing
+}
+
+test "practice writes are slowed down and name their folder" {
+    let s = State { practice_dir: "/tmp/practice", ..ready() }
+    pick_all(mut s)
+    update(mut s, .AskToWrite)
+    update(mut s, .ConfirmWrite)
+    let .Write(Assignment { job, .. }) = s.orders[0].clone() else { assert false; return }
+    assert job.practice_dir == "/tmp/practice"
+    assert job.max_bytes_per_second == PRACTICE_BYTES_PER_SECOND
+}
+
+test "a very large removable drive needs an extra tick before it is erased" {
+    let large = stick("/dev/sdz", "C", 4000 * GIGABYTE)
+    let s = asking_about([large])
+    update(mut s, .ConfirmWrite)
+    assert s.phase == .Confirming
+    update(mut s, .ToggleChecked)
+    update(mut s, .ConfirmWrite)
+    assert s.phase == .Writing
+}
+
+priv fn built_in(path: str, serial: str) -> etch.Drive { etch.Drive { removable: false, transport: "nvme", ..stick(path, serial, 8 * GIGABYTE) } }
+
+priv fn asking_about(found: Vec<etch.Drive>) -> State {
+    let s = ready()
+    update(mut s, .DrivesListed(found.clone()))
+    for d in found { update(mut s, .ToggleDrive(target_of(d))) }
+    update(mut s, .AskToWrite)
+    s
+}
+
+test "a built-in drive is erased only after its own name is typed" {
+    let fixed = built_in("/dev/nvme1n1", "C")
+    let s = asking_about([fixed.clone(), stick("/dev/sdx", "A", 8 * GIGABYTE)])
+    for wrong in ["", "Stick", "Stick A", "Stick CC", "yes"] {
+        update(mut s, .NameTyped { target: target_of(fixed), text: wrong.clone() })
+        update(mut s, .ToggleChecked)
+        update(mut s, .ConfirmWrite)
+        assert s.phase == .Confirming && s.orders.is_empty()
+    }
+    update(mut s, .NameTyped { target: target_of(fixed), text: "  stick  C " })
+    update(mut s, .ConfirmWrite)
+    assert s.phase == .Writing
+}
+
+test "every built-in drive needs its own name, and going back forgets what was typed" {
+    let one = built_in("/dev/nvme1n1", "C")
+    let two = built_in("/dev/nvme2n1", "D")
+    let s = asking_about([one.clone(), two.clone()])
+    update(mut s, .NameTyped { target: target_of(one), text: "Stick C" })
+    assert !s.can_confirm()
+    update(mut s, .NameTyped { target: target_of(two), text: "Stick D" })
+    assert s.can_confirm()
+    update(mut s, .GoBack)
+    update(mut s, .AskToWrite)
+    assert !s.can_confirm()
+}
+
+test "a name that is missing, shared or hard to type is replaced by the path" {
+    let one = built_in("/dev/nvme1n1", "C")
+    let twin = etch.Drive { model: one.model.clone(), ..built_in("/dev/nvme2n1", "D") }
+    assert asking_about([one.clone()]).words_to_type(one) == "Stick C"
+    assert asking_about([one.clone(), twin]).words_to_type(one) == "/dev/nvme1n1"
+    for model in ["", "قرص داخلي", "\u{202e}"] {
+        let odd = etch.Drive { model: model.clone(), ..one.clone() }
+        assert asking_about([odd.clone()]).words_to_type(odd) == "/dev/nvme1n1"
+    }
+}
+
+test "built-in and system drives are tucked away and called what they are" {
+    let fixed = built_in("/dev/nvme1n1", "C")
+    let system = etch.Drive { system: true, ..built_in("/dev/nvme0n1", "S") }
+    let live_stick = etch.Drive { system: true, ..stick("/dev/sdx", "A", 8 * GIGABYTE) }
+    assert is_tucked_away(fixed) && is_tucked_away(system) && is_tucked_away(live_stick)
+    assert !is_tucked_away(stick("/dev/sdy", "B", 8 * GIGABYTE))
+    assert tucked_label([system.clone()], false) == "Show 1 system drive"
+    assert tucked_label([system.clone(), fixed.clone()], false) == "Show 2 built-in drives"
+    assert tucked_label([fixed.clone(), live_stick], false) == "Show 2 built-in and system drives"
+    assert tucked_label([fixed], true) == "Hide built-in drives"
+}
+
+test "without a window the terminal says why in one line and what works" {
+    for desktop in [true, false] {
+        assert no_window_text(desktop).contains("bloodetcher write")
+        assert !no_window_text(desktop).contains("\n")
+    }
+}
+
+test "progress, one failure and the end land in the right rows" {
+    let s = writing()
+    hear(mut s, .Progress { target: 0, stage: .Writing, bytes: 1, total: 4, bytes_per_second: 1 })
+    assert s.lanes[0].written_share == 0.25
+    hear(mut s, .TargetFailed { target: 1, message: "The drive was unplugged." })
+    hear(mut s, .Progress { target: 1, stage: .Writing, bytes: 2, total: 4, bytes_per_second: 1 })
+    hear(mut s, .Progress { target: 0, stage: .Done, bytes: 4, total: 4, bytes_per_second: 0 })
+    hear(mut s, .Finished { succeeded: 1, failed: 1, digest: "abc", seconds: 61, cancelled: false })
+    assert s.phase == .Finished
+    assert s.lanes[0].stage == .Done && s.lanes[1].stage == .Failed
+    assert s.lanes[1].message == "The drive was unplugged."
+    update(mut s, .WriterNoted("Red Stick could not be ejected."))
+    update(mut s, .WriterEnded(.Exited(1)))
+    update(mut s, .DrivesListed([]))
+    assert s.lanes.len() == 2 && s.lanes[0].stage == .Done
+    assert s.eject_note == "Red Stick could not be ejected."
+    assert sentence(s) == "1 of 2 drives written. 1 failed."
+}
+
+test "a stopped drive that could not be cleared is not called safe" {
+    let s = writing()
+    hear(mut s, .Finished { succeeded: 0, failed: 0, digest: "", seconds: 1, cancelled: true })
+    update(mut s, .WriterNoted("/dev/sdz: Do not use this drive."))
+    assert s.eject_note == "/dev/sdz: Do not use this drive."
+}
+
+test "garbage and out of range rows change nothing" {
+    let s = writing()
+    let before = s.clone()
+    update(mut s, .WriterSaid("{\"Progress\":"))
+    update(mut s, .WriterSaid("\u{0} not json <script>"))
+    assert s == before
+    hear(mut s, .Progress { target: 99, stage: .Writing, bytes: 1, total: 4, bytes_per_second: 1 })
+    assert s.lanes == before.lanes
+}
+
+test "closing the password prompt goes back with nothing written" {
+    let s = writing()
+    update(mut s, .WriterEnded(.Exited(126)))
+    assert s.phase == .Choosing
+    assert s.picked.len() == 2
+    assert s.notice.contains("Nothing was written")
+}
+
+test "a writer that dies midway fails every unfinished drive" {
+    let s = writing()
+    hear(mut s, .Progress { target: 0, stage: .Done, bytes: 4, total: 4, bytes_per_second: 0 })
+    hear(mut s, .Progress { target: 1, stage: .Writing, bytes: 1, total: 4, bytes_per_second: 1 })
+    update(mut s, .WriterEnded(.Killed))
+    assert s.phase == .Finished
+    assert s.lanes[0].stage == .Done && s.lanes[1].stage == .Failed
+}
+
+test "a job that fails as a whole fails every unfinished drive with its message" {
+    let s = writing()
+    hear(mut s, .Progress { target: 0, stage: .Failed, bytes: 0, total: 0, bytes_per_second: 0 })
+    hear(mut s, .JobFailed { message: "The image could not be read." })
+    hear(mut s, .Finished { succeeded: 0, failed: 2, digest: "", seconds: 0, cancelled: false })
+    assert s.phase == .Finished
+    for l in s.lanes { assert l.stage == .Failed && l.message == "The image could not be read." }
+    update(mut s, .WindowClosing)
+    assert !s.quit
+    update(mut s, .WriterEnded(.Exited(1)))
+    assert s.quit
+}
+
+test "stopping orders it once and marks unfinished drives" {
+    let s = writing()
+    s.orders.clear()
+    update(mut s, .StopWriting)
+    update(mut s, .StopWriting)
+    assert s.orders == [Order.StopWriter]
+    hear(mut s, .Progress { target: 0, stage: .Cancelled, bytes: 1, total: 4, bytes_per_second: 0 })
+    hear(mut s, .Finished { succeeded: 0, failed: 0, digest: "", seconds: 3, cancelled: true })
+    assert s.count_lanes(.Cancelled) == 2
+    for l in s.lanes { assert l.message.contains("Stopped") }
+    assert sentence(s).contains("Do not unplug")
+    update(mut s, .WriteAgain)
+    assert s.phase == .Finished
+    update(mut s, .WriterEnded(.Exited(1)))
+    assert sentence(s) == "Stopped. 0 of 2 drives finished."
+}
+
+test "a stop while a verified drive is ejected still calls it done" {
+    let s = writing()
+    hear(mut s, .Progress { target: 0, stage: .Done, bytes: 4, total: 4, bytes_per_second: 0 })
+    hear(mut s, .Progress { target: 1, stage: .Verifying, bytes: 4, total: 4, bytes_per_second: 1 })
+    update(mut s, .StopWriting)
+    hear(mut s, .Finished { succeeded: 2, failed: 0, digest: "", seconds: 3, cancelled: false })
+    assert s.count_lanes(.Done) == 2
+}
+
+test "closing while writing asks first and waits for the writer to end" {
+    let s = writing()
+    hear(mut s, .Progress { target: 0, stage: .Writing, bytes: 1, total: 4, bytes_per_second: 1 })
+    update(mut s, .WindowClosing)
+    assert s.asking_to_close && !s.quit
+    update(mut s, .GoBack)
+    assert !s.asking_to_close
+    update(mut s, .WindowClosing)
+    update(mut s, .StopAndClose)
+    assert !s.quit
+    assert s.orders[1] == .StopWriter
+    update(mut s, .WriterEnded(.Exited(0)))
+    assert s.quit
+}
+
+test "closing when idle just closes" {
+    let s = ready()
+    update(mut s, .WindowClosing)
+    assert s.quit
+}
+
+test "sizes, times and pasted paths read as people write them" {
+    assert size_text(999) == "999 bytes"
+    assert size_text(30752000000) == "30.8 GB"
+    assert size_text(999960000) == "1 GB"
+    assert size_text(2000365289472) == "2 TB"
+    assert left_text(0, 100, 10) == "11 s left"
+    assert duration_text(312) == "5 min 12 s"
+    assert clean_path("  '/tmp/a b.img' ") == "/tmp/a b.img"
+    assert clean_path("${FILE_LINK}/tmp/a%20b.img") == "/tmp/a b.img"
+}
+
+test "a long name keeps its extension when it is folded" {
+    let lines = fold(plain(hostile_name()), 18, 3, .Middle)
+    assert lines.len() <= 3
+    assert std.text.join(lines, "").ends_with(".img.xz")
+    for l in lines { assert l.str_width() <= 18 }
+}
+
+test "hidden characters and emoji cannot disguise a name" {
+    assert plain("a\u{202e}b\u{0007}\u{1F9DB}\u{200D}\u{2642}\u{FE0F}") == "ab◆"
+    assert drive_name(etch.Drive { model: "\u{202e}", ..stick("/dev/sdx", "A", 1) }) == "Unnamed drive"
+}
+
+test "the command line is read strictly" {
+    assert parse_args(["--practice", "/p", "x.img"]) == Ask.Window { practice_dir: "/p", image: "x.img" }
+    assert parse_args(["--help"]) == Ask.Help
+    assert parse_args(["--version"]) == Ask.Version
+    assert parse_args(["--writer"]) == Ask.Writer
+    assert parse_args(["--bogus"]) is .Wrong(_)
+    assert parse_args(["--practice"]) is .Wrong(_)
+    assert parse_args(["a", "b"]) is .Wrong(_)
+    assert parse_args(["--headless-render", "writing", "o.png", "720x480"]) == Ask.Render { scene: "writing", out: "o.png", w: 720, h: 480 }
+    assert parse_args(["--headless-render", "nope", "o.png"]) is .Wrong(_)
+}
+
+priv fn apply(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg)
+    move cmds
+}
+
+test "every sample state draws at every size" {
+    for name in SCENES {
+        for size in [(480.0f32, 640.0f32), (720.0f32, 480.0f32), (960.0f32, 620.0f32), (1600.0f32, 1000.0f32)] {
+            let s = scene(name) ?? State {}
+            let w = ui.Scene.open<Msg>(256, size.0, size.1)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert sh.quads > 0
+        }
+    }
+}
+
+test "the keyboard picks a drive, opens the picker and backs out" {
+    let s = scene("image") ?? State {}
+    let w = ui.Scene.open<Msg>(256, 960.0, 620.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let presses: u64 = 0
+    while s.picked.is_empty() && presses < 16 {
+        w.input_with(mut s, .Key { key: ui.KeyIn.Tab }, draw, apply)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        presses += 1
+        if presses >= 11 { w.input_with(mut s, .Key { key: ui.KeyIn.Space }, draw, apply) }
+    }
+    assert s.picked.len() == 1
+    update(mut s, .AskToWrite)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, apply)
+    assert s.phase == .Choosing
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 111 }, mods: ui.Mods { cmd: true } }, draw, apply)
+    assert s.picker_open
+}
+
+test "a real child process is heard line by line, and its exit is noticed" {
+    provide { std.sys.Host } {
+        let news = std.sync.Channel.unbounded<Msg>()
+        let stops = std.sync.Channel.unbounded<bool>()
+        let is_windows = std.os.target() is .Windows
+        let echo = std.sys.command(if is_windows { "cmd" } else { "head" })
+        echo.args = if is_windows { ["/d", "/v:on", "/c", "set /p said=& echo {!said!}"] } else { ["-n", "1"] }
+        let echoed: str = if is_windows { "{hello}\r" } else { "hello" }
+        let copy = std.sys.command(if is_windows { "findstr" } else { "cat" })
+        if is_windows { copy.args = ["^"] }
+        assert attend_writer(echo, "hello", stops, news) == .Exited(0)
+        assert news.try_recv() == .Ok(Msg.WriterSaid(echoed))
+        let _ = stops.try_send(true)
+        assert attend_writer(copy, "job", stops, news) == .Exited(0)
+        assert attend_writer(std.sys.command("no-such-program"), "job", stops, news) == .NotStarted
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move stops)
+    }
+}
+
+priv fn windows_ready() -> State {
+    let s = ready()
+    s.image = .Some(etch.Image { windows: true, ..an_image(4 * GIGABYTE) })
+    pick_all(mut s)
+    s
+}
+
+test "options stay automatic until changed, are listed in the job, and reset at once" {
+    let s = windows_ready()
+    assert s.wishes().changed().is_empty() && s.can_ask()
+    update(mut s, .Show(.Options))
+    update(mut s, .SetOption(.Computers(.UefiAndBios)))
+    update(mut s, .SetOption(.Table(.Gpt)))
+    assert s.wishes().changed() == [command.Setting.Computers(.UefiAndBios)]
+    update(mut s, .SetOption(.Account("a/b")))
+    assert !s.can_ask() && s.option_problem().contains("account name")
+    update(mut s, .SetOption(.Account("sam")))
+    update(mut s, .AskToWrite)
+    update(mut s, .SetOption(.Test(4)))
+    update(mut s, .ConfirmWrite)
+    assert s.orders[0] is .Write(Assignment { job, .. }) && job.layout.firmware == .UefiAndBios && job.setup.account_name == "sam" && job.surface_passes == 0
+    let other = windows_ready()
+    update(mut other, .SetOption(.Test(2)))
+    update(mut other, .ResetOptions)
+    assert other.wishes() == command.Wishes {}
+}
+
+test "options for Windows do not reach a job for another image" {
+    let s = windows_ready()
+    update(mut s, .SetOption(.Account("sam")))
+    s.image = .Some(an_image(4 * GIGABYTE))
+    assert s.wishes() == command.Wishes {}
+}
+
+test "a drive picked to be saved is not picked when the task changes to erasing" {
+    let s = ready()
+    update(mut s, .PickTask(.Save))
+    pick_all(mut s)
+    assert s.picked.len() == 1
+    update(mut s, .PickTask(.Format))
+    assert s.picked.is_empty()
+    s.orders = []
+    pick_all(mut s)
+    update(mut s, .AskToWrite)
+    update(mut s, .ConfirmWrite)
+    assert s.orders[0] is .Write(Assignment { job, .. }) && job.task == .Format && job.image == "" && job.targets.len() == 2
+}
+
+test "saving needs a new file, asks nothing about erasing, and accepts a locked drive" {
+    let s = ready()
+    update(mut s, .PickTask(.Save))
+    update(mut s, .DrivesListed([etch.Drive { read_only: true, ..stick("/dev/sdx", "A", 8 * GIGABYTE) }]))
+    update(mut s, .ToggleDrive(target_of(s.drives[0])))
+    assert s.picked.len() == 1 && !s.can_ask()
+    update(mut s, .PlaceTyped("/tmp/a.img"))
+    update(mut s, .PlaceTyped("/tmp/ab.img"))
+    update(mut s, .PlaceChecked { typed: "/tmp/a.img", answer: .Ok("/tmp/a.img") })
+    assert !s.can_ask()
+    update(mut s, .PlaceChecked { typed: "/tmp/ab.img", answer: .Err("This file is already there.") })
+    assert !s.can_ask() && !s.place_error.is_empty()
+    update(mut s, .PlaceChecked { typed: "/tmp/ab.img", answer: .Ok("/tmp/ab.img") })
+    s.orders.clear()
+    update(mut s, .AskToWrite)
+    assert s.phase == .Writing && s.orders[0] is .Write(Assignment { job, .. }) && job.task == .Save && job.image == "/tmp/ab.img"
+    for name in ["save", "saving", "saved"] {
+        let words = std.text.ascii_lower_str(sentence(scene(name) ?? State {}))
+        assert !words.contains("erase") && !words.contains("written")
+    }
+    update(mut s, .WriterEnded(.Exited(126)))
+    assert s.phase == .Choosing && s.notice.contains("Nothing was saved") && s.orders[s.orders.len() - 1] == .CheckPlace("/tmp/ab.img")
+}
+
+test "checksums are worked out once, and only for the image that is open" {
+    let s = ready()
+    update(mut s, .Show(.Checksums))
+    update(mut s, .Show(.Drives))
+    update(mut s, .Show(.Checksums))
+    assert s.orders == [Order.WorkOutChecksums("/tmp/a.img")]
+    update(mut s, .ChecksumsReading { path: "/tmp/old.img", bytes: 9 })
+    assert s.checksums_bytes == 0
+    update(mut s, .ChecksumsReading { path: "/tmp/a.img", bytes: 7 })
+    assert s.checksums_bytes == 7
+    update(mut s, .ChecksumsRead { path: "/tmp/old.img", checksums: sample_checksums() })
+    assert s.checksums.is_none()
+    update(mut s, .ChecksumsRead { path: "/tmp/a.img", checksums: sample_checksums() })
+    assert s.checksums.is_some() && !checksum_verdict(s).is_wrong
+    update(mut s, .ChecksumPasted("nonsense <b>"))
+    assert checksum_verdict(s).is_wrong
+    update(mut s, .ChecksumPasted(sample_checksums().sha1))
+    assert checksum_verdict(s).is_right
+}
+
+priv fn with_checksum(typed: str) -> State {
+    let s = ready()
+    pick_all(mut s)
+    update(mut s, .Show(.Checksums))
+    update(mut s, .ChecksumPasted(typed.clone()))
+    s
+}
+
+priv fn read_all(mut s: State) { update(mut s, .ChecksumsRead { path: "/tmp/a.img", checksums: sample_checksums() }) }
+
+priv fn try_to_write(mut s: State) -> Option<etch.Job> {
+    s.orders = []
+    update(mut s, .AskToWrite)
+    update(mut s, .ConfirmWrite)
+    for order in s.orders { if order is .Write(Assignment { job, .. }) { return .Some(job.clone()) } }
+    .None
+}
+
+test "an image is written only when it matches the pasted checksum, or that is cleared" {
+    let other = "0000${sample_checksums().sha256[4..64]}"
+    for typed in [other.clone(), "sha256:$other", "nonsense <b>", sample_checksums().sha256[0..63].clone(), "\u{200b}"] {
+        let s = with_checksum(typed)
+        assert !s.can_ask() && try_to_write(mut s).is_none() && s.phase == .Choosing
+        read_all(mut s)
+        assert !s.can_ask() && try_to_write(mut s).is_none() && s.phase == .Choosing
+        update(mut s, .Show(.Drives))
+        assert try_to_write(mut s).is_none() && !held_back_words(s).0.is_empty() && !held_back_words(s).1.is_empty()
+        update(mut s, .ClearChecksum)
+        assert try_to_write(mut s) is .Some(job) && job.checksum.is_empty()
+    }
+}
+
+test "writing waits while the image is still read for its checksum, and the writer compares it again" {
+    let all = sample_checksums()
+    for (typed, handed) in [(all.md5.clone(), "sha256:${all.sha256}"), (all.sha1.clone(), "sha256:${all.sha256}"), ("${all.sha256}  a.img", "sha256:${all.sha256}"), (all.sha512.clone(), "sha512:${all.sha512}")] {
+        let s = with_checksum(typed)
+        update(mut s, .ChecksumsReading { path: "/tmp/a.img", bytes: 7 })
+        assert try_to_write(mut s).is_none()
+        read_all(mut s)
+        assert try_to_write(mut s) is .Some(job) && job.checksum == handed
+    }
+}
+
+test "a checksum that could not be compared holds the image back" {
+    let s = with_checksum(sample_checksums().sha256)
+    update(mut s, .ChecksumsFailed { path: "/tmp/a.img", message: "Unreadable." })
+    assert try_to_write(mut s).is_none() && s.comparison() == .Unreadable("Unreadable.")
+}
+
+test "a question already open does not get past a checksum" {
+    let s = ready()
+    pick_all(mut s)
+    update(mut s, .AskToWrite)
+    update(mut s, .ChecksumPasted("nope"))
+    assert s.pasted_checksum.is_empty()
+    s.pasted_checksum = "nope"
+    s.orders = []
+    update(mut s, .ConfirmWrite)
+    assert s.orders.is_empty()
+}
+
+test "a new image forgets the checksum, and a late answer about the old one is not believed" {
+    let s = with_checksum(sample_checksums().sha256)
+    update(mut s, .ImageChosen("/tmp/a.img"))
+    update(mut s, .ChecksumPasted("typed for the old image"))
+    assert s.pasted_checksum == sample_checksums().sha256
+    update(mut s, .ImageRead { path: "/tmp/a.img", image: an_image(4 * GIGABYTE) })
+    read_all(mut s)
+    assert s.pasted_checksum.is_empty() && s.checksums.is_none() && s.can_ask()
+}
+
+test "a checksum pasted beside its field counts, and a file pasted there is still a file" {
+    let s = with_checksum("")
+    update(mut s, .ParcelArrived(Parcel { text: "0000\n", is_pasted: true }))
+    assert s.pasted_checksum == "0000" && !s.can_ask() && s.notice.is_empty()
+    update(mut s, .ParcelArrived(Parcel { text: std.text.join(["ab" for _ in 0..100_000], ""), is_pasted: true }))
+    assert s.pasted_checksum.len() < 5000 && !s.can_ask()
+    update(mut s, .ParcelArrived(Parcel { text: "/tmp/b.iso", is_pasted: true }))
+    assert s.reading == "/tmp/b.iso"
+}
+
+test "a checksum holds back only writing" {
+    let s = with_checksum("nope")
+    update(mut s, .Show(.Drives))
+    update(mut s, .PickTask(.Format))
+    pick_all(mut s)
+    assert try_to_write(mut s) is .Some(job) && job.checksum.is_empty()
+}
+
+test "a suggested file name is only a name" {
+    assert file_name_for("a/../b") == "a-..-b.img"
+}
+
+test "the crew checks a place and works out checksums in the background" {
+    provide { std.sys.Host, std.sys.Threads.Live, SharedFiles } {
+        let dir = std.r#test.TempDir.with_prefix("crew")?
+        defer dir.close()?
+        let image = dir.join("a.img")?
+        let fresh = dir.join("new.img")?
+        std.sys.write_text(image, "0123456789")?
+        let news = std.sync.Channel.unbounded<Msg>()
+        let questions = std.sync.Channel.unbounded<Question>()
+        let paths = std.sync.Channel.unbounded<str>()
+        for typed in [image.clone(), "stick.img", fresh.clone()] { let _ = questions.try_send(.Place(typed.clone())) }
+        questions.close()
+        look_up(dir.path(), questions, news)
+        assert news.try_recv() is .Ok(Msg.PlaceChecked { answer: .Err(_), .. })
+        assert news.try_recv() is .Ok(Msg.PlaceChecked { answer: .Err(_), .. })
+        assert news.try_recv() is .Ok(Msg.PlaceChecked { answer: .Ok(_), .. })
+        let _ = paths.try_send(image.clone())
+        let _ = paths.try_send("/no/such.img")
+        paths.close()
+        work_out_checksums(paths, news)
+        assert news.try_recv() is .Ok(Msg.ChecksumsFailed { .. })
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move questions)
+        std.sync.Channel.release(move paths)
+    }
+}
+
+test "a packed image is compared as it was downloaded, before the writer is asked for" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("packed")?
+        defer dir.close()?
+        let path = dir.join("a.img.gz")?
+        std.sys.Fs.write(path, std.compress.gzip.compress(b"0123456789"))?
+        let image = source.inspect(path)?
+        let cache = dir.join("cache")?
+        let news = std.sync.Channel.unbounded<Msg>()
+        let stops = std.sync.Channel.unbounded<bool>()
+        let digits = "0000000000000000"
+        let job = etch.Job {
+            task: .Write, image: path.clone(), image_size: image.packed_size, image_modified_ns: image.modified_ns, targets: []
+            verify: true, eject: true, practice_dir: dir.path().clone(), max_bytes_per_second: 0, checksum: "sha256:$digits$digits$digits$digits"
+        }
+        assert write_unpacked(image, "/no/such", cache, .None, job, stops, news) == .Exited(1)
+        assert news.try_recv() is .Ok(Msg.WriterSaid(line)) && line.contains("does not match its checksum")
+        assert job_for_unpacked(job, image).checksum.is_empty()
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move stops)
+    }
+}
+
+priv fn redraw(mut s: State, mut w: ui.Scene<Msg>) {
+    let sh = ui.FakeShell {}
+    for _ in 0..40 {
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        if s.tip is .Some(tip) && s.follow_tip(w.rect_of(tip.id)) { w.invalidate() }
+    }
+}
+
+test "an explanation opens beside its control by keyboard, closes with Escape, and stays closed until left" {
+    for size in [(480.0f32, 640.0f32), (1100.0f32, 720.0f32)] {
+        let s = scene("options-windows-changed") ?? State {}
+        let w = ui.Scene.open<Msg>(512, size.0, size.1)
+        redraw(mut s, mut w)
+        let seen: Vec<str> = []
+        for _ in 0..60 {
+            w.input_with(mut s, .Key { key: ui.KeyIn.Tab }, draw, apply)
+            redraw(mut s, mut w)
+            scroll_ahead(s, mut w)
+            redraw(mut s, mut w)
+            if s.tip is .Some(tip) {
+                if !seen.contains(tip.key) { seen.push(tip.key.clone()) }
+                let place = w.rect_of(w.focused()) ?? ui.Rect { x: -1.0, y: -1.0, w: 0.0, h: 0.0 }
+                assert std.f32.abs(place.y - tip.y) < 1.0
+                assert tip.y >= 0.0 && tip.y + tip.h <= size.1
+            }
+        }
+        assert seen.contains("Use the stick to") == command.Topic.Use.is_offered()
+        let others = [key.clone() for key in seen if key != "Use the stick to"]
+        assert others == ["Works on", "Test drive first", "Local account", "No Microsoft account", "This computer's region and time zone", "File system:FAT32", "Partition table", "Partition table:GPT", "Cluster size"]
+        update(mut s, .Unexplain("x"))
+        update(mut s, .Explain(Tip { key: "a", text: "A.", x: 0.0, y: 0.0, w: 1.0, h: 1.0 }))
+        w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, apply)
+        assert s.tip.is_none() && s.side is .Options
+        update(mut s, .Explain(Tip { key: "a", text: "A.", x: 0.0, y: 0.0, w: 1.0, h: 1.0 }))
+        assert s.tip.is_none()
+        update(mut s, .Unexplain("a"))
+        update(mut s, .Explain(Tip { key: "a", text: "A.", x: 0.0, y: 0.0, w: 1.0, h: 1.0 }))
+        assert s.tip.is_some()
+    }
+}
+
+test "the pointer opens an explanation and leaving closes it" {
+    let s = scene("options-windows") ?? State {}
+    let w = ui.Scene.open<Msg>(512, 1100.0, 720.0)
+    redraw(mut s, mut w)
+    let at = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for _ in 0..30 {
+        w.input_with(mut s, .Key { key: ui.KeyIn.Tab }, draw, apply)
+        redraw(mut s, mut w)
+        if s.tip is .Some(tip) && tip.key == "Works on" { at = w.rect_of(w.focused()) ?? at }
+    }
+    s.tip = .None
+    w.input_with(mut s, .Move { x: at.x + 8.0, y: at.y + 8.0 }, draw, apply)
+    redraw(mut s, mut w)
+    assert s.tip is .Some(tip) && tip.key == "Works on"
+    let steady = s.clone()
+    w.input_with(mut s, .Move { x: at.x + 9.0, y: at.y + 8.0 }, draw, apply)
+    assert s == steady
+    w.input_with(mut s, .Move { x: 20.0, y: 400.0 }, draw, apply)
+    redraw(mut s, mut w)
+    assert s.tip.is_none()
+}
+
+test "a file link becomes the path it means" {
+    let cases: [(str, Handed); 18] = [
+        ("file:///home/sam/a.iso\r\n", .File("/home/sam/a.iso"))
+        ("# copied\r\nfile:///tmp/My%20image%20%231%3F.iso\r\n", .File("/tmp/My image #1?.iso"))
+        ("file:///tmp/%D8%B5%D9%88%D8%B1%D8%A9.iso", .File("/tmp/صورة.iso"))
+        ("file:///tmp/a%E2%80%AEosi.iso", .File("/tmp/a\u{202e}osi.iso"))
+        ("file:///tmp/100%25+more.iso", .File("/tmp/100%+more.iso"))
+        ("file://localhost/tmp/a.iso", .File("/tmp/a.iso"))
+        ("file://MyBox/tmp/a.iso", .File("/tmp/a.iso"))
+        ("file:/tmp/a.iso", .File("/tmp/a.iso"))
+        ("/tmp/a b.iso\0", .File("/tmp/a b.iso"))
+        ("'/tmp/a b.iso'", .File("/tmp/a b.iso"))
+        ("~/a.iso", .File(std.path.join_in(std.path.host_flavor(), "/home/sam", "a.iso")))
+        ("file://nas/share/a.iso", .Refused("This file is on another computer. Copy it here first."))
+        ("https://example.org/a.iso", .Refused("This is a link, not a file. Download the image first."))
+        ("file:///tmp/a.iso\r\nfile:///tmp/b.iso\r\n", .Refused("Use one image at a time."))
+        ("file:///tmp/a%00b.iso", .Refused("This file's name cannot be read. Rename it, then try again."))
+        ("file:///tmp/%FF.iso", .Refused("This file's name cannot be read. Rename it, then try again."))
+        ("some words\nand more", .Nothing)
+        ("", .Nothing)
+    ]
+    for (text, wanted) in cases { assert handed_file(text, "/home/sam", "mybox") == wanted }
+}
+
+@target(os: "windows")
+test "paths and links from Windows become the path they mean" {
+    for (text, wanted) in [
+        (r#"C:\Users\Sam\my os.iso"#, Handed.File(r#"C:\Users\Sam\my os.iso"#)), (r#""D:\a & b.iso""#, .File(r#"D:\a & b.iso"#)), (r#"\\nas\share\a.iso"#, .File(r#"\\nas\share\a.iso"#))
+        ("file:///C:/My%20images/a.iso", .File(r#"C:\My images\a.iso"#)), ("C:\\a.iso\nC:\\b.iso\n", .Refused(ONE_AT_A_TIME)), ("C:", .Nothing)
+    ] { assert handed_file(text, r#"C:\Users\Sam"#, "mybox") == wanted }
+}
+
+test "a dropped file becomes the image, and one that is none leaves things as they were" {
+    let s = ready()
+    let before = s.image.clone()
+    update(mut s, .PickTask(.Format))
+    update(mut s, .ParcelArrived(Parcel { text: "file:///tmp/notes.pdf" }))
+    assert s.task is .Write && s.orders == [Order.Inspect("/tmp/notes.pdf")]
+    let notes = etch.Image { path: "/tmp/notes.pdf", name: "notes.pdf", bootable: false, ..sample_image() }
+    update(mut s, .ImageRead { path: "/tmp/notes.pdf", image: notes.clone() })
+    assert s.image == before && s.notice == "That file is not a disk image."
+    update(mut s, .ImageChosen("/tmp/notes.pdf"))
+    update(mut s, .ImageRead { path: "/tmp/notes.pdf", image: notes })
+    assert s.image is .Some(img) && img.name == "notes.pdf"
+    update(mut s, .ParcelArrived(Parcel { text: "file:///tmp" }))
+    update(mut s, .ImageUnreadable { path: "/tmp", message: "This is a folder." })
+    assert s.image.is_some() && s.notice == "This is a folder."
+    for phase in [Phase.Writing, Phase.Finished, Phase.Confirming] {
+        let busy = State { phase, orders: [], ..s.clone() }
+        let still = busy.clone()
+        update(mut busy, .ParcelArrived(Parcel { text: "file:///tmp/a.iso" }))
+        update(mut busy, .FilesHovering(true))
+        update(mut busy, .Paste)
+        assert busy == still
+    }
+}
+
+test "a path that is too long to exist is refused without showing it" {
+    let s = State {}
+    let endless = std.text.join(["/tmp" for _ in 0..60_000], "")
+    update(mut s, .ParcelArrived(Parcel { text: "file:\u{2f}/$endless" }))
+    assert s.orders.is_empty() && s.reading.is_empty() && s.image_error.contains("too long")
+    for junk in ["a b", "\u{202e}", "--help;", std.text.join(["9" for _ in 0..200], "")] { assert !is_portal_key(junk) }
+    assert is_portal_key("1746382910")
+}
+
+test "files behind the desktop's portal are asked for, with the links as a second choice" {
+    let s = State {}
+    let parcel = Parcel { portal_key: "k", text: "file:///tmp/b.iso" }
+    update(mut s, .ParcelArrived(parcel.clone()))
+    assert s.orders == [Order.AskPortal(parcel.clone())]
+    update(mut s, .PortalAnswered { files: ["/tmp/a.iso"], parcel: parcel.clone() })
+    assert s.reading == "/tmp/a.iso"
+    update(mut s, .PortalAnswered { files: [], parcel: parcel.clone() })
+    assert s.reading == "/tmp/b.iso"
+    update(mut s, .PortalAnswered { files: ["/a", "/b"], parcel })
+    assert s.image_error == "Use one image at a time."
+}
+
+test "a place to save is suggested for the picked drive until the user chooses one" {
+    let s = ready()
+    update(mut s, .PickTask(.Save))
+    s.orders = []
+    update(mut s, .ToggleDrive(target_of(s.drives[0])))
+    assert s.orders.len() == 1 && s.orders[0] is .SuggestPlace(_)
+    update(mut s, .PlaceSuggested("/home/sam/Downloads/a.img"))
+    assert s.can_ask()
+    s.orders = []
+    update(mut s, .PlaceTyped("/tmp/mine.img"))
+    update(mut s, .PlaceSuggested("/home/sam/late.img"))
+    update(mut s, .ToggleDrive(target_of(s.drives[1])))
+    assert s.place_text == "/tmp/mine.img" && s.orders == [Order.CheckPlace("/tmp/mine.img")]
+}
+
+test "the image card says which computers a Windows stick starts, and nothing while that is not known" {
+    let any = etch.Image { windows: true, starts_on: .UefiAndBios, ..an_image(4 * GIGABYTE) }
+    let automatic = command.Wishes {}
+    let new_only = command.Wishes { layout: etch.Layout { firmware: .Uefi, ..etch.Layout {} }, ..command.Wishes {} }
+    assert makes_text(any, automatic).0 == "Installs Windows on UEFI and old BIOS"
+    assert makes_text(any, new_only).0 == "Installs Windows on UEFI computers"
+    assert makes_text(etch.Image { starts_on: .Automatic, ..any.clone() }, automatic).0 == "Installs Windows"
+}

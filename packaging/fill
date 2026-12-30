@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+from=$1 to=$2
+shift 2
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+version=$("$here/version")
+set -- "$@" "VERSION=$version"
+script=
+for pair in "$@"; do
+  name=${pair%%=*} value=${pair#*=}
+  if [ -f "$value" ]; then
+    name=${name}_SHA256
+    value=$(sha256sum "$value" | cut -d' ' -f1)
+  fi
+  script="$script;s|@$name@|$value|g"
+done
+mkdir -p "$to"
+for template in "$from"/* "$from"/.[!.]*; do
+  if [ -f "$template" ]; then sed "$script" "$template" >"$to/$(basename "$template")"; fi
+done
+if grep -rn '@[A-Z0-9_]*@' "$to"; then
+  echo "fill: these gaps in $to have no value" >&2
+  exit 1
+fi

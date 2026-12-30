@@ -1,0 +1,353 @@
+namespace winstick
+
+priv const BLOCK: u64 = 2048
+priv const MAX_FOLDER_BYTES: u64 = 4_194_304
+priv const MAX_ENTRIES: u64 = 100_000
+priv const MAX_DEPTH: u64 = 64
+priv const MAX_PATH: u64 = 1024
+priv const MAX_DESCRIPTORS: u64 = 64
+priv const MAX_RUNS: u64 = 65_536
+priv const MOST_STEPS: u64 = 524_288
+priv const MOST_LISTED: u64 = 67_108_864
+priv const ANCHOR: u64 = 2
+priv const PARTITION: u64 = 5
+priv const LOGICAL_VOLUME: u64 = 6
+priv const TERMINATOR: u64 = 8
+priv const FILE_SET: u64 = 256
+priv const NAME_ENTRY: u64 = 257
+priv const MORE_RUNS: u64 = 258
+priv const FILE_ENTRY: u64 = 261
+priv const EXTENDED_FILE_ENTRY: u64 = 266
+priv const FOLDER_TYPE: u8 = 4
+priv const DELETED_OR_PARENT: u8 = 0x0c
+priv const DAMAGED: str = "This Windows image is damaged or incomplete. Download it again."
+
+/// The Windows image cannot become an install stick. `message` is shown to the user as it is.
+@derive(Eq, Show)
+pub struct Unusable { pub message: str }
+
+/// Consecutive bytes of a file. `at` is their place in the image, or nothing where the disc holds a gap.
+@derive(Copy, Eq, Show)
+priv struct Run { at: Option<u64>, len: u64 }
+
+/// A UDF time: when a file was last changed.
+@derive(Copy, Eq, Show)
+pub struct Stamp { year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64 }
+
+/// A file or folder on the disc. The root folder comes first and is its own parent.
+priv struct Node { name: str, parent: u64, is_folder: bool, size: u64, stamp: Stamp, runs: Vec<Run> }
+
+@derive(Copy)
+priv struct Place { partition: u64, block: u64 }
+
+/// One UDF partition: either blocks of the disc, or blocks of a file that holds all folders (UDF 2.50 and later).
+priv struct Zone { start: u64, inner: Option<Vec<Run>> }
+
+priv struct Disc { size: u64, zones: Vec<Zone> }
+
+priv struct Record { is_folder: bool, size: u64, stamp: Stamp, runs: Vec<Run> }
+
+priv fn damaged() -> Unusable { Unusable { message: DAMAGED } }
+
+priv fn read_exactly(fd: std.os.Fd, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    std.sys.Fs.read_exact_at(fd, at, len) catch { std.sys.IoError { .. } => fail damaged() }
+}
+
+priv fn u16_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+
+priv fn u32_at(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+/// The kind of UDF descriptor that starts `bytes`, or 0 when its checksum is wrong.
+priv fn tag_of(bytes: [u8]) -> u64 {
+    if bytes.len() < 16 { return 0 }
+    let sum: u64 = 0
+    for i in 0..16 { if i != 4 { sum += bytes[i].to_u64() } }
+    if (sum & 0xff).to_u8() != bytes[4] { return 0 }
+    u16_at(bytes, 0)
+}
+
+/// Lists everything on a UDF disc image, or answers nothing when `fd` is not one.
+priv fn list_disc(fd: std.os.Fd, size: u64) -> Option<Vec<Node>> needs { std.sys.Fs } fails { Unusable } {
+    let .Some(volume) = find_volume(fd, size)? else { return .None }
+    let disc = Disc { size, zones: [] }
+    let .Some(file_set) = open_volume(fd, volume, mut disc)? else { return .None }
+    let set = read_place(fd, disc, file_set)?
+    if tag_of(set) != FILE_SET { fail damaged() }
+    .Some(walk(fd, disc, place_at(set, 400))?)
+}
+
+priv fn find_volume(fd: std.os.Fd, size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Unusable } {
+    let blocks = size / BLOCK
+    for block in [256u64, blocks.saturating_sub(1), blocks.saturating_sub(257)] {
+        if block >= blocks { continue }
+        let anchor = read_exactly(fd, block * BLOCK, BLOCK)?
+        if tag_of(anchor) != ANCHOR { continue }
+        let len = std.num.min(u32_at(anchor, 16), MAX_DESCRIPTORS * BLOCK)
+        let at = u32_at(anchor, 20) * BLOCK
+        if at + len > size { fail damaged() }
+        return .Some(read_exactly(fd, at, len)?)
+    }
+    .None
+}
+
+priv fn open_volume(fd: std.os.Fd, volume: [u8], mut disc: Disc) -> Option<Place> needs { std.sys.Fs } fails { Unusable } {
+    let starts: Map<u64, u64> = Map.new()
+    let logical: Vec<u8> = []
+    for i in 0..volume.len() / BLOCK {
+        let descriptor = volume[i * BLOCK..(i + 1) * BLOCK]
+        let tag = tag_of(descriptor)
+        if tag == PARTITION { starts.insert(u16_at(descriptor, 22), u32_at(descriptor, 188) * BLOCK) }
+        if tag == LOGICAL_VOLUME { logical = descriptor.to_vec() }
+        if tag == TERMINATOR { break }
+    }
+    if logical.is_empty() || u32_at(logical, 212) != BLOCK { return .None }
+    let at: u64 = 440
+    for _ in 0..std.num.min(u32_at(logical, 268), 8) {
+        if at + 2 > BLOCK { fail damaged() }
+        let len = logical[at + 1].to_u64()
+        if len < 6 || at + len > BLOCK { fail damaged() }
+        let map = logical[at..at + len]
+        let is_plain = map[0] == 1
+        let is_metadata = len >= 64 && std.bytes.starts_with(map[5..], b"*UDF Metadata Partition")
+        if !is_plain && !is_metadata { return .None }
+        let .Some(start) = starts.lookup(u16_at(map, if is_plain { 4 } else { 38 })) else { fail damaged() }
+        if is_plain {
+            disc.zones.push(Zone { start, inner: .None })
+        } else {
+            let bare = Disc { size: disc.size, zones: [Zone { start, inner: .None }] }
+            let folders = read_record(fd, bare, Place { partition: 0, block: u32_at(map, 40) }, mut Allowance {})?
+            disc.zones.push(Zone { start, inner: .Some(folders.runs.clone()) })
+        }
+        at += len
+    }
+    .Some(place_at(logical, 248))
+}
+
+priv fn place_at(bytes: [u8], at: u64) -> Place { Place { partition: u16_at(bytes, at + 8), block: u32_at(bytes, at + 4) } }
+
+/// Where `len` bytes from the start of a block are in the image file.
+priv fn locate(disc: Disc, place: Place, len: u64) -> Vec<Run> fails { Unusable } {
+    if place.partition >= disc.zones.len() { fail damaged() }
+    let zone = disc.zones[place.partition]
+    let offset = place.block * BLOCK
+    if zone.inner is .Some(runs) { return cut(runs, offset, len)? }
+    let at = zone.start + offset
+    if at + len > disc.size { fail damaged() }
+    [Run { at: .Some(at), len }]
+}
+
+/// The part of `runs` that holds `len` bytes from `from`.
+priv fn cut(runs: [Run], from: u64, len: u64) -> Vec<Run> fails { Unusable } {
+    let found: Vec<Run> = []
+    let skipped = from
+    let missing = len
+    for run in runs {
+        if missing == 0 { break }
+        if skipped >= run.len {
+            skipped -= run.len
+            continue
+        }
+        let taken = std.num.min(run.len - skipped, missing)
+        add_run(mut found, Run { at: shift(run.at, skipped), len: taken })
+        missing -= taken
+        skipped = 0
+    }
+    if missing > 0 { fail damaged() }
+    found
+}
+
+priv fn shift(at: Option<u64>, by: u64) -> Option<u64> { if at is .Some(start) { .Some(start + by) } else { .None } }
+
+/// Appends `run`, joining it to the last one when it continues there.
+priv fn add_run(mut runs: Vec<Run>, run: Run) {
+    if run.len == 0 { return }
+    if !runs.is_empty() {
+        let last = runs.len() - 1
+        let before = runs[last]
+        if run.at == shift(before.at, before.len) {
+            runs[last].len = before.len + run.len
+            return
+        }
+    }
+    runs.push(run)
+}
+
+priv fn read_runs(fd: std.os.Fd, runs: [Run]) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    let bytes: Vec<u8> = []
+    for run in runs {
+        match run.at {
+            .Some(at) => bytes.push_bytes(read_exactly(fd, at, run.len)?)
+            .None => bytes.push_bytes(Vec.filled(run.len, 0u8))
+        }
+    }
+    bytes
+}
+
+priv fn read_place(fd: std.os.Fd, disc: Disc, place: Place) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    read_runs(fd, locate(disc, place, BLOCK)?)?
+}
+
+priv fn stamp_at(bytes: [u8], at: u64) -> Stamp {
+    Stamp {
+        year: u16_at(bytes, at + 2), month: bytes[at + 4].to_u64(), day: bytes[at + 5].to_u64()
+        hour: bytes[at + 6].to_u64(), minute: bytes[at + 7].to_u64(), second: bytes[at + 8].to_u64()
+    }
+}
+
+/// What reading the folders of one disc may still take, however its files share or repeat their parts.
+struct Allowance { steps: u64 = MOST_STEPS, bytes: u64 = MOST_LISTED }
+
+fn Allowance.spend(mut left: Allowance, steps: u64, bytes: u64) fails { Unusable } {
+    if steps > left.steps || bytes > left.bytes { fail damaged() }
+    left.steps -= steps
+    left.bytes -= bytes
+}
+
+priv fn read_record(fd: std.os.Fd, disc: Disc, place: Place, mut left: Allowance) -> Record needs { std.sys.Fs } fails { Unusable } {
+    let bytes = read_place(fd, disc, place)?
+    let tag = tag_of(bytes)
+    if tag != FILE_ENTRY && tag != EXTENDED_FILE_ENTRY { fail damaged() }
+    let is_extended = tag == EXTENDED_FILE_ENTRY
+    let lengths_at: u64 = if is_extended { 208 } else { 168 }
+    let table_at = lengths_at + 8 + u32_at(bytes, lengths_at)
+    let table_len = u32_at(bytes, lengths_at + 4)
+    if table_at + table_len > BLOCK { fail damaged() }
+    let size = std.bytes.load_u64_le(bytes, 56)
+    if size > disc.size { fail damaged() }
+    let form = bytes[34] & 7
+    let runs = match form {
+        0 | 1 => read_run_table(fd, disc, place.partition, bytes[table_at..table_at + table_len], form == 1, size, mut left)?
+        3 => cut(locate(disc, place, BLOCK)?, table_at, std.num.min(size, table_len))?
+        _ => fail damaged()
+    }
+    let held: u64 = 0
+    for run in runs { held += run.len }
+    if held != size { fail damaged() }
+    Record { is_folder: bytes[27] == FOLDER_TYPE, size, stamp: stamp_at(bytes, if is_extended { 92 } else { 84 }), runs }
+}
+
+priv fn read_run_table(fd: std.os.Fd, disc: Disc, partition: u64, first: [u8], is_long: bool, size: u64, mut left: Allowance) -> Vec<Run> needs { std.sys.Fs } fails { Unusable } {
+    let table = first.to_vec()
+    let width: u64 = if is_long { 16 } else { 8 }
+    let runs: Vec<Run> = []
+    let missing = size
+    let at: u64 = 0
+    let steps: u64 = 0
+    while missing > 0 && at + width <= table.len() {
+        steps += 1
+        if steps > MAX_RUNS { fail damaged() }
+        left.spend(1, 0)?
+        let word = u32_at(table, at)
+        let len = word & 0x3fff_ffff
+        let kind = word >> 30
+        let place = Place { partition: if is_long { u16_at(table, at + 8) } else { partition }, block: u32_at(table, at + 4) }
+        if len == 0 { break }
+        at += width
+        if kind == 3 {
+            let more = read_place(fd, disc, place)?
+            let more_len = u32_at(more, 20)
+            if tag_of(more) != MORE_RUNS || 24 + more_len > BLOCK { fail damaged() }
+            table = more[24..24 + more_len].to_vec()
+            at = 0
+            continue
+        }
+        let taken = std.num.min(len, missing)
+        missing -= taken
+        if kind != 0 {
+            add_run(mut runs, Run { at: .None, len: taken })
+            continue
+        }
+        let found = locate(disc, place, taken)?
+        left.spend(found.len(), 0)?
+        for run in found { add_run(mut runs, run) }
+    }
+    if missing > 0 { fail damaged() }
+    runs
+}
+
+priv fn walk(fd: std.os.Fd, disc: Disc, root: Place) -> Vec<Node> needs { std.sys.Fs } fails { Unusable } {
+    let left = Allowance {}
+    let top = read_record(fd, disc, root, mut left)?
+    if !top.is_folder { fail damaged() }
+    let nodes: Vec<Node> = [Node { name: "", parent: 0, is_folder: true, size: top.size, stamp: top.stamp, runs: top.runs.clone() }]
+    let entered: Set<u64> = Set.new()
+    let next: u64 = 0
+    while next < nodes.len() {
+        if nodes[next].is_folder {
+            check_depth(nodes, next)?
+            let runs = nodes[next].runs.clone()
+            if nodes[next].size > MAX_FOLDER_BYTES || !enter(mut entered, runs) { fail damaged() }
+            left.spend(0, nodes[next].size)?
+            let listing = read_runs(fd, runs)?
+            read_folder(fd, disc, listing, next, mut nodes, mut left)?
+        }
+        next += 1
+    }
+    nodes
+}
+
+/// Refuses folders nested so deep, or under names so long, that only a damaged or hostile disc has them.
+priv fn check_depth(nodes: [Node], folder: u64) fails { Unusable } {
+    let at = folder
+    let depth: u64 = 0
+    let len: u64 = 0
+    while at != 0 {
+        depth += 1
+        len += nodes[at].name.len() + 1
+        if depth > MAX_DEPTH || len > MAX_PATH { fail damaged() }
+        at = nodes[at].parent
+    }
+}
+
+/// Notes a folder by where it starts. Answers false when a damaged disc leads back to it.
+priv fn enter(mut entered: Set<u64>, runs: [Run]) -> bool {
+    if runs.is_empty() { return true }
+    if runs[0].at is .Some(at) { entered.insert(at) } else { false }
+}
+
+priv fn read_folder(fd: std.os.Fd, disc: Disc, listing: [u8], parent: u64, mut nodes: Vec<Node>, mut left: Allowance) needs { std.sys.Fs } fails { Unusable } {
+    let at: u64 = 0
+    while at + 38 <= listing.len() {
+        let entry = listing[at..]
+        if tag_of(entry) != NAME_ENTRY { fail damaged() }
+        let name_at = 38 + u16_at(entry, 36)
+        let name_len = entry[19].to_u64()
+        if name_at + name_len > entry.len() { fail damaged() }
+        at += (name_at + name_len + 3) / 4 * 4
+        if (entry[18] & DELETED_OR_PARENT) != 0 { continue }
+        let .Some(name) = decode_name(entry[name_at..name_at + name_len]) else { fail damaged() }
+        if nodes.len() >= MAX_ENTRIES { fail damaged() }
+        let record = read_record(fd, disc, place_at(entry, 20), mut left)?
+        nodes.push(Node { name, parent, is_folder: record.is_folder, size: record.size, stamp: record.stamp, runs: record.runs.clone() })
+    }
+}
+
+/// Decodes a UDF name: a width byte, then Latin-1 or big-endian UTF-16.
+priv fn decode_name(bytes: [u8]) -> Option<str> {
+    if bytes.len() < 2 { return .None }
+    let units: Vec<u16> = match bytes[0] {
+        8 => [byte.to_u16() for byte in bytes[1..]]
+        16 => [std.bytes.load_u16_be(bytes, 1 + i * 2) for i in 0..(bytes.len() - 1) / 2]
+        _ => return .None
+    }
+    decode_units(units)
+}
+
+priv fn decode_units(units: [u16]) -> Option<str> {
+    let text = ""
+    let i: u64 = 0
+    while i < units.len() {
+        let unit = units[i].to_u32()
+        i += 1
+        if unit < 0xd800 || unit > 0xdfff {
+            std.text.push_scalar(mut text, unit)
+            continue
+        }
+        if unit > 0xdbff || i >= units.len() { return .None }
+        let low = units[i].to_u32()
+        if low < 0xdc00 || low > 0xdfff { return .None }
+        i += 1
+        std.text.push_scalar(mut text, 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))
+    }
+    .Some(text)
+}

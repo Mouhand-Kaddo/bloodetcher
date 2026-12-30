@@ -1,0 +1,166 @@
+namespace blank
+
+priv const BOOT_SECTORS: u64 = 12
+priv const NO_CHAIN_END: u32 = 0xffff_ffff
+priv const ENTRY: u64 = 32
+priv const NAME_UNITS: u64 = 15
+priv const UTC: u8 = 0x80
+priv const ROOMY: u64 = 256 * MEBIBYTE
+
+/// The measures of an exFAT file system, in bytes from the start of its partition.
+@derive(Copy, Eq, Show)
+priv struct ExfatLayout { table_at: u64, table_len: u64, heap_at: u64, clusters: u64 }
+
+priv fn exfat_layout(len: u64, cluster: u64, sector: u64) -> ExfatLayout {
+    let step = if len >= ROOMY { MEBIBYTE } else { 64 * KIBIBYTE }
+    let table_len = round_up((len / cluster + 2) * 4, sector)
+    let heap_at = round_up(step + table_len, step)
+    ExfatLayout { table_at: step, table_len, heap_at, clusters: (len - heap_at) / cluster }
+}
+
+/// Files go in one after the other, each in clusters of its own.
+priv struct Heap { cluster: u64, at: u64, next: u64, chains: std.bytes.Bytes, stretches: Vec<Stretch> }
+
+priv fn Heap.store(mut heap: Heap, move bytes: Vec<u8>, len: u64) -> u64 {
+    let first = heap.next
+    let count = round_up(std.num.max(len, 1), heap.cluster) / heap.cluster
+    for step in 1..count { heap.chains.push_u32_le((first + step).to_u32()) }
+    heap.chains.push_u32_le(NO_CHAIN_END)
+    heap.stretches.push(Stretch { at: heap.at + (first - 2) * heap.cluster, len: count * heap.cluster, bytes: move bytes })
+    heap.next += count
+    first
+}
+
+priv fn exfat_stretches(shape: Shape, serial: u32) -> Vec<Stretch> {
+    let (start, len) = shape.partition()
+    let layout = exfat_layout(len, shape.cluster, shape.sector)
+    let heap = Heap { cluster: shape.cluster, at: start + layout.heap_at, next: 2, chains: std.bytes.Bytes.new(), stretches: [] }
+    heap.chains.push_u32_le(0xffff_fff8)
+    heap.chains.push_u32_le(NO_CHAIN_END)
+    let map_len = (layout.clusters + 7) / 8
+    let map_at = heap.store([], map_len)
+    let capitals = ntfs.upcase_table()
+    let capitals_at = heap.store(capitals.clone(), capitals.len())
+    let root = std.bytes.Bytes.new()
+    push_volume_name(mut root, shape.label)
+    push_system_file(mut root, 0x81, 0, map_at, map_len)
+    push_system_file(mut root, 0x82, checksum(0, capitals), capitals_at, capitals.len())
+    let root_at = heap.store([], 1)
+    for resident in residents_of(shape) {
+        let at = heap.store(resident.bytes.clone(), resident.bytes.len())
+        push_file(mut root, resident.name, at, resident.bytes.len())
+    }
+    let used = heap.next - 2
+    let map: Vec<u8> = Vec.filled(used / 8, 0xffu8)
+    if used % 8 != 0 { map.push(((1u64 << (used % 8)) - 1).to_u8()) }
+    heap.stretches[0].bytes = move map
+    heap.stretches[2].bytes = root.into_vec()
+    let boot = exfat_boot(shape, layout, root_at, serial)
+    let Heap { chains, stretches, .. } = move heap
+    let boot_len = boot.len()
+    let all: Vec<Stretch> = [
+        Stretch { at: start, len: layout.table_at, bytes: move boot }
+        Stretch { at: start + layout.table_at, len: layout.heap_at - layout.table_at, bytes: chains.into_vec() }
+    ]
+    if boot_len > layout.table_at { return [] }
+    all.append_move(move stretches)
+    all
+}
+
+/// The boot sectors with their checksum, twice.
+priv fn exfat_boot(shape: Shape, layout: ExfatLayout, root: u64, serial: u32) -> Vec<u8> {
+    let (start, len) = shape.partition()
+    let sector = shape.sector
+    let area = std.bytes.Bytes.zeroed(BOOT_SECTORS * sector)
+    winstick.put(mut area, 0, b"\xeb\x76\x90EXFAT   ")
+    area.put_u64_le(64, start / sector)
+    area.put_u64_le(72, len / sector)
+    area.put_u32_le(80, (layout.table_at / sector).to_u32())
+    area.put_u32_le(84, (layout.table_len / sector).to_u32())
+    area.put_u32_le(88, (layout.heap_at / sector).to_u32())
+    area.put_u32_le(92, layout.clusters.to_u32())
+    area.put_u32_le(96, root.to_u32())
+    area.put_u32_le(100, serial)
+    area.put_u16_le(104, 0x0100)
+    area.put_u16_le(108, (doublings(sector) + (doublings(shape.cluster / sector) << 8)).to_u16())
+    area.put_u16_le(110, 0x8001)
+    for at in 120..510u64 { winstick.put(mut area, at, b"\xf4") }
+    area.put_u16_le(510, 0xaa55)
+    for number in 1..9u64 { area.put_u32_le((number + 1) * sector - 4, 0xaa55_0000) }
+    let sum = boot_checksum(area.view_range(0, (BOOT_SECTORS - 1) * sector))
+    for at in 0..sector / 4 { area.put_u32_le((BOOT_SECTORS - 1) * sector + at * 4, sum) }
+    let twice = area.view_of().to_vec()
+    twice.push_bytes(area.view_of())
+    twice
+}
+
+priv fn doublings(value: u64) -> u64 {
+    let count: u64 = 0
+    while (1u64 << count) < value { count += 1 }
+    count
+}
+
+priv fn checksum(from: u32, bytes: [u8]) -> u32 {
+    let sum = from
+    for byte in bytes { sum = add_wrapping(((sum & 1) << 31) | (sum >> 1), byte.to_u32()) }
+    sum
+}
+
+@overflow(wrap)
+priv fn add_wrapping(a: u32, b: u32) -> u32 { a + b }
+
+/// Leaves out the bytes that change while the drive is in use.
+priv fn boot_checksum(area: [u8]) -> u32 { checksum(checksum(checksum(0, area[..106]), area[108..112]), area[113..]) }
+
+priv fn short_checksum(bytes: [u8]) -> u16 {
+    let sum: u32 = 0
+    for byte in bytes { sum = ((((sum & 1) << 15) | (sum >> 1)) + byte.to_u32()) & 0xffff }
+    sum.to_u16()
+}
+
+priv fn push_volume_name(mut root: std.bytes.Bytes, label: str) {
+    let units = winstick.to_units(label)
+    let entry = std.bytes.Bytes.zeroed(ENTRY)
+    entry.put_u16_le(0, ((if units.is_empty() { 0x03u64 } else { 0x83u64 }) + (units.len() << 8)).to_u16())
+    for i in 0..units.len() { entry.put_u16_le(2 + i * 2, units[i]) }
+    root.push_bytes(entry.view_of())
+}
+
+priv fn push_system_file(mut root: std.bytes.Bytes, kind: u8, sum: u32, first: u64, len: u64) {
+    let entry = std.bytes.Bytes.zeroed(ENTRY)
+    entry.put_u16_le(0, kind.to_u16())
+    entry.put_u32_le(4, sum)
+    entry.put_u32_le(20, first.to_u32())
+    entry.put_u64_le(24, len)
+    root.push_bytes(entry.view_of())
+}
+
+/// Adds a hidden file whose name is in capitals already.
+priv fn push_file(mut root: std.bytes.Bytes, name: str, first: u64, len: u64) {
+    let units = winstick.to_units(name)
+    let set = std.bytes.Bytes.zeroed(2 * ENTRY)
+    let names = round_up(units.len(), NAME_UNITS) / NAME_UNITS
+    let made = winstick.fat_date(MADE_AT).to_u32() << 16
+    set.put_u16_le(0, (0x85 + ((1 + names) << 8)).to_u16())
+    set.put_u16_le(4, HIDDEN_FILE.to_u16())
+    for at in [8u64, 12, 16] { set.put_u32_le(at, made) }
+    for at in [22u64, 23, 24] { winstick.put(mut set, at, [UTC]) }
+    set.put_u16_le(32, 0x03c0)
+    set.put_u16_le(35, units.len().to_u16())
+    let spelled = std.bytes.Bytes.new()
+    for unit in units { spelled.push_u16_le(unit) }
+    set.put_u16_le(36, short_checksum(spelled.view_of()))
+    set.put_u64_le(40, len)
+    set.put_u32_le(52, first.to_u32())
+    set.put_u64_le(56, len)
+    for part in 0..names {
+        let entry = std.bytes.Bytes.zeroed(ENTRY)
+        entry.put_u16_le(0, 0x00c1)
+        for i in 0..std.num.min(units.len() - part * NAME_UNITS, NAME_UNITS) { entry.put_u16_le(2 + i * 2, units[part * NAME_UNITS + i]) }
+        set.push_bytes(entry.view_of())
+    }
+    let covered = set.view_range(0, 2).to_vec()
+    covered.push_bytes(set.view_range(4, set.len()))
+    set.put_u16_le(2, short_checksum(covered))
+    root.push_bytes(set.view_of())
+}

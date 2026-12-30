@@ -1,0 +1,127 @@
+namespace app
+
+pub const VERSION: str = "0.1.0"
+
+priv const HELP: str = """
+BloodEtcher writes operating system images to USB sticks and SD cards. It also empties them and saves them to files.
+
+Usage:
+  bloodetcher [IMAGE]                 Open the window, with IMAGE already chosen
+  bloodetcher --practice DIR [IMAGE]  Write to the *.drive files in DIR, never to a real drive
+  bloodetcher COMMAND                 Work in the terminal: ${std.text.join(command.VERBS.to_vec(), ", ")}
+
+Options:
+  --help                                     Show this text
+  --version                                  Show the version
+  --headless-render STATE OUT.png [WxH]      Save a picture of the window in a sample state
+
+An image named like a command can be opened as ./write
+"""
+
+/// What the command line asks for.
+@derive(Eq, Show)
+pub enum Ask {
+    Window { practice_dir: str, image: str }
+    Help
+    Version
+    Writer
+    Render { scene: str, out: str, w: u64, h: u64 }
+    DrawScene { scene: str, out: str, w: u64, h: u64 }
+    Wrong(str)
+}
+
+priv fn parse_size(text: str) -> Option<(u64, u64)> {
+    let parts = text.split("x")
+    if parts.len() != 2 { return .None }
+    let w = std.num.parse_u64(parts[0]) ?? 0
+    let h = std.num.parse_u64(parts[1]) ?? 0
+    if w < 200 || h < 200 || w > 4000 || h > 4000 { .None } else { .Some((w, h)) }
+}
+
+priv fn parse_render(args: [str]) -> Ask {
+    if args.len() < 3 || args.len() > 4 { return .Wrong("--headless-render needs a state and a file to save to.") }
+    let (w, h) = if args.len() == 4 {
+        let .Some(size) = parse_size(args[3]) else { return .Wrong("The size must look like 960x620.") }
+        size
+    } else {
+        (WINDOW_W.to_u64(), WINDOW_H.to_u64())
+    }
+    if !SCENES.to_vec().contains(args[1]) { return .Wrong("There is no state called ${args[1]}. Choose one of: ${std.text.join(SCENES.to_vec(), ", ")}.") }
+    if args[0] == "--draw-scene" { .DrawScene { scene: args[1].clone(), out: args[2].clone(), w, h } } else { .Render { scene: args[1].clone(), out: args[2].clone(), w, h } }
+}
+
+/// Reads the command line, without the program name.
+pub fn parse_args(args: [str]) -> Ask {
+    if args.len() > 0 && args[0] is "--headless-render" | "--draw-scene" {
+        return parse_render([a.clone() for a in args if !(a == "--headless-daemon")])
+    }
+    let practice_dir = ""
+    let image = ""
+    let at: u64 = 0
+    while at < args.len() {
+        match args[at] {
+            "--help" | "-h" => return .Help
+            "--version" => return .Version
+            "--writer" => return .Writer
+            "--practice" => {
+                if at + 1 >= args.len() || args[at + 1].is_empty() { return .Wrong("--practice needs a folder.") }
+                practice_dir = args[at + 1].clone()
+                at += 1
+            }
+            other => {
+                if other.starts_with("-") { return .Wrong("Unknown option $other.") }
+                if !image.is_empty() { return .Wrong("Only one image can be opened at a time.") }
+                image = other.clone()
+            }
+        }
+        at += 1
+    }
+    .Window { practice_dir, image }
+}
+
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    let written = try std.sys.Stdio.write_out(text)
+    if written.is_ok() { 0 } else { 1 }
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if path.is_empty() || std.path.is_abs_in(std.path.host_flavor(), path) || is_file_link(path) { return path.clone() }
+    if std.os.target() is .Windows { return std.sys.Fs.resolve(path) ?? path.clone() }
+    let full = answer_of("realpath", ["--canonicalize-missing", "--no-symlinks", "--", path.clone()])
+    if full.is_empty() { path.clone() } else { full }
+}
+
+/// The picture is drawn by a second copy of this program, because the window host decides from its
+/// own command line whether to stay off the screen.
+priv fn render(scene: str, out: str, w: u64, h: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let cmd = std.sys.command(own_path())
+    cmd.args = ["--draw-scene", scene.clone(), out.clone(), "${w}x${h}", "--headless-daemon"]
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ran.is_some() { return 0 }
+    std.sys.Stdio.eprintln("The picture could not be saved to $out. Check the folder and the ${if std.os.target() is .Windows { "graphics" } else { "Vulkan" }} driver.")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads = std.sys.Threads.Live, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, win.Win32, HandedFiles, SharedFiles, engine.Rights } {
+        let args = std.os.args()
+        if !win.prepare() { return 1 }
+        if run_tool(args) is .Some(status) { return status }
+        if command.is_command(args) { return command.run(args) }
+        match parse_args(args) {
+            .Help => say(HELP)
+            .Version => say("bloodetcher $VERSION\n")
+            .Writer => if std.os.target() is .Windows { if !win.ignore_keys() { 1 } else { provide { win.Disks } { engine.worker() } } } else { engine.worker() }
+            .Wrong(why) => { std.sys.Stdio.eprintln("$why\n$HELP"); 2 }
+            .Render { scene, out, w, h } => render(scene, out, w, h)
+            .DrawScene { scene: name, out, w, h } => {
+                if move scene(name) is .Some(state) && draw_to_file(move state, out, w.to_f32(), h.to_f32()) { 0 } else { 1 }
+            }
+            .Window { practice_dir, image } => {
+                let state = State { practice_dir: absolute(practice_dir) }
+                if !image.is_empty() { update(mut state, .ImageChosen(absolute(image))) }
+                open_window(move state)
+            }
+        }
+    }
+}

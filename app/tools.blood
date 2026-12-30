@@ -1,0 +1,54 @@
+/// The jobs this program does for itself on Windows, where Linux has separate tools for them.
+namespace app
+
+/// Does the hidden job that `args` name, or answers nothing when they name none.
+pub fn run_tool(args: [str]) -> Option<u8> needs { std.sys.Stdio, std.sys.Fs, win.Win32 } {
+    if !(std.os.target() is .Windows) || args.is_empty() { return .None }
+    let option = args[0].clone()
+    let words = args.to_vec()
+    .Some(if option == drives.LIST_OPTION && words.len() == 1 {
+        print_or_fail((try win.list_disks()).ok().map { move disks => drives.encode_disks(move disks) })
+    } else if option == drives.EJECT_OPTION && words.len() == 2 {
+        if (try win.eject_disk(words[1])).is_ok() { 0 } else { 1 }
+    } else if option == engine.PROBE_OPTION && words.len() == 3 {
+        print_or_fail(engine.probe_file(words[1], words[2]))
+    } else if option == engine.DIGEST_OPTION && words.len() == 3 {
+        print_or_fail(command.digest_line(words[1], words[2]))
+    } else if (option == win.PICK_OPTION || option == win.PLACE_OPTION) && words.len() == 2 {
+        match if option == win.PICK_OPTION { try win.pick_image(words[1]) } else { try win.pick_place(words[1]) } {
+            .Ok(picked) => print_or_fail(picked)
+            .Err(_) => 2
+        }
+    } else if option == engine.FORMAT_OPTION && words.len() == 2 {
+        if engine.format_disk(words[1]) { 0 } else { 1 }
+    } else if option == engine.NEW_FILE_OPTION {
+        print_or_fail(engine.tend_new_file(words.view_of()[1..]))
+    } else if option == win.DOWNLOADS_OPTION && words.len() == 1 {
+        print_or_fail(win.downloads_folder())
+    } else if option == win.REGION_OPTION && words.len() == 1 {
+        print_or_fail(win.home_region())
+    } else if option == source.ROOM_OPTION && words.len() == 2 {
+        print_or_fail(win.free_space(words[1]).map { move found => "${found.0}" })
+    } else if option == source.HOLD_OPTION && words.len() == 2 {
+        hold_file(words[1])
+    } else if option == win.ELEVATE_OPTION && words.len() == 1 {
+        win.elevate()
+    } else if option == win.SERVE_OPTION && words.len() == 3 {
+        win.serve(words[1], (std.num.parse_u64(words[2]) ?? 0).to_u32())
+    } else {
+        return .None
+    })
+}
+
+priv fn print_or_fail(text: Option<str>) -> u8 needs { std.sys.Stdio } {
+    if text is .Some(line) { say("$line\n") } else { 1 }
+}
+
+/// Keeps an empty file in `folder` alive until standard input ends, and says what it is called.
+priv fn hold_file(folder: str) -> u8 needs { std.sys.Stdio, win.Win32 } {
+    let .Some(path) = win.fleeting_file(folder) else { return 1 }
+    if say("$path\n") != 0 { return 1 }
+    let unused = std.bytes.Bytes.new()
+    while (try std.sys.Stdio.read_in(mut unused)) is .Ok(got) && got > 0 { unused.clear() }
+    0
+}

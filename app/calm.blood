@@ -1,0 +1,42 @@
+/// Quietens graphics drivers that keep a processor busy although nothing is drawn.
+/// AMD's Anti-Lag does so from the third frame of a window until about its 130th, however long that takes.
+namespace app
+
+priv const LOOK_MS: u64 = 1_000
+priv const BURST_FRAMES: u64 = 150
+priv const MAX_BURSTS: u64 = 3
+
+/// Watches an idle window and hands out frames to draw, only while the trouble is there.
+@derive(Copy)
+pub struct Calmer { priv since: Option<win.Effort> = .None, priv frames_left: u64 = 0, priv bursts: u64 = 0, priv is_over: bool = false }
+
+pub fn Calmer.is_watching(calmer: Calmer) -> bool { !calmer.is_over }
+
+/// Answers whether to draw one more frame now. `effort` is nothing while the app has work or cannot be seen.
+pub fn Calmer.wants_frame(mut calmer: Calmer, effort: Option<win.Effort>) -> bool {
+    let .Some(now) = effort else {
+        calmer.since = .None
+        return false
+    }
+    if calmer.is_over { return false }
+    if calmer.frames_left > 0 {
+        calmer.frames_left -= 1
+        calmer.since = .None
+        return true
+    }
+    let .Some(before) = calmer.since else {
+        calmer.since = .Some(now)
+        return false
+    }
+    let passed = now.at - before.at
+    if passed < LOOK_MS { return false }
+    calmer.since = .Some(now)
+    let is_busy = (now.spent - before.spent) * 2 > passed
+    if !is_busy || calmer.bursts == MAX_BURSTS {
+        calmer.is_over = calmer.bursts > 0
+        return false
+    }
+    calmer.bursts += 1
+    calmer.frames_left = BURST_FRAMES - 1
+    true
+}

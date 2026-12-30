@@ -1,0 +1,286 @@
+/// The last look before anything is erased: one plain question, and names to type for unusual drives.
+namespace command
+
+priv const LONGEST_NAME_TO_TYPE: u64 = 40
+priv const CALM_TICKS: u64 = 2
+
+priv struct ReviewPanel {
+    plan: Plan
+    /// Which unusual drives still have to be named, as places in `plan.drives`.
+    unnamed: Vec<u64>
+    typed: str = ""
+    message: str = ""
+    /// Quiet moments since the question appeared. Keys count only after some, so that one pressed on the step before cannot answer.
+    calm: u64 = 0
+    /// Quiet moments since the last key.
+    pause: u64 = 0
+    /// Yes was pressed after a pause. It counts once nothing follows it, so that a burst of pasted text cannot answer.
+    is_yes: bool = false
+    has_details: bool = false
+    has_options: bool = false
+}
+
+priv fn review_panel(plan: Plan, is_agreed: bool, has_options: bool) -> ReviewPanel {
+    let unnamed: Vec<u64> = if is_agreed || plan.task is .Save { [] } else { [i for i in 0..plan.drives.len() if !plan.oddities(i).is_empty()] }
+    ReviewPanel { plan: plan.clone(), unnamed, has_options }
+}
+
+pub fn Plan.oddities(plan: Plan, at: u64) -> Vec<etch.Concern> { concerns_for(plan.task, plan.drives[at], plan.image, plan.file) }
+
+/// What a person types to agree to erase an unusual drive: its name, or its path when the name will not do.
+pub fn Plan.words_to_type(plan: Plan, at: u64) -> str {
+    let name = drive_name(plan.drives[at])
+    let namesakes = plan.drives.count { other => drive_name(other) == name }
+    let is_nameless = drives.readable("${plan.drives[at].vendor}${plan.drives[at].model}").is_empty()
+    if namesakes > 1 || is_nameless || name.len() > LONGEST_NAME_TO_TYPE || !is_plain(name) { shown_path(plan.drives[at].path) } else { name }
+}
+
+/// Whether two texts have the same words, ignoring capitals and extra spaces.
+priv fn same_words(a: str, b: str) -> bool {
+    [std.text.lower(word) for word in a.split(" ") if !word.is_empty()] == [std.text.lower(word) for word in b.split(" ") if !word.is_empty()]
+}
+
+/// "Erase SanDisk Ultra and write ubuntu.iso?", or what the task does instead.
+pub fn Plan.question(plan: Plan, columns: u64) -> str {
+    let names = [clip_middle(tame(drive_name(drive)), 32) for drive in plan.drives]
+    let all: str = match names.len() {
+        1 => names[0].clone()
+        2 => "${names[0]} and ${names[1]}"
+        n => "these $n drives"
+    }
+    let end = match plan.task {
+        .Write => " and write ${if plan.image is .Some(image) { clip_middle(tame(image.name), 40) } else { "the image" }}"
+        .Format => " and format ${if names.len() == 1 { "it" } else { "them" }}"
+        .Save => " to ${clip_middle(tame(base_name(plan.file)), 40)}"
+    }
+    let verb = if plan.task is .Save { "Save" } else { "Erase" }
+    let long = "$verb $all$end?"
+    if cells(long) <= columns * 3 { long } else { "$verb ${drives_count(names.len())}?" }
+}
+
+impl Panel for ReviewPanel {
+    fn press(mut panel: ReviewPanel, press: Press) -> Option<Move> {
+        if press is .Idle {
+            panel.calm += 1
+            panel.pause += 1
+            return if panel.is_yes { .Some(.Next) } else { .None }
+        }
+        if press is .Backdrop { .. } { return .None }
+        let stands_alone = panel.pause >= CALM_TICKS
+        panel.pause = 0
+        panel.is_yes = false
+        if press is .Other | .Refresh { return .None }
+        if panel.calm < CALM_TICKS {
+            panel.calm = 0
+            return .None
+        }
+        if !panel.unnamed.is_empty() { return panel.take_name(press) }
+        match press {
+            .Char { c } => match c {
+                0x79 | 0x59 => {
+                    panel.is_yes = stands_alone
+                    .None
+                }
+                0x6e | 0x4e | 0x71 | 0x51 => .Some(.Leave)
+                0x64 | 0x44 => {
+                    panel.has_details = !panel.has_details
+                    .None
+                }
+                0x6f | 0x4f if panel.has_options => .Some(.Options)
+                0x63 | 0x43 if panel.plan.task is .Write => .Some(.Checksum)
+                _ => .None
+            }
+            .Enter | .Escape => .Some(.Leave)
+            .Left | .Backspace => .Some(.Back)
+            _ => .None
+        }
+    }
+
+    fn lines(panel: ReviewPanel, columns: u64, rows: u64, _look: Look) -> Vec<Line> {
+        let count = panel.plan.drives.len()
+        let is_save = panel.plan.task is .Save
+        let title = if is_save { "Save this drive?" } else if count == 1 { "Erase this drive?" } else { "Erase these $count drives?" }
+        let help = if is_save { "The drive stays as it is." } else { "This cannot be undone." }
+        let lines = panel_head(panel.plan.task, .Review, title, help, columns, rows)
+        let foot = panel.foot(columns, rows)
+        let room = rows.saturating_sub(lines.len() + foot.len())
+        if rows >= 20 {
+            let question = if panel.unnamed.is_empty() { boxed(wrap("${panel.plan.question(columns - 8)} [y/N]", columns - 8), columns) } else { panel.name_lines(columns, rows) }
+            add_plan_body(mut lines, panel.plan, columns, room - question.len() - 1, panel.has_details)
+            lines.push(Line {})
+            for line in question { lines.push(line.clone()) }
+        } else {
+            add_plan_body(mut lines, panel.plan, columns, room, panel.has_details)
+        }
+        panel_page(move lines, foot, rows)
+    }
+}
+
+/// The question in a red frame, so that nobody reads past it.
+priv fn boxed(texts: [str], columns: u64) -> Vec<Line> {
+    let start = margin_for(columns)
+    let end = columns - start
+    let edge = std.text.repeat("─", end - start - 2)
+    let red = Paint { ink: .Vein { level: 140 } }
+    let top = indented(columns)
+    top.add("╭$edge╮", red)
+    let rows: Vec<Line> = [top]
+    for text in texts {
+        let row = indented(columns)
+        row.add("│ ", red)
+        row.add_foreign(text, end - start - 4, STRONG)
+        row.add_ending_at(end, "│", red)
+        rows.push(row)
+    }
+    let bottom = indented(columns)
+    bottom.add("╰$edge╯", red)
+    rows.push(bottom)
+    rows
+}
+
+priv fn ReviewPanel.take_name(mut panel: ReviewPanel, press: Press) -> Option<Move> {
+    match press {
+        .Escape => return .Some(.Back)
+        .Enter => {
+            if same_words(panel.typed, panel.plan.words_to_type(panel.unnamed[0])) {
+                panel.unnamed.drop_front(1)
+                panel.typed = ""
+                panel.message = ""
+                panel.calm = 0
+            } else {
+                panel.message = "That is not the name. Type it again, or press esc to go back."
+            }
+        }
+        _ => if edit_text(mut panel.typed, press) { panel.message = "" }
+    }
+    .None
+}
+
+priv fn ReviewPanel.foot(panel: ReviewPanel, columns: u64, rows: u64) -> Vec<Line> {
+    let foot: Vec<Line> = []
+    let room = columns - 2 * margin_for(columns)
+    if panel.unnamed.is_empty() {
+        if rows < 20 {
+            for text in wrap("${panel.plan.question(room)} [y/N]", room) {
+                let line = indented(columns)
+                line.add_foreign(text, room, ACCENT)
+                foot.push(line)
+            }
+        }
+        if rows >= 14 { foot.push(Line {}) }
+        let yes = match panel.plan.task {
+            .Write => "erase and write"
+            .Format => "erase"
+            .Save => "save"
+        }
+        let keys: Vec<Pair> = [Pair { keys: "y", what: yes }, Pair { keys: "enter", what: "no, stop" }, Pair { keys: "←", what: "back" }]
+        if panel.has_options { keys.push(Pair { keys: "o", what: "options" }) }
+        if panel.plan.task is .Write { keys.push(Pair { keys: "c", what: "checksum" }) }
+        keys.push(Pair { keys: "d", what: if panel.has_details { "less" } else { "details" } })
+        foot.push(keys_line(columns, keys))
+        return foot
+    }
+    if rows < 20 { for line in panel.name_lines(columns, rows) { foot.push(line.clone()) } }
+    if rows >= 14 { foot.push(Line {}) }
+    foot.push(keys_line(columns, [Pair { keys: "enter", what: "confirm the name" }, Pair { keys: "esc", what: "change drives" }]))
+    foot
+}
+
+/// Asks for the name of the next unusual drive.
+priv fn ReviewPanel.name_lines(panel: ReviewPanel, columns: u64, rows: u64) -> Vec<Line> {
+    let room = columns - 2 * margin_for(columns)
+    let at = panel.unnamed[0]
+    let why = std.text.join([concern_words(concern) for concern in panel.plan.oddities(at)], ", ")
+    let lines: Vec<Line> = []
+    if rows >= 12 {
+        for text in wrap("${tame(drive_name(panel.plan.drives[at]))} is $why.", room) {
+            let line = indented(columns)
+            line.add_foreign(text, room, CAUTION)
+            lines.push(line)
+        }
+    }
+    let ask = indented(columns)
+    ask.add("To erase it, type  ", TEXT)
+    ask.add_foreign(panel.plan.words_to_type(at), std.num.max(columns - margin_for(columns), ask.width) - ask.width, STRONG)
+    lines.push(ask)
+    for line in field_lines(panel.typed, "", columns, rows >= 18) { lines.push(line.clone()) }
+    if !panel.message.is_empty() {
+        let line = indented(columns)
+        line.add(clip(panel.message, room), CAUTION)
+        lines.push(line)
+    }
+    lines
+}
+
+/// The drives that lose everything, then what gets written.
+priv fn add_plan_body(mut lines: Vec<Line>, plan: Plan, columns: u64, room: u64, has_details: bool) {
+    let facts = plan.facts(has_details)
+    let count = plan.drives.len()
+    let details: u64 = if has_details { 1 } else { 0 }
+    let has_facts = room >= facts.len() + count + 2
+    let for_drives = if has_facts { room - facts.len() - 1 } else { room }
+    let each: u64 = if count * (3 + details) <= for_drives { 3 + details } else if count * (2 + details) <= for_drives { 2 + details } else { 1 }
+    let fits = if count * each > for_drives { for_drives.saturating_sub(1) } else { count }
+    for i in 0..std.num.min(fits, count) { add_loss(mut lines, plan, i, columns, each, has_details) }
+    if fits < count && for_drives > 0 {
+        let line = indented(columns)
+        line.add(clip("and ${count - fits} more", columns - 4), CAUTION)
+        lines.push(line)
+    }
+    if !has_facts { return }
+    if each < 3 { lines.push(Line {}) }
+    for fact in facts {
+        let line = indented(columns)
+        line.add(fact.what, QUIET)
+        line.to(margin_for(columns) + 10)
+        line.add_foreign(fact.keys, columns - margin_for(columns) - line.width, if fact.what.is_empty() { CAUTION } else { TEXT })
+        lines.push(line)
+    }
+}
+
+priv fn add_loss(mut lines: Vec<Line>, plan: Plan, i: u64, columns: u64, each: u64, has_details: bool) {
+    let drive = plan.drives[i]
+    let end = columns - margin_for(columns)
+    let first = indented(columns)
+    if plan.task is .Save { first.add("→ ", ACCENT) } else { first.add("✗ ", ACCENT) }
+    first.add_foreign(drive_name(drive), end - first.width - 10, STRONG)
+    first.add_ending_at(end, size_text(drive.size), TEXT)
+    lines.push(first)
+    if each == 1 { return }
+    let odd = std.text.join([concern_words(concern) for concern in plan.oddities(i)], ", ")
+    let second = indented(columns)
+    second.to(second.width + 2)
+    second.add_foreign("${node_name(drive)}, ${if odd.is_empty() { contents_text(drive) } else { odd.clone() }}", end - second.width, if odd.is_empty() { QUIET } else { CAUTION })
+    lines.push(second)
+    if has_details {
+        let third = indented(columns)
+        third.to(third.width + 2)
+        third.add_foreign("${drive.path}, serial ${if drive.serial.is_empty() { "unknown" } else { drive.serial.clone() }}", end - third.width, QUIET)
+        lines.push(third)
+    }
+    if each > (if has_details { 3u64 } else { 2 }) { lines.push(Line {}) }
+}
+
+/// What will happen, as short pairs. A pair without a name is a warning.
+pub fn Plan.facts(plan: Plan, has_details: bool) -> Vec<Pair> {
+    let facts: Vec<Pair> = []
+    if plan.image is .Some(image) { facts.push(Pair { what: "Write", keys: describe_image(image) }) }
+    if plan.task is .Save { facts.push(Pair { what: "Into", keys: plan.file.clone() }) }
+    for setting in plan.wishes.changed() { facts.push(Pair { what: "Option", keys: setting.words() }) }
+    let after: str = match (plan.verify, plan.eject) {
+        (true, true) => "check every byte, then eject"
+        (true, false) => "check every byte"
+        (false, true) => "eject without checking"
+        (false, false) => "leave the drive as it is, without checking"
+    }
+    facts.push(Pair { what: "Then", keys: if plan.task is .Format { if plan.eject { "eject" } else { "leave the drive connected" } } else { after } })
+    if plan.checksum is .Some(known) { facts.push(Pair { what: "Checksum", keys: "matches ${algorithm_name(known.algorithm)}" }) }
+    let (starts, is_bootable): (str, bool) = if plan.image is .Some(image) { (etch.starts_text(image, plan.wishes.layout), image.bootable) } else { ("", true) }
+    if !starts.is_empty() { facts.push(Pair { what: "Note", keys: starts }) }
+    if !is_bootable { facts.push(Pair { what: "", keys: "A computer may not start from this image." }) }
+    if has_details {
+        if plan.image is .Some(image) { facts.push(Pair { what: "File", keys: image.path.clone() }) }
+        facts.push(Pair { what: "Plan", keys: plan.id.clone() })
+    }
+    facts
+}

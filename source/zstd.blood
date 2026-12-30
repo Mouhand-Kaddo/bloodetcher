@@ -1,0 +1,48 @@
+namespace source
+
+priv const ZSTD_MAX_FRAME_HEADER: u64 = 18
+priv const ZSTD_SCAN_BUDGET_NS: u64 = 150_000_000
+
+/// Hops over block headers to add up every frame. `.None` when a frame does not say its size or the scan takes too long.
+priv fn zstd_unpacked_size(fd: std.os.Fd, size: u64, name: str) -> Option<u64> needs { std.sys.Fs } fails { Unreadable } {
+    let deadline = std.perf.now_ns() + ZSTD_SCAN_BUDGET_NS
+    let at: u64 = 0
+    let total: u64 = 0
+    while at < size {
+        if std.perf.now_ns() > deadline { return .None }
+        let head = read_range(fd, at, ZSTD_MAX_FRAME_HEADER, name)?
+        if head.len() < 8 { fail damaged(name) }
+        if starts_with_skippable_zstd_frame(head.view_of()) {
+            let skipped = std.bytes.load_u32_le(head.view_of(), 4).to_u64() + 8
+            if !fits(at, skipped, size) { fail damaged(name) }
+            at += skipped
+            continue
+        }
+        let frame = std.compress.zstd.inspect_frame_header(head.view_of()) catch { e => fail zstd_refusal(name, e) }
+        if frame.window > ZSTD_MAX_WINDOW { fail zstd_refusal(name, .WindowTooLarge) }
+        let .Some(content) = frame.content_size else { return .None }
+        if content > std.u64.MAX - total { fail damaged(name) }
+        total += content
+        let .Some(blocks_end) = zstd_skip_blocks(fd, at + frame.header_len, size, deadline, name)? else { return .None }
+        let checksum: u64 = if frame.has_checksum { 4 } else { 0 }
+        if !fits(blocks_end, checksum, size) { fail damaged(name) }
+        at = blocks_end + checksum
+    }
+    .Some(total)
+}
+
+priv fn zstd_skip_blocks(fd: std.os.Fd, start: u64, size: u64, deadline: u64, name: str) -> Option<u64> needs { std.sys.Fs } fails { Unreadable } {
+    let header = std.bytes.Bytes.with_capacity(3)
+    let at = start
+    while std.perf.now_ns() <= deadline {
+        if read_into(fd, at, 3, name, mut header)? != 3 { fail damaged(name) }
+        let bits = std.bytes.load_u24_le(header.view_of(), 0).to_u64()
+        let is_last = bits & 1 == 1
+        let is_repeated_byte = (bits >> 1) & 3 == 1
+        let stored: u64 = if is_repeated_byte { 1 } else { bits >> 3 }
+        if !fits(at, 3 + stored, size) { fail damaged(name) }
+        at += 3 + stored
+        if is_last { return .Some(at) }
+    }
+    .None
+}

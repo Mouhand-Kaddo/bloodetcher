@@ -1,0 +1,436 @@
+namespace source
+
+priv const SAMPLE_LEN: u64 = 3_000_017
+priv const IMAGE_NAME: str = "disk.img"
+
+priv fn sample_image() -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(SAMPLE_LEN)
+    let state: u64 = 88_172_645_463_325_252
+    for i in 0..SAMPLE_LEN {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        let is_noisy = i % 65_536 < 20_000
+        bytes.push(if is_noisy { (state & 0xff).to_u8() } else { (i / 4_096 % 251).to_u8() })
+    }
+    bytes[510] = 0x55
+    bytes[511] = 0xaa
+    bytes
+}
+
+priv fn run_tool(dir: str, output: str, program: str, arguments: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.os.target() is .Windows { return imitate_tool(dir, output, program, arguments)? }
+    let cmd = std.sys.command(program)
+    for argument in arguments { std.sys.arg(mut cmd, argument) }
+    cmd.cwd = dir.clone()
+    if output != "" { cmd.stdout = .File { path: std.path.join(dir, output) } }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// Packs files with what every Windows has, because it lacks the tools the tests name.
+priv fn imitate_tool(dir: str, output: str, program: str, arguments: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let names = [word.clone() for word in arguments if !word.starts_with("-") && word != "bzip2" && word != "secret"]
+    let packed: Vec<u8> = []
+    match program {
+        "gzip" => for name in names { packed.push_bytes(std.compress.gzip.compress(std.sys.Fs.read(std.path.join(dir, name))?)) }
+        "zstd" => for name in names { packed.push_bytes(std.compress.zstd.compress(std.sys.Fs.read(std.path.join(dir, name))?)) }
+        "xz" | "bzip2" => for name in names {
+            let threads: str = if arguments.any({ word => word.starts_with("--block-size") }) { "2" } else { "1" }
+            let how: Vec<str> = if program == "bzip2" { ["--bzip2"] } else { ["--xz", "--options", "xz:compression-level=0,xz:threads=$threads"] }
+            let words: Vec<str> = ["-c", "--format", "raw", "-f", "piece.tmp"]
+            words.append_cloned(how)
+            words.push(name.clone())
+            run_tar(dir, words)?
+            packed.push_bytes(std.sys.Fs.read(std.path.join(dir, "piece.tmp"))?)
+        }
+        "zip" => {
+            let words: Vec<str> = ["-c", "--format", "zip"]
+            if arguments.contains("-0q") { words.append_cloned(["--options", "zip:compression=store"]) }
+            if arguments.contains("-fz") { words.append_cloned(["--options", "zip:zip64"]) }
+            if arguments.contains("-Z") { words.append_cloned(["--options", "zip:compression=bzip2"]) }
+            if arguments.contains("-P") { words.append_cloned(["--options", "zip:encryption=traditional", "--passphrase", "secret"]) }
+            words.push("-f")
+            words.append_cloned(names)
+            return run_tar(dir, words)?
+        }
+        _ => fail std.sys.io(.NotFound, program)
+    }
+    std.sys.Fs.write(std.path.join(dir, output), packed)?
+}
+
+priv fn run_tar(dir: str, words: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(r#"C:\Windows\System32\tar.exe"#)
+    cmd.args = words.clone()
+    cmd.cwd = dir.clone()
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn drain(image: etch.Image) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process } fails { Unreadable } {
+    let collected = std.bytes.Bytes.new()
+    let sizes_are_legal = true
+    let total = stream(image, { chunk =>
+        sizes_are_legal = sizes_are_legal && chunk.len() > 0 && chunk.len() <= 4_194_304
+        collected.push_bytes(chunk)
+        true
+    })?
+    assert sizes_are_legal
+    assert total == collected.len()
+    collected
+}
+
+priv fn refusal(path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = inspect(path)?
+        "accepted"
+    } catch { Unreadable { message } => message }
+}
+
+priv fn drain_refusal(image: etch.Image) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let _ = drain(image)?
+        "accepted"
+    } catch { Unreadable { message } => message }
+}
+
+priv const ALL_PACKED: [str; 11] = [
+    "image.gz", "two.gz", "image.xz", "blocks.xz", "two.xz", "image.zst", "two.zst", "image.bz2", "deflated.zip", "stored.zip", "wide.zip"
+]
+
+priv fn expected_packing(file: str) -> etch.Packing {
+    if file.ends_with(".gz") { return .Gzip }
+    if file.ends_with(".xz") { return .Xz }
+    if file.ends_with(".zst") { return .Zstd }
+    if file.ends_with(".bz2") { return .Bzip2 }
+    .Zip
+}
+
+priv fn pack_sample(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let sample = sample_image()
+    let half = SAMPLE_LEN / 2
+    std.sys.Fs.write(std.path.join(dir, "first"), sample.slice(0, half))?
+    std.sys.Fs.write(std.path.join(dir, "second"), sample.slice(half, SAMPLE_LEN))?
+    std.sys.Fs.write(std.path.join(dir, IMAGE_NAME), sample)?
+    run_tool(dir, "image.gz", "gzip", ["-1c", IMAGE_NAME])?
+    run_tool(dir, "two.gz", "gzip", ["-1c", "first", "second"])?
+    run_tool(dir, "image.xz", "xz", ["-0c", IMAGE_NAME])?
+    run_tool(dir, "blocks.xz", "xz", ["-0c", "--block-size=300000", IMAGE_NAME])?
+    run_tool(dir, "two.xz", "xz", ["-0c", "first", "second"])?
+    run_tool(dir, "image.zst", "zstd", ["-1qc", IMAGE_NAME])?
+    run_tool(dir, "two.zst", "zstd", ["-1qc", "first", "second"])?
+    run_tool(dir, "image.bz2", "bzip2", ["-1c", IMAGE_NAME])?
+    run_tool(dir, "", "zip", ["-1q", "deflated.zip", IMAGE_NAME])?
+    run_tool(dir, "", "zip", ["-0q", "stored.zip", IMAGE_NAME])?
+    run_tool(dir, "", "zip", ["-1q", "-fz", "wide.zip", IMAGE_NAME])?
+}
+
+test "every packing unpacks to the same bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-round")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        let sample = sample_image()
+        let raw = inspect(dir.join(IMAGE_NAME)?)?
+        assert raw.packing == .Raw && raw.bootable && raw.unpacked_size == .Some(SAMPLE_LEN)
+        assert drain(raw)?.view_of() == sample.view_of()
+        for file in ALL_PACKED {
+            let image = inspect(dir.join(file)?)?
+            assert image.packing == expected_packing(file)
+            assert image.name == file && image.bootable
+            let size_is_unknown = image.packing is .Gzip | .Bzip2
+            assert image.unpacked_size == (if size_is_unknown { .None } else { .Some(SAMPLE_LEN) })
+            assert drain(image)?.view_of() == sample.view_of()
+        }
+    }
+}
+
+test "a cut or damaged file never ends in success" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-cut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        for file in ALL_PACKED {
+            let path = dir.join(file)?
+            let whole = std.sys.Fs.read(path)?
+            let image = inspect(path)?
+            let size = whole.len()
+            for kept in [size - 1, size - 9, size / 2, 40] {
+                std.sys.Fs.write(path, whole.slice(0, kept))?
+                let cut = etch.Image { packed_size: kept, ..image.clone() }
+                assert drain_refusal(cut).contains("damaged or incomplete")
+                assert drain_refusal(image).contains("changed while it was in use")
+            }
+            let corrupt = whole.clone()
+            for i in size / 2..size / 2 + 64 { corrupt[i] = corrupt[i] ^ 0x5a }
+            std.sys.Fs.write(path, corrupt)?
+            assert drain_refusal(image).contains("damaged or incomplete")
+        }
+    }
+}
+
+test "awkward file names reach every unpacker untouched" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        let sample = sample_image()
+        let name: str = if std.os.target() is .Windows { "-rf 'b' $(touch x) %PATH% \u{1f4bf} `c`; ^&" } else { "-rf \"a\" 'b' $(touch x)\n\u{1f4bf} `c`; *" }
+        for file in ALL_PACKED {
+            let odd = std.path.join(dir.path(), name)
+            std.sys.Fs.rename(dir.join(file)?, odd)?
+            let image = inspect(odd)?
+            assert image.name == name && image.packing == expected_packing(file)
+            assert drain(image)?.view_of() == sample.view_of()
+        }
+    }
+}
+
+test "a relative path with a leading dash is read as a file" {
+    provide { std.sys.Host } {
+        assert refusal("-dc") == "-dc was not found. It may have been moved or deleted."
+    }
+}
+
+@target(os: "linux")
+test "a symlinked image resolves to the real file and keeps the picked name" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        let real_dir = std.sys.Fs.resolve(dir.path())?
+        for file in ["disk.img", "image.xz", "image.bz2"] {
+            let link = dir.join("picked-$file")?
+            std.sys.Fs.symlink(file, link)?
+            let image = inspect(link)?
+            assert image.path == std.path.join(real_dir, file)
+            assert image.name == "picked-$file"
+            assert drain(image)?.len() == SAMPLE_LEN
+        }
+    }
+}
+
+priv fn is_open_here(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list("/proc/self/fd")? {
+        let target = std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? ""
+        if target == path { return true }
+    }
+    false
+}
+
+test "stopping early closes the file and ends the helper" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-stop")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        for file in ["disk.img", "image.gz", "image.xz", "image.zst", "image.bz2", "deflated.zip", "stored.zip"] {
+            let image = inspect(dir.join(file)?)?
+            let calls: u64 = 0
+            let seen: u64 = 0
+            let total = stream(image, { chunk =>
+                calls += 1
+                seen += chunk.len()
+                false
+            })?
+            assert calls == 1 && total == seen
+            if std.os.target() is .Windows { continue }
+            assert !is_open_here(image.path)?
+            let search = std.sys.command("pgrep")
+            for argument in ["-f", "--", image.path] { std.sys.arg(mut search, argument) }
+            assert std.sys.Process.run_status(search)?.status == std.sys.Exit.Code { code: 1 }
+        }
+    }
+}
+
+test "a zip must hold exactly one image" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-zip")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all(dir.join("__MACOSX/os")?)?
+        std.sys.Fs.make_dir_all(dir.join("os")?)?
+        std.sys.Fs.write(dir.join("__MACOSX/os/._a.img")?, std.bytes.of_str("junk"))?
+        std.sys.Fs.write(dir.join("os/a.img")?, std.bytes.of_str("first image"))?
+        run_tool(dir.path(), "", "zip", ["-qr", "mac.zip", "__MACOSX", "os"])?
+        let mac = inspect(dir.join("mac.zip")?)?
+        assert mac.unpacked_size == .Some(11)
+        assert drain(mac)?.to_str()? == "first image"
+        run_tool(dir.path(), "", "zip", ["-qr", "empty.zip", "__MACOSX"])?
+        assert refusal(dir.join("empty.zip")?).contains("has no image inside")
+        std.sys.Fs.write(dir.join("os/b.img")?, std.bytes.of_str("second image"))?
+        run_tool(dir.path(), "", "zip", ["-qr", "many.zip", "os"])?
+        assert refusal(dir.join("many.zip")?).contains("more than one file")
+        run_tool(dir.path(), "", "zip", ["-q", "-P", "secret", "locked.zip", "os/a.img"])?
+        assert refusal(dir.join("locked.zip")?).contains("password")
+        std.sys.Fs.write(dir.join("os/c.img")?, Vec.filled(9_000, 7))?
+        run_tool(dir.path(), "", "zip", ["-q", "-Z", "bzip2", "odd.zip", "os/c.img"])?
+        assert refusal(dir.join("odd.zip")?).contains("compression that is not supported")
+    }
+}
+
+test "formats that would be written as garbage are named and refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-foreign")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("picked.img")?
+        let cases: Vec<(str, u64, Vec<u8>)> = [
+            ("qcow2", 0, b"QFI\xfb"), ("VMDK", 0, b"KDMV"), ("VMDK", 0, b"# Disk DescriptorFile"), ("VHD ", 0, b"conectix")
+            ("VHD ", 1_536, b"conectix"), ("VHDX", 0, b"vhdxfile"), ("VDI", 64, b"\x7f\x10\xda\xbe"), ("DMG", 1_536, b"koly")
+            ("RAR", 0, b"Rar!\x1a\x07\x01\x00"), ("7z", 0, b"7z\xbc\xaf\x27\x1c"), ("LZ4", 0, b"\x04\x22\x4d\x18"), ("tar", 257, b"ustar")
+        ]
+        for (label, at, magic) in cases {
+            let bytes: Vec<u8> = Vec.filled(2_048, 0)
+            for i in 0..magic.len() { bytes[at + i] = magic[i] }
+            std.sys.Fs.write(path, bytes)?
+            assert refusal(path).contains(label)
+            if at < 1_024 {
+                std.sys.Fs.write(path, std.compress.gzip.compress(bytes))?
+                assert drain_refusal(inspect(path)?).contains(label)
+            }
+        }
+        std.sys.Fs.write(path, std.compress.gzip.compress(std.compress.gzip.compress(b"twice")))?
+        assert drain_refusal(inspect(path)?).contains("another gzip file")
+    }
+}
+
+test "things that are not image files are refused plainly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-odd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert refusal(dir.path()).contains("is a folder")
+        if std.os.target() is .Windows {
+            for device in ["NUL", "CON", r#"\\.\NUL"#] { assert refusal(device) != "accepted" }
+        } else {
+            assert refusal("/dev/null") == "null is a device or special file. Pick an image file instead."
+            run_tool(dir.path(), "", "mkfifo", ["pipe"])?
+            assert refusal(dir.join("pipe")?).contains("device or special file")
+        }
+        std.sys.Fs.write(dir.join("empty.img")?, [])?
+        assert refusal(dir.join("empty.img")?).contains("is empty")
+        std.sys.Fs.write(dir.join("secret.img")?, b"secret")?
+        let lock = std.sys.command(if std.os.target() is .Windows { "icacls" } else { "chmod" })
+        lock.args = if std.os.target() is .Windows { [dir.join("secret.img")?, "/deny", "*S-1-1-0:(R)"] } else { ["000", dir.join("secret.img")?] }
+        let _ = std.sys.Process.run(lock)?
+        assert refusal(dir.join("secret.img")?).contains("do not have permission")
+        assert refusal(dir.join("gone.img")?).contains("was not found")
+        std.sys.Fs.write(dir.join("nothing.gz")?, std.compress.gzip.compress([]))?
+        assert drain_refusal(inspect(dir.join("nothing.gz")?)?).contains("nothing inside")
+    }
+}
+
+test "a raw image without a boot record is flagged and a huge one is described at once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-boot")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("huge.img")?
+        let huge = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move huge)
+        std.sys.Fs.truncate(huge, 10_737_418_240)?
+        let started = std.perf.now_ns()
+        let image = inspect(path)?
+        assert std.perf.now_ns() - started < 100_000_000
+        assert !image.bootable && image.unpacked_size == .Some(10_737_418_240)
+        for at in [512u64, 4_096] {
+            let gpt: Vec<u8> = Vec.filled(8_192, 0)
+            let magic = b"EFI PART"
+            for i in 0..magic.len() { gpt[at + i] = magic[i] }
+            std.sys.Fs.write(path, gpt)?
+            assert inspect(path)?.bootable
+        }
+        std.sys.Fs.write(path, b"tiny")?
+        let tiny = inspect(path)?
+        assert !tiny.bootable && drain(tiny)?.to_str()? == "tiny"
+    }
+}
+
+test "a missing helper program is named" {
+    provide { std.sys.Host } {
+        let message = try {
+            require_helper("bloodetcher-no-such-tool", "os.img.xz")?
+            "accepted"
+        } catch { Unreadable { message } => message }
+        assert message == "bloodetcher-no-such-tool is needed to unpack os.img.xz. Install the bloodetcher-no-such-tool package and try again."
+    }
+}
+
+test "hostile zip offsets and xz sizes are refused without a trap" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-hostile")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write(dir.join("a.img")?, b"small image")?
+        run_tool(dir.path(), "", "zip", ["-q", "-fz", "a.zip", "a.img"])?
+        run_tool(dir.path(), "a.xz", "xz", ["-0c", "a.img"])?
+        run_tool(dir.path(), "a.zst", "zstd", ["-qc", "a.img"])?
+        let state = seed * 7_919 + 1
+        for file in ["a.zip", "a.xz", "a.zst"] {
+            let whole = std.sys.Fs.read(dir.join(file)?)?
+            let mangled_path = dir.join("mangled")?
+            for start in 0..whole.len() {
+                let mangled = whole.clone()
+                state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+                let run = state / 65_536 % 8 + 1
+                for i in start..std.num.min(start + run, whole.len()) { mangled[i] = if seed % 2 == 0 { 0xff } else { (state >> 8 & 0xff).to_u8() } }
+                std.sys.Fs.write(mangled_path, mangled)?
+                let outcome = try {
+                    drain(inspect(mangled_path)?)?.to_str() ?? "not text"
+                } catch { Unreadable { message } => message }
+                assert outcome.len() > 0
+            }
+        }
+    }
+}
+
+test "an xz file whose index is only a checksum is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-index")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = std.bytes.Bytes.from_vec(b"\xfd7zXZ\x00\x00\x00")
+        file.push_u32_le(std.hash.crc32(b"\x00\x00"))
+        file.push_u32_le(std.hash.crc32(b""))
+        file.push_u32_le(std.hash.crc32(b"\x00\x00\x00\x00\x00\x00"))
+        file.push_bytes(b"\x00\x00\x00\x00\x00\x00YZ")
+        assert file.len() == 28
+        let path = dir.join("tiny.xz")?
+        std.sys.Fs.write(path, file.into_vec())?
+        assert refusal(path) == "tiny.xz is damaged or incomplete. Download it again."
+    }
+}
+
+priv layer CacheIn(folder: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "XDG_CACHE_HOME" { .Some(folder.clone()) } else { std.sys.Env.var(name) } }
+    ..
+}
+
+@target(os: "linux")
+test "a packed Windows ISO is recognised and unpacks to the same ISO, whatever packs it" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("source-windows")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let files = windisc.windows_files(windisc.wim([windisc.noise(100, 1)], 0))
+        for (name, is_windows) in [("windows.iso", true), ("other.iso", false)] {
+            let kept = [windisc.File { path: file.path.clone(), bytes: file.bytes.clone() } for file in files if is_windows || !file.path.starts_with("sources/")]
+            std.sys.Fs.write("${dir.path()}/$name", windisc.iso(kept, .Plain))?
+            run_tool(dir.path(), "$name.gz", "gzip", ["-1c", name.clone()])?
+            run_tool(dir.path(), "$name.xz", "xz", ["-0c", name.clone()])?
+            run_tool(dir.path(), "$name.zst", "zstd", ["-qc", name.clone()])?
+            run_tool(dir.path(), "$name.bz2", "bzip2", ["-1c", name.clone()])?
+            run_tool(dir.path(), "", "zip", ["-q1", "$name.zip", name.clone()])?
+            provide { CacheIn(dir.path().clone()) } {
+                for ending in ["gz", "xz", "zst", "bz2", "zip"] {
+                    let image = inspect("${dir.path()}/$name.$ending")?
+                    assert image.windows == is_windows && !(image.packing is .Raw)
+                    let .Some(unpacked) = unpack(image, cache_home(), { _ => true })? else { fail damaged(name) }
+                    let copy = std.sys.Fs.read(unpacked.image.path) ?? []
+                    let is_ready = unpacked.image.windows == is_windows && unpacked.image.packing is .Raw
+                    unpacked.release()
+                    assert is_ready && copy == std.sys.Fs.read("${dir.path()}/$name")?
+                    match unpack(image, cache_home(), { done => done == 0 })? {
+                        .None => {}
+                        .Some(unwanted) => {
+                            unwanted.release()
+                            assert false
+                        }
+                    }
+                    assert std.sys.Fs.list("${dir.path()}/bloodetcher")?.is_empty()
+                }
+            }
+        }
+    }
+}

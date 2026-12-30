@@ -1,0 +1,334 @@
+/// Carries out a plan the user agreed to.
+namespace command
+
+priv const DISMISS_NS: u64 = 1_000_000_000
+priv const RESULT_WAIT_NS: u64 = 50_000_000
+priv const PKEXEC_DISMISSED: u8 = 126
+priv const PKEXEC_REFUSED: u8 = 127
+
+@derive(std.Json)
+priv struct ResultLine {
+    ok: bool
+    event: str
+    @std.Json(omit_empty: true) error: Option<ErrorBody>
+    cancelled: bool
+    blake3: str
+    seconds: u64
+    drives: Vec<DriveResult>
+    warnings: Vec<str>
+}
+
+priv fn run_write(request: Request) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal } fails { Failure }
+{
+    if request.may_ask() && can_walk() { return run_guided(request)? }
+    require_targets(request)?
+    write_as_planned(request)?
+}
+
+/// Everything on one screen, from the first question to the result. The terminal goes back to how it was on every way out.
+priv fn run_guided(request: Request) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal } fails { Failure }
+{
+    let watcher = std.sys.Signals.open(if std.os.target() is .Windows { [.Int, .Term, .Hup, .Quit] } else { [.Int, .Term, .Hup] }) catch {
+        std.sys.IoError { .. } => fail failure(EXIT_FAILED, "terminal_unavailable", "This terminal cannot show the screen. Use plan and write with --to instead.")
+    }
+    defer close_watcher(move watcher)
+    let screen = closed_screen()
+    defer screen.close()
+    screen.open()
+    let ready = walk_through(mut screen, watcher, request)?
+    let plan = make_plan(ready)?
+    if ready.plan != .Some(plan.id.clone()) {
+        fail failure(EXIT_PLAN, "plan_changed", "Nothing was written. The image or a drive changed after you agreed. Start again.")
+    }
+    write_agreed(plan, ready, watcher, mut screen, true)?
+}
+
+/// Whether a person is likely there to answer, with a terminal that can show a list.
+priv fn can_walk() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.Env.var("TERM") != .Some("dumb")
+}
+
+priv fn write_as_planned(request: Request) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal } fails { Failure }
+{
+    let plan = make_plan(request)?
+    plan.check(request)?
+    let .Some(agreed) = request.plan.clone() else {
+        return show_unagreed(plan, failure(EXIT_PLAN, "plan_needed", "Nothing was written. Show this plan to the user first, then run ${task_name(plan.task)} again with its id."), request.json)
+    }
+    if agreed != plan.id {
+        return show_unagreed(plan, failure(EXIT_PLAN, "plan_changed", "Nothing was written. The image, a drive or an option changed since that plan was made. Check the new plan."), request.json)
+    }
+    if plan.is_unusual() && !request.allow_unusual {
+        fail failure(EXIT_UNSAFE, "unusual_drive", "Nothing was written. A drive is built in or very large. Check that it is the right one, then add --allow-unusual.")
+    }
+    let watcher = std.sys.Signals.open(if std.os.target() is .Windows { [.Int, .Term, .Quit] } else { [.Int, .Term] }) catch {
+        std.sys.IoError { .. } => fail failure(EXIT_FAILED, "writer_unavailable", "Nothing was written, because Ctrl+C could not be set up. Try again.")
+    }
+    defer close_watcher(move watcher)
+    let screen = closed_screen()
+    defer screen.close()
+    write_agreed(plan, request, watcher, mut screen, false)?
+}
+
+priv fn close_watcher(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _already_closed = try std.sys.Signals.close(move watcher)
+}
+
+priv fn is_asked_to_stop(watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let signal = std.sys.Signals.try_recv(watcher) catch { std.sys.IoError { .. } => .None }
+    signal.is_some()
+}
+
+priv fn voice_for(json: bool) -> Voice needs { std.sys.Stdio, std.sys.Env } {
+    if json { return .Json }
+    if std.sys.Stdio.is_tty(1) && std.sys.Env.var("TERM") != .Some("dumb") { .Live } else { .Plain }
+}
+
+priv fn job_of(plan: Plan, is_guided: bool) -> etch.Job {
+    etch.Job {
+        task: plan.task, layout: plan.wishes.layout.clone(), setup: plan.wishes.setup.clone(), surface_passes: plan.wishes.surface_passes
+        image: if plan.image is .Some(image) { image.path.clone() } else { plan.file.clone() }, targets: [target_of(drive) for drive in plan.drives]
+        verify: plan.verify, eject: plan.eject, practice_dir: plan.practice_dir.clone(), max_bytes_per_second: if is_guided && !plan.practice_dir.is_empty() { etch.PRACTICE_BYTES_PER_SECOND } else { 0 }
+        image_size: if plan.image is .Some(image) { image.packed_size } else { 0 }
+        image_modified_ns: if plan.image is .Some(image) { image.modified_ns } else { 0 }
+        checksum: if plan.checksum is .Some(known) { checksum_text(known) } else { "" }
+    }
+}
+
+/// Draws how far the drives are, and takes in the keys pressed since.
+priv fn show_progress(mut screen: Screen, mut view: Dashboard, mut board: Board, now_ns: u64) needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, Terminal } {
+    screen.open()
+    view.follow(mut board, now_ns)
+    for press in screen.presses(0) {
+        screen.heed(press)
+        view.press(press)
+    }
+    screen.measure()
+    screen.show(view.lines(board.tracks, screen.columns, screen.rows, screen.look))
+}
+
+/// Unpacks an image that an install stick is made from, as the user and before any password is asked for.
+/// The plan and its checksum stay about the file the user picked.
+priv fn prepare(plan: Plan, image: etch.Image, request: Request, watcher: std.sys.SignalWatcher, mut screen: Screen) -> source.Unpacked
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Terminal } fails { Failure }
+{
+    let board = new_board(plan.task, plan.drives, voice_for(request.json))
+    let view = new_dashboard(plan, "")
+    let began_ns = std.sys.Clock.now()
+    let drawn_ns: Option<u64> = .None
+    let made = engine.unpack_for(engine.find_caller(), image, source.cache_home(), { done =>
+        let now_ns = std.sys.Clock.now()
+        let speed = (done.to_f64() * NS_PER_SECOND.to_f64() / std.num.max(now_ns - began_ns, 1).to_f64()).to_u64()
+        for target in 0..plan.drives.len() {
+            board.apply(.Progress { target, stage: .Unpacking, bytes: done, total: image.unpacked_size ?? 0, bytes_per_second: speed }, now_ns)
+        }
+        board.tell(now_ns)
+        if board.voice is .Live && has_waited(drawn_ns, now_ns, HASH_PICTURE_NS) {
+            drawn_ns = .Some(now_ns)
+            show_progress(mut screen, mut view, mut board, now_ns)
+        }
+        !view.wants_stop && !is_asked_to_stop(watcher)
+    }) catch { source.Unreadable { message } => fail failure(EXIT_FAILED, "unpack_failed", "Nothing was written. $message") }
+    let .Some(unpacked) = made else { fail stopped_early() }
+    unpacked
+}
+
+/// Makes sure that what was unpacked is still what the user agreed to.
+priv fn check_again(plan: Plan, request: Request, watcher: std.sys.SignalWatcher, mut screen: Screen)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    if !(voice_for(request.json) is .Live) { return plan.check(request)? }
+    if plan.checksum.is_none() { return }
+    compare(mut screen, watcher, request)?
+    plan.require_unchanged(request)?
+}
+
+priv fn write_unpacked(plan: Plan, image: etch.Image, request: Request, watcher: std.sys.SignalWatcher, mut screen: Screen, is_guided: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal } fails { Failure }
+{
+    let unpacked = prepare(plan, image, request, watcher, mut screen)?
+    let job = etch.Job {
+        image: unpacked.image.path.clone(), image_size: unpacked.image.packed_size, image_modified_ns: unpacked.image.modified_ns, checksum: ""
+        ..job_of(plan, is_guided)
+    }
+    let outcome = try { check_again(plan, request, watcher, mut screen)?; carry_out(plan, job, request, watcher, mut screen, is_guided)? }
+    unpacked.release()
+    outcome?
+}
+
+/// Runs an agreed plan, with the image unpacked first when an install stick needs that.
+priv fn write_agreed(plan: Plan, request: Request, watcher: std.sys.SignalWatcher, mut screen: Screen, is_guided: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal } fails { Failure }
+{
+    if plan.task is .Write && plan.image is .Some(image) && image.windows && !(image.packing is .Raw) {
+        return write_unpacked(plan, image, request, watcher, mut screen, is_guided)?
+    }
+    carry_out(plan, job_of(plan, is_guided), request, watcher, mut screen, is_guided)?
+}
+
+priv fn stopped_early() -> Failure {
+    failure(EXIT_CANCELLED, "cancelled", "Stopped before anything was written.")
+}
+
+/// Runs the writer and shows how it goes. A person who was `guided` here closes the result themselves.
+priv fn carry_out(plan: Plan, job: etch.Job, request: Request, watcher: std.sys.SignalWatcher, mut screen: Screen, is_guided: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal } fails { Failure }
+{
+    let route = choose_route(request.elevate, !plan.practice_dir.is_empty(), Helper.is_root(), has_desktop())
+    let own_path = Helper.own_path() catch {
+        std.sys.IoError { .. } => fail failure(EXIT_FAILED, "writer_unavailable", "BloodEtcher could not find its own program file. Install it again.")
+    }
+    let board = new_board(plan.task, plan.drives, voice_for(request.json))
+    let is_live = board.voice is .Live
+    let can_type = std.sys.Stdio.is_tty(0)
+    let asks_here = can_type && route is .Sudo | .Doas
+    if asks_here && is_live {
+        screen.close()
+        print("BloodEtcher needs your password to open the drives.\n")
+    }
+    if route is .Sudo && can_type && !Helper.unlock_sudo() {
+        if is_asked_to_stop(watcher) { fail stopped_early() }
+        fail failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because sudo did not accept a password.")
+    }
+    if is_asked_to_stop(watcher) { fail stopped_early() }
+    let is_elsewhere = route is .Pkexec | .Uac
+    if is_elsewhere && !is_live { note("Waiting for the password prompt on the desktop.") }
+
+    let view = new_dashboard(plan, if route is .Uac { "Answer the question from Windows" } else if is_elsewhere { "Type your password in the window that opened" } else { "" })
+    let shares_keyboard = route is .Doas && can_type
+    if is_live && !shares_keyboard { screen.open() }
+    let stopped_ns: Option<u64> = .None
+    let is_dismissed = false
+    let was_told = false
+    let has_hung_up = false
+    let ended = Helper.converse(writer_command(route, if route is .Direct { own_path } else { engine.path_for_root(own_path) }, can_type), std.json.encode(job), shares_keyboard) { bytes =>
+        let now_ns = std.sys.Clock.now()
+        board.hear(bytes, now_ns)
+        board.tell(now_ns)
+        if is_live && (board.has_heard() || !shares_keyboard) { show_progress(mut screen, mut view, mut board, now_ns) }
+        if board.ending.is_some() {
+            if has_hung_up { return .Listen }
+            has_hung_up = true
+            return .HangUp
+        }
+        if stopped_ns is .Some(since) {
+            let is_stuck_at_password = route is .Pkexec | .Uac && !board.has_heard() && now_ns >= since + DISMISS_NS
+            if !is_stuck_at_password || is_dismissed { return .Listen }
+            is_dismissed = true
+            return .Dismiss
+        }
+        if !view.wants_stop {
+            was_told = is_asked_to_stop(watcher)
+            if !was_told { return .Listen }
+        }
+        stopped_ns = .Some(now_ns)
+        view.stop()
+        if !is_live { note("Stopping.") }
+        .Cancel
+    } catch { std.sys.IoError { .. } => fail unstartable(route) }
+
+    if !board.has_heard() {
+        if stopped_ns.is_some() { fail stopped_early() }
+        fail silent_ending(route, ended, plan.task)
+    }
+    board.settle(stopped_ns.is_some())
+    let warnings = warnings_in(ended.complaint)
+    if !is_live { return conclude(board, warnings, request.json) }
+    view.finish(board, warnings)
+    if is_guided && !was_told { show_result(mut screen, watcher, mut view, mut board) }
+    screen.close()
+    print(render_all(view.summary(board, std.num.min(screen.columns, WIDEST_REPORT)), screen.look))
+    if verdict(board) is .Some(why) { why.exit } else { EXIT_OK }
+}
+
+/// Keeps the result on the screen until the person closes it.
+priv fn show_result(mut screen: Screen, watcher: std.sys.SignalWatcher, mut view: Dashboard, mut board: Board)
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Signals, Terminal }
+{
+    while !view.is_dismissed && !screen.is_deaf && !is_asked_to_stop(watcher) {
+        board.advance(std.sys.Clock.now())
+        screen.measure()
+        screen.show(view.lines(board.tracks, screen.columns, screen.rows, screen.look))
+        for press in screen.presses(RESULT_WAIT_NS) {
+            screen.heed(press)
+            view.press(press)
+        }
+    }
+}
+
+/// What to do about drives that did not finish.
+priv fn next_try(task: etch.Task) -> str {
+    match task {
+        .Write => "Do not use the ones that did not finish; write them again."
+        .Format => "Do not use the ones that did not finish; format them again."
+        .Save => "Delete the new file and save the drive again."
+    }
+}
+
+priv fn unstartable(route: Route) -> Failure {
+    match route {
+        .Direct => failure(EXIT_FAILED, "writer_unavailable", "The writer could not be started. Install BloodEtcher again.")
+        .Pkexec => failure(EXIT_PERMISSION, "permission_refused", "The password prompt could not be opened. Install polkit, or use --elevate sudo.")
+        .Uac => failure(EXIT_PERMISSION, "permission_refused", "Windows could not ask for administrator rights. Install BloodEtcher again.")
+        .Sudo => failure(EXIT_PERMISSION, "permission_refused", "sudo could not be started. Install it, or use --elevate pkexec or doas.")
+        .Doas => failure(EXIT_PERMISSION, "permission_refused", "doas could not be started. Install it, or use --elevate sudo.")
+    }
+}
+
+/// Explains a writer that ended without a single report, which nearly always means it never got permission.
+priv fn silent_ending(route: Route, ended: Ended, task: etch.Task) -> Failure {
+    match route {
+        .Uac if ended.exit == .Code(PKEXEC_DISMISSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because administrator rights were not given.")
+        .Uac if ended.exit == .Code(PKEXEC_REFUSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because Windows did not start the writer as administrator. Try again from the desktop.")
+        .Pkexec if ended.exit == .Code(PKEXEC_DISMISSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because the password prompt was closed.")
+        .Pkexec if ended.exit == .Code(PKEXEC_REFUSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because permission was refused or no password prompt is running on this desktop. Try --elevate sudo in a terminal.")
+        .Sudo | .Doas if ended.exit == .Code(1) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because permission was refused, or a password is needed and there is no terminal to type it in. Ask the user to run this command in their own terminal, or use --elevate pkexec on a desktop.")
+        _ => failure(EXIT_FAILED, "writer_stopped", "The writer stopped without saying why. ${next_try(task)}${complaint_of(ended)}")
+    }
+}
+
+priv fn complaint_of(ended: Ended) -> str {
+    let words = shown(ended.complaint)
+    if words.is_empty() { "" } else { " It printed: $words" }
+}
+
+priv fn verdict(board: Board) -> Option<Failure> {
+    let all = board.tracks.len()
+    let done = board.count(.Done)
+    if done == all { return .None }
+    if board.count(.Cancelled) > 0 { return .Some(failure(EXIT_CANCELLED, "cancelled", "Stopped. $done of $all drives finished. ${next_try(board.task)}")) }
+    if board.job_failure is .Some(message) { return .Some(failure(EXIT_FAILED, "write_failed", message)) }
+    if board.ending.is_none() { return .Some(failure(EXIT_FAILED, "writer_stopped", "The writer stopped early. $done of $all drives finished. ${next_try(board.task)}")) }
+    .Some(failure(EXIT_FAILED, "drives_failed", "$done of $all drives finished. ${next_try(board.task)}"))
+}
+
+/// What the writer said beside its reports, such as a drive that could not be ejected.
+priv fn warnings_in(complaint: str) -> Vec<str> {
+    [line.trim().clone() for line in complaint.lines() if !line.trim().is_empty()]
+}
+
+priv fn conclude(board: Board, warnings: [str], json: bool) -> u8 needs { std.sys.Stdio } {
+    let why = verdict(board)
+    let seconds: u64 = if board.ending is .Some(ending) { ending.seconds } else { 0 }
+    if json {
+        print_json(ResultLine {
+            ok: why.is_none(), event: "result", error: if why is .Some(reason) { .Some(error_body(reason)) } else { .None }
+            cancelled: board.count(.Cancelled) > 0, blake3: board.digest.clone(), seconds, drives: board.results(), warnings: warnings.to_vec()
+        })
+    } else {
+        for track in board.tracks {
+            let detail = if track.message.is_empty() { "" } else { ". ${drives.readable(track.message)}" }
+            print("${track.label()}: ${stage_name(track.stage)} after ${track.seconds} s$detail\n")
+        }
+        if !board.digest.is_empty() { print("BLAKE3${if board.task is .Write { " of the image" } else { "" }}: ${board.digest}\n") }
+    }
+    for warning in warnings { note("Warning: ${drives.readable(warning)}") }
+    if why is .Some(reason) {
+        explain(reason)
+        return reason.exit
+    }
+    EXIT_OK
+}

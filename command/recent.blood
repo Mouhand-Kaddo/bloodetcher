@@ -1,0 +1,29 @@
+/// The images someone most likely wants, for the window.
+namespace command
+
+/// An image near at hand: where it is, and its size and age in words.
+@derive(Eq, Show)
+pub struct RecentImage { pub path: str, pub name: str, pub size: u64, pub age: str }
+
+/// The newest images in Downloads and in this folder.
+pub fn recent_images(home: str, most: u64) -> Vec<RecentImage> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now_ns = std.sys.Clock.wall().ns
+    let found = images_in([downloads_folder(home), "."])
+    [RecentImage { path: one.path.clone(), name: one.name.clone(), size: one.size, age: age_text(one.modified_ns, now_ns) } for one in found[0..std.num.min(most, found.len())]]
+}
+
+/// Whether a file with this name is meant to be written to a drive.
+pub fn is_image_name(name: str) -> bool { looks_like_image(name) }
+
+/// A path for a new file called `name` in Downloads, or in the home folder, that is not taken yet. Empty when neither can be used.
+pub fn suggested_place(name: str, home: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if home.is_empty() { return "" }
+    let stem = name.strip_suffix(".img") ?? name
+    for folder in [downloads_folder(home), home.clone()] {
+        for attempt in 1..100 {
+            let numbered = if attempt == 1 { "$stem.img" } else { "$stem $attempt.img" }
+            if new_path(std.path.join_in(std.path.host_flavor(), folder, numbered)) is .Ok(path) { return path }
+        }
+    }
+    ""
+}

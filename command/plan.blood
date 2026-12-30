@@ -1,0 +1,256 @@
+/// Works out exactly what a write would erase, and names that plan with a hash.
+namespace command
+
+priv const PLAN_ID_BYTES: u64 = 16
+
+pub struct Plan {
+    id: str
+    task: etch.Task = .Write
+    image: Option<etch.Image>
+    /// The new file a drive is saved to, or empty.
+    file: str = ""
+    drives: Vec<etch.Drive>
+    verify: bool
+    eject: bool
+    practice_dir: str
+    wishes: Wishes = Wishes {}
+    checksum: Option<Checksum>
+    checksum_beside: Option<str>
+}
+
+/// Everything that must stay the same between showing a plan and carrying it out.
+@derive(std.Json)
+priv struct Fingerprint {
+    image: str
+    size: u64
+    modified_ns: i64
+    targets: Vec<etch.Target>
+    task: etch.Task = .Write
+    wishes: Wishes = Wishes {}
+    verify: bool
+    eject: bool
+    practice_dir: str
+    checksum: str
+}
+
+@derive(std.Json)
+priv struct PlanView {
+    id: str
+    task: str
+    image: Option<ImageView>
+    erases: Vec<DriveView>
+    reads: Vec<DriveView>
+    saves_to: Option<str>
+    options: Vec<str>
+    layout: etch.Layout
+    windows_setup: etch.SetupAnswers
+    test_passes: u64
+    verify: bool
+    eject: bool
+    practice: bool
+    needs_allow_unusual: bool
+    checksum: Option<ChecksumView>
+    checksum_file_beside: Option<str>
+}
+
+@derive(std.Json)
+priv struct PlanLine { ok: bool, plan: PlanView }
+
+@derive(std.Json)
+priv struct PlanFailureLine { ok: bool, error: ErrorBody, plan: PlanView }
+
+priv fn target_of(drive: etch.Drive) -> etch.Target {
+    etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
+}
+
+priv fn plan_id(move print: Fingerprint) -> str {
+    print.targets.sort_by { (a: etch.Target, b: etch.Target) -> Ordering => a.path.cmp(b.path) }
+    let digest = std.crypto.sha256(std.bytes.of_str(std.json.encode(print)).view_of())
+    std.enc.hex_str(digest[0..PLAN_ID_BYTES])
+}
+
+/// The plan for `request` as things are right now. Refuses drives that must never be written.
+priv fn make_plan(request: Request) -> Plan needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let practice_dir = if request.practice is .Some(dir) { resolve_practice(dir)? } else { "" }
+    let task = request.task()
+    let image: Option<etch.Image> = if task is .Write { .Some(read_image(request.operand)?) } else { .None }
+    let file: str = if task is .Save { new_file(request.operand)? } else { "" }
+    let checksum: Option<Checksum> = if image is .Some(known) { wanted_checksum(request, known)? } else { .None }
+    let size: u64 = 0
+    let modified_ns: i64 = 0
+    if image is .Some(known) {
+        let stat = std.sys.Fs.stat(known.path) catch {
+            std.sys.IoError { .. } => fail failure(EXIT_FAILED, "image_unreadable", "${shown(known.name)} could not be read. Check that it still exists and try again.")
+        }
+        size = stat.len
+        modified_ns = stat.modified.ns
+    }
+    let now = fresh_drives(request.practice)?
+    let chosen: Vec<etch.Drive> = []
+    for asked in request.to {
+        let drive = find_drive(asked, now)?
+        if chosen.any({ other => other.path == drive.path }) { fail usage("${shown(asked)} was given twice. Name each drive once.") }
+        chosen.push(drive)
+    }
+    for drive in chosen { refuse_unsafe(drive, task, image, file)? }
+    check_wishes(request.wishes, Subject.about(task, image, chosen))?
+    let id = plan_id(Fingerprint {
+        image: if image is .Some(known) { known.path.clone() } else { file.clone() }, size, modified_ns, task, wishes: request.wishes.clone()
+        targets: [target_of(drive) for drive in chosen]
+        verify: request.verify, eject: request.eject, practice_dir: practice_dir.clone()
+        checksum: if checksum is .Some(known) { checksum_text(known) } else { "" }
+    })
+    let beside: Option<str> = if checksum.is_none() && task is .Write { checksum_beside(request.operand) } else { .None }
+    Plan { id, task, file, wishes: request.wishes.clone(), checksum, checksum_beside: beside, image, drives: chosen, verify: request.verify, eject: request.eject, practice_dir }
+}
+
+priv fn resolve_practice(dir: str) -> str needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.resolve(dir) catch {
+        std.sys.IoError { .. } => fail failure(EXIT_FAILED, "drives_unavailable", "The practice folder ${shown(dir)} could not be read. Check that it exists and try again.")
+    }
+}
+
+/// What to know about `drive` before it is written, emptied, or saved to `file`. Reading a drive needs far less care.
+pub fn concerns_for(task: etch.Task, drive: etch.Drive, image: Option<etch.Image>, file: str) -> Vec<etch.Concern> {
+    if !(task is .Save) { return drives.concerns(drive, image) }
+    let into = etch.Image { path: file.clone(), name: "", packing: .Raw, packed_size: 0, unpacked_size: .None, bootable: false }
+    [concern for concern in drives.concerns(drive, .Some(into)) if concern is .System | .NoMedia | .HoldsImage]
+}
+
+/// The whole path of a file that does not exist yet, in a folder that does.
+pub fn new_path(typed: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = base_name(typed)
+    let folder = std.path.parent_in(std.path.host_flavor(), typed) ?? ""
+    if name.is_empty() || name == "." || name == ".." || ends_in_slash(typed) { return .Err("Give the file a name too, such as stick.img.") }
+    if !drives.is_file_name(name) { return .Err("Windows cannot use this file name. Choose one without any of < > : \" / \\ | ? *.") }
+    let real = std.sys.Fs.resolve(if folder.is_empty() { "." } else { folder }) catch {
+        std.sys.IoError { .. } => return .Err("This folder could not be opened. Choose another one.")
+    }
+    let is_folder = if (try std.sys.Fs.stat(real)) is .Ok(stat) { stat.kind is .Dir } else { false }
+    if !is_folder { return .Err("There is no such folder. Choose another one.") }
+    let path = std.path.join_in(std.path.host_flavor(), real, name)
+    if (try std.sys.Fs.lstat(path)).is_ok() { return .Err("This file is already there. Choose a new name.") }
+    .Ok(path)
+}
+
+priv fn new_file(typed: str) -> str needs { std.sys.Fs } fails { Failure } {
+    match new_path(typed) {
+        .Ok(path) => path
+        .Err(message) => fail failure(EXIT_UNSAFE, "file_refused", message)
+    }
+}
+
+priv fn refuse_unsafe(drive: etch.Drive, task: etch.Task, image: Option<etch.Image>, file: str) fails { Failure } {
+    let blocking = [concern_words(c) for c in concerns_for(task, drive, image, file) if c.blocks()]
+    if blocking.is_empty() { return }
+    if task is .Save {
+        let why = [if c is .HoldsImage { "the new file would be on it" } else { concern_words(c) } for c in concerns_for(task, drive, image, file)]
+        fail failure(EXIT_UNSAFE, "drive_unsafe", "${shown_path(drive.path)} cannot be saved: ${std.text.join(why, "; ")}. Pick another drive or file.")
+    }
+    fail failure(EXIT_UNSAFE, "drive_unsafe", "${shown_path(drive.path)} cannot be written: ${std.text.join(blocking, "; ")}. Pick another drive.")
+}
+
+pub fn Plan.is_unusual(plan: Plan) -> bool {
+    plan.drives.any { drive => !concerns_for(plan.task, drive, plan.image, plan.file).is_empty() }
+}
+
+pub fn Plan.view(plan: Plan) -> PlanView {
+    PlanView {
+        id: plan.id.clone(), task: task_name(plan.task), image: if plan.image is .Some(known) { .Some(view_image(known, plan.wishes.layout)) } else { .None }
+        erases: if plan.task is .Save { [] } else { [view_drive(drive, plan.image) for drive in plan.drives] }
+        reads: if plan.task is .Save { [view_drive(drive, .None) for drive in plan.drives] } else { [] }
+        saves_to: if plan.task is .Save { .Some(plan.file.clone()) } else { .None }
+        options: [setting.words() for setting in plan.wishes.changed()], layout: plan.wishes.layout.clone(), windows_setup: plan.wishes.setup.clone()
+        test_passes: plan.wishes.surface_passes
+        verify: plan.verify, eject: plan.eject, practice: !plan.practice_dir.is_empty(), needs_allow_unusual: plan.is_unusual()
+        checksum: view_checksum(plan.checksum), checksum_file_beside: plan.checksum_beside.clone()
+    }
+}
+
+pub fn Plan.describe(plan: Plan) -> str {
+    let text = ""
+    if plan.image is .Some(image) {
+        text.push("Image: ${describe_image(image)}\n    ${shown_path(image.path)}\n")
+        let starts = etch.starts_text(image, plan.wishes.layout, Subject.about(plan.task, plan.image, plan.drives).smallest_drive)
+        if !starts.is_empty() { text.push("    $starts\n") }
+    }
+    let these = if plan.drives.len() == 1 { "this drive" } else { "these ${plan.drives.len()} drives" }
+    if plan.task is .Save {
+        text.push("This drive is copied and stays as it is:\n")
+        for drive in plan.drives { text.push(describe_drive(drive, [])) }
+        text.push("New file: ${shown_path(plan.file)}\n")
+    } else {
+        text.push("Everything on $these will be erased:\n")
+        for drive in plan.drives { text.push(describe_drive(drive, drives.concerns(drive, plan.image))) }
+        if plan.task is .Format { text.push("Afterwards ${if plan.drives.len() == 1 { "it is" } else { "they are" }} empty and ready for files\n") }
+    }
+    for setting in plan.wishes.changed() { text.push("Option: ${shown(setting.words())}\n") }
+    if plan.checksum is .Some(known) { text.push("Checksum: matches ${algorithm_name(known.algorithm)}\n") }
+    if !(plan.task is .Format) { text.push("Checked afterwards: ${if plan.verify { "yes" } else { "no" }}\n") }
+    text.push(if plan.eject { "Ejected at the end: yes\n" } else { "Ejected at the end: no\n" })
+    text.push("Plan: ${plan.id}\n")
+    text
+}
+
+priv fn task_name(task: etch.Task) -> str {
+    match task {
+        .Write => "write"
+        .Format => "format"
+        .Save => "save"
+    }
+}
+
+/// Compares the image with its checksum, and makes sure the file stayed the same meanwhile.
+pub fn Plan.check(plan: Plan, request: Request) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let .Some(known) = plan.checksum else { return }
+    let .Some(image) = plan.image else { return }
+    check_image(image.path, known, request.json)?
+    plan.require_unchanged(request)?
+}
+
+pub fn Plan.require_unchanged(plan: Plan, request: Request) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if make_plan(request)?.id != plan.id {
+        fail failure(EXIT_PLAN, "plan_changed", "Nothing was written. The image or a drive changed while the checksum was checked. Start again.")
+    }
+}
+
+priv fn mention_checksum(beside: Option<str>) needs { std.sys.Stdio } {
+    if beside is .Some(path) { note("${shown(base_name(path))} lies beside the image. To check the image against it, add --checksum-file ${shown_path(path)}") }
+}
+
+pub fn Plan.next_step(plan: Plan) -> str {
+    let extra = if plan.is_unusual() { " --allow-unusual" } else { "" }
+    let again = match plan.task {
+        .Write => "use write with the same image, drives and options"
+        .Format => "use format with the same drives and options"
+        .Save => "use save with the same file, drive and options"
+    }
+    "Nothing has been changed. To go ahead, $again, and add --plan ${plan.id}$extra"
+}
+
+priv fn run_plan(request: Request) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, Terminal } fails { Failure } {
+    let plan = make_plan(request)?
+    plan.check(request)?
+    if request.json {
+        print_json(PlanLine { ok: true, plan: plan.view() })
+    } else if report_columns() is .Some(columns) {
+        print(render_all(plan_report(plan, columns), look_here()))
+    } else {
+        print(plan.describe())
+        mention_checksum(plan.checksum_beside)
+        note(plan.next_step())
+    }
+    EXIT_OK
+}
+
+/// Prints the plan the user has not agreed to yet.
+priv fn show_unagreed(plan: Plan, why: Failure, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        print_json(PlanFailureLine { ok: false, error: error_body(why), plan: plan.view() })
+    } else {
+        print(plan.describe())
+    }
+    explain(why)
+    if !json { note(plan.next_step()) }
+    why.exit
+}

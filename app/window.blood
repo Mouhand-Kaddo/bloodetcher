@@ -1,0 +1,231 @@
+namespace app
+
+pub const WINDOW_W: f32 = 960.0
+pub const WINDOW_H: f32 = 620.0
+priv const IDLE_LOOK_MS: u64 = 120
+priv const BUSY_LOOK_MS: u64 = 30
+
+priv fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let copying = msg is .CopyDigest | .CopyChecksum { .. }
+    let asked = s.phase == .Confirming || s.asking_to_close
+    update(mut s, move msg)
+    if copying { cmds.after(std.time.millis(1600), .CopiedShown) }
+    let asks = s.phase == .Confirming || s.asking_to_close
+    if asks && !asked { cmds.focus(safe_answer(s)) }
+    if s.quit { cmds.quit() }
+}
+
+/// The part of the wide half that scrolls.
+priv fn list_id(s: State) -> ui.Id {
+    let main = ui.key("root").child("page").child("main")
+    main.child(if s.phase == .Choosing && !(s.side is .Drives) { "side" } else { "drives" }).child("list")
+}
+
+priv const LOOK_AHEAD: f32 = 96.0
+
+/// Scrolls the list so that the keyboard can go on past the control it is on.
+/// The toolkit moves the keyboard only among controls that are in sight.
+pub fn scroll_ahead(s: State, mut w: ui.Scene<Msg>) {
+    if !w.focus_visible() { return }
+    let list = list_id(s)
+    let .Some(area) = w.rect_of(list) else { return }
+    let .Some(at) = w.rect_of(w.focused()) else { return }
+    let is_inside = at.x >= area.x && at.x + at.w <= area.x + area.w && at.y + at.h > area.y && at.y < area.y + area.h
+    let .Some(range) = w.scroll_range_of(list) else { return }
+    let below = at.y + at.h + LOOK_AHEAD - (area.y + area.h)
+    let above = area.y + LOOK_AHEAD - at.y
+    let by = if below > 0.0 { below } else if above > 0.0 { -above } else { 0.0 }
+    if is_inside && by != 0.0 && w.eph.scroll_by(list, by, range.most, w.now_ns) { w.invalidate() }
+}
+
+/// The button that changes nothing, which is where the keyboard starts in a question.
+priv fn safe_answer(s: State) -> ui.Id {
+    let veil = ui.key("root").child("veil")
+    if s.asking_to_close { veil.child("closing").child("buttons").child("stay") } else { veil.child("confirm").child("buttons").child("back") }
+}
+
+/// Why no window can open, and what works instead. One line for the terminal.
+pub fn no_window_text(has_desktop: bool) -> str {
+    let why = if std.os.target() is .Windows { "BloodEtcher could not open a window. Update your graphics driver, or sign in to the desktop." } else if has_desktop { "BloodEtcher could not open a window. Install a Vulkan driver for your graphics card, or check that the desktop is running." } else { "BloodEtcher found no desktop to open a window on." }
+    "$why You can write without a window: run bloodetcher write --help"
+}
+
+priv fn has_desktop() -> bool needs { std.sys.Env } {
+    if std.os.target() is .Windows { return true }
+    for name in ["WAYLAND_DISPLAY", "DISPLAY"] {
+        let set = std.os.env_bytes(name)
+        if set is .Some(value) && !value.is_empty() { return true }
+    }
+    false
+}
+
+/// Opens the window and keeps it, and the crew behind it, going until it is closed.
+pub fn open_window(move state: State) -> u8 needs { ui.WindowHost, win.Win32, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Threads, std.sys.Clock, std.tasks.Tasks, HandedFiles, SharedFiles } {
+    if !has_desktop() { std.sys.Stdio.eprintln(no_window_text(false)); return 2 }
+    let news = std.sync.Channel.unbounded<Msg>()
+    let ticks = std.sync.Channel.unbounded<bool>()
+    let questions = std.sync.Channel.unbounded<Question>()
+    let images = std.sync.Channel.unbounded<str>()
+    let asks = std.sync.Channel.unbounded<Pickup>()
+    let jobs = std.sync.Channel.unbounded<Assignment>()
+    let stops = std.sync.Channel.unbounded<bool>()
+    let cache = source.cache_home()
+    let caller = engine.find_caller()
+    let path_for_root = engine.path_for_root(own_path())
+    let practice_dir = state.practice_dir.clone()
+    state.own_region = command.this_region()
+    state.home = command.home_folder()
+    state.downloads = command.downloads_folder(state.home)
+    state.host = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/sys/kernel/hostname") catch { std.sys.IoError { .. } => Vec.zeroed_u8(0) }).trim().clone()
+    let home = state.home.clone()
+    let _ = questions.try_send(.Recent)
+    let status: u8 = 0
+    scope {
+        let watching = fork { watch_drives(practice_dir, ticks, news) }
+        let reading = fork { look_up(home, questions, news) }
+        let checksumming = fork { work_out_checksums(images, news) }
+        let picking = fork { pick_files(asks, news) }
+        let writing = fork { write_jobs(jobs, path_for_root, cache, caller, stops, news) }
+        status = keep_window(move state, news, questions, images, asks, jobs, stops)
+        ticks.close()
+        questions.close()
+        images.close()
+        asks.close()
+        jobs.close()
+        stops.close()
+        std.tasks.Task.join_ok(move watching)
+        std.tasks.Task.join_ok(move reading)
+        std.tasks.Task.join_ok(move checksumming)
+        std.tasks.Task.join_ok(move picking)
+        std.tasks.Task.join_ok(move writing)
+    }
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move ticks)
+    std.sync.Channel.release(move questions)
+    std.sync.Channel.release(move images)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move stops)
+    if status != 0 { std.sys.Stdio.eprintln(no_window_text(true)) }
+    status
+}
+
+priv fn first_family(mut sh: ui.Window, face: u8, families: [str], weight: u8) needs { ui.WindowHost } {
+    for family in families { if sh.font(face, family, weight) { return } }
+}
+
+/// Loads right-to-left faces into the open window, taking the first family that is installed.
+pub fn add_rtl_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+        first_family(mut sh, ARABIC, ARABIC_FAMILIES, 0)
+        first_family(mut sh, ARABIC_BOLD, ARABIC_FAMILIES, 2)
+        first_family(mut sh, HEBREW, HEBREW_FAMILIES, 0)
+        first_family(mut sh, HEBREW_BOLD, HEBREW_FAMILIES, 2)
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
+/// Registers the extra faces `font_for` picks from.
+pub fn add_fonts(mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    r.font(EAST_ASIAN, EAST_ASIAN_FAMILY, 0)
+    r.font(EAST_ASIAN_BOLD, EAST_ASIAN_FAMILY, 2)
+}
+
+priv struct Sight { tip_place: Option<ui.Rect> = .None, focus: ui.Id }
+
+/// What the window shows right now: where the explained control is, and whether the keyboard moved near an edge.
+priv fn look_at(mut r: ui.app.Runner<ui.app.Main, Msg>, s: State, focus_seen: ui.Id) -> Sight {
+    let nothing = Sight { focus: focus_seen }
+    let .Some(at) = r.find_slot(ui.app.MAIN) else { return nothing }
+    let .Some(slot) = r.take_slot(at) else { return nothing }
+    let focus = slot.session.scene.focused()
+    let sight = Sight {
+        focus, tip_place: if s.tip is .Some(tip) { slot.session.scene.rect_of(tip.id) } else { .None }
+    }
+    if focus != focus_seen { scroll_ahead(s, mut slot.session.scene) }
+    r.restore_slot(at, move slot)
+    sight
+}
+
+priv fn copied_text(mut r: ui.app.Runner<ui.app.Main, Msg>) -> str needs { ui.WindowHost } {
+    let text = ""
+    let _ = r.with_window(ui.app.MAIN) { mut sh => text = sh.clipboard_read() ?? "" }
+    text
+}
+
+priv fn keep_window(
+    move state: State,
+    news: std.sync.Channel<Msg>,
+    questions: std.sync.Channel<Question>,
+    images: std.sync.Channel<str>,
+    asks: std.sync.Channel<Pickup>,
+    jobs: std.sync.Channel<Assignment>,
+    stops: std.sync.Channel<bool>,
+) -> u8 needs { ui.WindowHost, win.Win32, HandedFiles } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    add_fonts(mut r)
+    let s = move state
+    let title = if s.is_practice() { "BloodEtcher (practice)" } else { "BloodEtcher" }
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: WINDOW_W, h: WINDOW_H }
+            min: .Some(ui.Size { w: 480.0, h: 480.0 })
+            close: .Ask
+        }
+    }
+    let dressed = false
+    let calmer = Calmer {}
+    let focus_seen = ui.Id.none()
+    while r.next(
+        mut s,
+        { _, mut sh => sh.window_with(ui.app.MAIN, title, spec); sh.on_close(.WindowClosing) },
+        { _, s, mut v => draw(s, mut v) },
+        on,
+    ) {
+        if r.has_open_error(ui.app.MAIN) { return 2 }
+        if !dressed {
+            add_rtl_fonts(mut r)
+            dressed = true
+        }
+        while news.try_recv() is .Ok(msg) {
+            let _ = r.send(mut s, ui.app.MAIN, move msg, on)
+        }
+        HandedFiles.welcome(if s.takes_files() { 1 } else { 0 })
+        let is_hovering = HandedFiles.hovering() != 0
+        if is_hovering != s.is_hovering { let _ = r.send(mut s, ui.app.MAIN, .FilesHovering(is_hovering), on) }
+        if next_parcel() is .Some(parcel) {
+            if parcel.is_pasted && parcel.text.is_empty() && parcel.portal_key.is_empty() { parcel.text = copied_text(mut r) }
+            let _ = r.send(mut s, ui.app.MAIN, .ParcelArrived(move parcel), on)
+        }
+        let sight = look_at(mut r, s, focus_seen)
+        focus_seen = sight.focus
+        if s.follow_tip(sight.tip_place) { r.invalidate(ui.app.MAIN) }
+        for order in move std.mem.take(mut s.orders) {
+            match move order {
+                .OpenPicker(folder) => { let _ = asks.try_send(.Image(move folder)) }
+                .OpenPlacePicker(name) => { let _ = asks.try_send(.Place(move name)) }
+                .Inspect(path) => { let _ = questions.try_send(.Image(move path)) }
+                .CheckPlace(path) => { let _ = questions.try_send(.Place(move path)) }
+                .SuggestPlace(name) => { let _ = questions.try_send(.SuggestPlace(move name)) }
+                .AskPortal(parcel) => { let _ = questions.try_send(.Portal(move parcel)) }
+                .Paste => if HandedFiles.paste() == 0 {
+                    let parcel = Parcel { text: copied_text(mut r), is_pasted: true }
+                    let _ = r.send(mut s, ui.app.MAIN, .ParcelArrived(move parcel), on)
+                }
+                .WorkOutChecksums(path) => { let _ = images.try_send(move path) }
+                .Write(job) => { let _ = jobs.try_send(move job) }
+                .StopWriter => { let _ = stops.try_send(true) }
+                .Copy(text) => { let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) } }
+            }
+        }
+        let is_busy = s.phase == .Writing || !s.reading.is_empty() || s.picker_open || s.is_checksumming || s.task is .Save || is_hovering || HandedFiles.arriving() != 0
+        if calmer.is_watching() && calmer.wants_frame(if is_busy { .None } else { win.amd_effort() }) {
+            r.invalidate(ui.app.MAIN)
+            r.set_idle_wait_ms(1)
+        } else {
+            r.set_idle_wait_ms(if is_busy { BUSY_LOOK_MS } else { IDLE_LOOK_MS })
+        }
+    }
+    0
+}

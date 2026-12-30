@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+if command -v apt-get >/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  rm -f /etc/dpkg/dpkg.cfg.d/docker /etc/dpkg/dpkg.cfg.d/excludes
+  apt-get update -qq
+  apt-get install -y -qq systemd systemd-sysv dbus sudo python3 xvfb x11-utils xdotool imagemagick fuse3 man-db desktop-file-utils udev >/dev/null
+elif command -v dnf >/dev/null; then
+  sed -i /tsflags=nodocs/d /etc/dnf/dnf.conf
+  dnf install -y -q systemd dbus-daemon sudo python3 xorg-x11-server-Xvfb xwininfo xdotool ImageMagick fuse3 man-db desktop-file-utils util-linux systemd-udev >/dev/null
+elif command -v zypper >/dev/null; then
+  zypper --quiet --non-interactive install systemd dbus-1 sudo python3 xorg-x11-server-Xvfb xwininfo xdotool ImageMagick fuse3 man groff-full desktop-file-utils util-linux util-linux-systemd shadow >/dev/null
+  grep -rlE '^ *solver.onlyRequires' /etc/zypp /usr/etc/zypp 2>/dev/null | xargs -r sed -i '/^ *solver.onlyRequires/d'
+else
+  sed -i /NoExtract/d /etc/pacman.conf
+  pacman -Syu --noconfirm --needed base-devel dbus sudo python xorg-server-xvfb xorg-xwininfo xdotool imagemagick fuse3 man-db desktop-file-utils >/dev/null
+fi
+systemctl mask systemd-udevd.service systemd-udevd-kernel.socket systemd-udevd-control.socket systemd-udev-trigger.service getty.target console-getty.service systemd-logind.service >/dev/null 2>&1
+if getent passwd ubuntu >/dev/null; then userdel ubuntu; fi
+if [ -x /usr/bin/man.REAL ]; then mv /usr/bin/man.REAL /usr/bin/man; fi
+useradd --create-home --shell /bin/bash ada
+chmod 700 /home/ada
+printf '%s\n' 'ada:correct horse' 'root:correct horse' | chpasswd
+for group in sudo wheel; do
+  if getent group "$group" >/dev/null; then usermod --append --groups "$group" ada; fi
+done
+mkdir -p /etc/sudoers.d
+echo 'ada ALL=(ALL) ALL' >/etc/sudoers.d/ada
+echo 'Defaults !targetpw' >>/etc/sudoers.d/ada
+chmod 440 /etc/sudoers.d/ada

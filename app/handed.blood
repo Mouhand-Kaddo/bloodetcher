@@ -1,0 +1,105 @@
+/// Files that are dropped on the window or pasted into it.
+namespace app
+
+/// What the native side knows about files from other programs. Everything runs on the window's own thread.
+extern service HandedFiles {
+    fn welcome(is_welcome: u32) = "bloodetcher_files_welcome"
+    fn hovering() -> u32 = "bloodetcher_files_hovering"
+    fn arriving() -> u32 = "bloodetcher_files_arriving"
+    fn paste() -> u32 = "bloodetcher_files_paste"
+    fn take(mut out: [u8]) -> i64 = "bloodetcher_files_take"
+}
+
+shareable extern service SharedFiles {
+    fn host_path(path: [u8], mut out: [u8]) -> i64 = "bloodetcher_files_host_path"
+}
+
+priv const LONGEST_HANDOVER: u64 = 600000
+priv const LONGEST_PATH: u64 = 8192
+
+/// What another program handed over: file links or a path, and a key when the desktop's portal has the real paths.
+@derive(Eq, Show)
+pub struct Parcel { pub text: str = "", pub portal_key: str = "", pub is_pasted: bool = false }
+
+/// The file someone means, or why there is none.
+@derive(Eq, Show)
+pub enum Handed { File(str), Refused(str), Nothing }
+
+/// The parcel that has fully arrived, if any.
+pub fn next_parcel() -> Option<Parcel> needs { HandedFiles } {
+    let room = Vec.zeroed_u8(LONGEST_HANDOVER)
+    let length = HandedFiles.take(mut room)
+    if length < 1 { return .None }
+    let said = std.text.from_utf8_lossy(room[1..length.to_u64()])
+    let cut = said.find("\n") ?? said.len()
+    let key = said[0..cut].clone()
+    .Some(Parcel {
+        portal_key: if is_portal_key(key) { key } else { "" }
+        text: if cut < said.len() { said[cut + 1..said.len()].clone() } else { "" }
+        is_pasted: room[0] == 'p'
+    })
+}
+
+/// The portal hands out short keys of letters and digits. Anything else is not worth asking it about.
+priv fn is_portal_key(key: str) -> bool {
+    key.len() <= 128 && std.bytes.of_str(key).all { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' }
+}
+
+/// The one file that `text` names. `home` and `host` are this user's folder and this computer's name.
+pub fn handed_file(text: str, home: str, host: str) -> Handed {
+    let lines = [unquoted(line) for line in text.replace("\0", "\n").lines() if !line.trim().is_empty() && !line.starts_with("#")]
+    if lines.is_empty() || !is_file_like(lines[0]) { return .Nothing }
+    if lines.len() > 1 { return .Refused(ONE_AT_A_TIME) }
+    let line = lines[0].clone()
+    if line.starts_with("~/") { return if home.is_empty() { .Nothing } else { .File(std.path.join_in(std.path.host_flavor(), home, line[2..line.len()].clone())) } }
+    if is_whole_path(line) { return .File(line) }
+    if !line.starts_with("file:") { return .Refused("This is a link, not a file. Download the image first.") }
+    linked_file(line[5..line.len()], host)
+}
+
+priv fn unquoted(line: str) -> str {
+    let text = line.trim()
+    let is_quoted = text.len() >= 2 && ((text.starts_with("'") && text.ends_with("'")) || (text.starts_with("\"") && text.ends_with("\"")))
+    if is_quoted { text[1..text.len() - 1].clone() } else { text.clone() }
+}
+
+/// Whether `line` is a path from the top, such as `/srv/os.iso`, or `C:\os.iso` and `\\server\os.iso` on Windows.
+priv fn is_whole_path(line: str) -> bool { line.starts_with("/") || (std.os.target() is .Windows && std.path.is_abs_in(std.path.host_flavor(), line)) }
+
+priv fn is_file_like(line: str) -> bool { is_whole_path(line) || line.starts_with("~/") || line.starts_with("file:/") || line.contains(":\u{2f}/") }
+
+/// The path in a file link without its "file:".
+priv fn linked_file(rest: str, host: str) -> Handed {
+    let encoded: str = rest.clone()
+    if rest.starts_with("\u{2f}/") {
+        let after = rest[2..rest.len()].clone()
+        let cut = after.find("/") ?? (return .Nothing)
+        let named = std.text.ascii_lower_str(after[0..cut].clone())
+        if !named.is_empty() && named != "localhost" && named != std.text.ascii_lower_str(host) { return .Refused("This file is on another computer. Copy it here first.") }
+        encoded = after[cut..after.len()].clone()
+    }
+    let bytes = std.enc.percent_decode_bytes(std.bytes.of_str(encoded)) catch { std.Malformed { .. } => return .Refused(UNREADABLE_NAME) }
+    let path = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .Refused(UNREADABLE_NAME) }
+    if path.contains("\0") { return .Refused(UNREADABLE_NAME) }
+    .File(if std.os.target() is .Windows { linked_windows_path(path) } else { path })
+}
+
+/// `C:\os.iso` for the `/C:/os.iso` that a file link holds.
+priv fn linked_windows_path(path: str) -> str {
+    let has_drive = path.len() > 3 && path.starts_with("/") && path.byte(2) == ':'
+    if !has_drive { return path.clone() }
+    let local: str = path[1..path.len()].clone()
+    local.replace("/", r#"\"#)
+}
+
+priv const ONE_AT_A_TIME: str = "Use one image at a time."
+priv const UNREADABLE_NAME: str = "This file's name cannot be read. Rename it, then try again."
+
+/// Where a file really is when the desktop's document portal handed over a stand-in path.
+pub fn real_place(path: str) -> str needs { SharedFiles } {
+    if !path.contains("/doc/") { return path.clone() }
+    let room = Vec.zeroed_u8(LONGEST_PATH)
+    let length = SharedFiles.host_path(std.bytes.of_str(path), mut room)
+    if length < 1 { return path.clone() }
+    std.text.from_utf8(room[0..length.to_u64()].to_vec()) catch { std.Malformed { .. } => path.clone() }
+}

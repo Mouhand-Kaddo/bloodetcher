@@ -1,0 +1,72 @@
+namespace command
+
+priv fn target(path: str, serial: str, size: u64) -> etch.Target {
+    etch.Target { path: path.clone(), serial: serial.clone(), size }
+}
+
+priv fn usual() -> Fingerprint {
+    Fingerprint {
+        image: "/a.iso", size: 10, modified_ns: 5, verify: true, eject: true, practice_dir: "", checksum: ""
+        targets: [target("/dev/sdb", "S1", 100), target("/dev/sdc", "S2", 200)]
+    }
+}
+
+test "the plan id ignores the order of the drives" {
+    let swapped = Fingerprint { targets: [target("/dev/sdc", "S2", 200), target("/dev/sdb", "S1", 100)], ..usual() }
+    assert plan_id(usual()) == plan_id(swapped)
+    assert plan_id(usual()).len() == 32
+}
+
+test "the plan id changes with everything that matters" {
+    let ids: Vec<str> = [
+        plan_id(usual())
+        plan_id(Fingerprint { image: "/b.iso", ..usual() })
+        plan_id(Fingerprint { size: 11, ..usual() })
+        plan_id(Fingerprint { modified_ns: 6, ..usual() })
+        plan_id(Fingerprint { verify: false, ..usual() })
+        plan_id(Fingerprint { eject: false, ..usual() })
+        plan_id(Fingerprint { checksum: "sha256:00", ..usual() })
+        plan_id(Fingerprint { practice_dir: "/p", ..usual() })
+        plan_id(Fingerprint { targets: [target("/dev/sdb", "S1", 100)], ..usual() })
+        plan_id(Fingerprint { targets: [target("/dev/sdb", "S9", 100), target("/dev/sdc", "S2", 200)], ..usual() })
+        plan_id(Fingerprint { targets: [etch.Target { sequence: 5, ..target("/dev/sdb", "S1", 100) }, target("/dev/sdc", "S2", 200)], ..usual() })
+        plan_id(Fingerprint { targets: [target("/dev/sdb", "S1", 101), target("/dev/sdc", "S2", 200)], ..usual() })
+        plan_id(Fingerprint { targets: [target("/dev/sdd", "S1", 100), target("/dev/sdc", "S2", 200)], ..usual() })
+    ]
+    for i in 0..ids.len() {
+        for j in 0..i { assert ids[i] != ids[j] }
+    }
+}
+
+test "sizes read like the label on the box" {
+    assert size_text(0) == "0 B" && size_text(999) == "999 B"
+    assert size_text(1000) == "1 kB" && size_text(31_914_983_424) == "31.9 GB"
+    assert size_text(std.u64.MAX) == "18.4 EB"
+}
+
+test "disguises are escaped in JSON and come back unchanged" {
+    let raw = "a\u{202e}b\u{200b}c\u{9b}é\u{1f4a3}\"\\\n"
+    let line = escape_disguises(std.json.encode(TextLine { ok: true, text: raw.clone() }))
+    assert !line.contains("\u{202e}") && line.contains("\\u202e") && line.contains("é")
+    assert std.json.decode<TextLine>(line)?.text == raw
+}
+
+test "a plan says when it makes a Windows install stick and which computers it starts" {
+    let image = etch.Image { path: "/w.iso", name: "w.iso", packing: .Raw, packed_size: 7_000_000_000, unpacked_size: .Some(7_100_000_000), bootable: true, windows: true, starts_on: .Uefi }
+    let plan = Plan { id: "1", checksum: .None, checksum_beside: .None, image: .Some(image.clone()), drives: [], verify: true, eject: true, practice_dir: "" }
+    assert plan.describe().contains("makes a Windows install stick")
+    assert plan.describe().contains(etch.UEFI_ONLY)
+    assert (plan.view().image is .Some(shown_image) && shown_image.windows_install_stick)
+    let both = etch.Image { starts_on: .UefiAndBios, ..image.clone() }
+    for (one, starts) in [(image.clone(), Option<str>.Some(etch.UEFI_ONLY)), (both, .Some(etch.ANY_FIRMWARE)), (etch.Image { starts_on: .Automatic, ..image.clone() }, .None)] {
+        let known = Plan { image: .Some(one.clone()), ..plan.clone() }
+        let notes = [fact.keys.clone() for fact in known.facts(false) if fact.what == "Note"]
+        let report = std.text.join([line.words().trim() for line in image_report(one, .None, .None, .None, 200)], "\n")
+        assert (known.view().image is .Some(told) && told.starts == starts)
+        assert view_image(one, etch.Layout {}).starts == starts
+        if starts is .Some(sentence) { assert notes == [sentence.clone()] && known.describe().contains(sentence) && report.contains("Windows install stick. $sentence") }
+        if starts.is_none() { assert notes.is_empty() && !report.contains("Starts") }
+    }
+    let other = Plan { image: .Some(etch.Image { windows: false, starts_on: .Automatic, ..image }), ..plan }
+    assert !other.describe().contains("Windows")
+}

@@ -1,0 +1,241 @@
+namespace command
+
+priv fn windows_iso() -> etch.Image {
+    etch.Image { path: "/w.iso", name: "w.iso", packing: .Raw, packed_size: 7 * GB, unpacked_size: .Some(7 * GB), bootable: true, windows: true }
+}
+
+priv fn linux_iso() -> etch.Image { etch.Image { name: "ubuntu.iso", windows: false, ..windows_iso() } }
+
+test "Automatic says which computers and which table it means for this very image" {
+    for (starts_on, computers, table) in [
+        (etch.Firmware.UefiAndBios, "Automatic (both)", "Automatic (MBR)")
+        (.Uefi, "Automatic (UEFI)", "Automatic (GPT)")
+        (.Automatic, "Automatic", "Automatic")
+    ] {
+        let subject = Subject { image: .Some(etch.Image { starts_on, ..windows_iso() }), ..windows_stick() }
+        assert Setting.Computers(.Automatic).choice(Wishes {}, subject) == computers
+        assert Setting.Table(.Automatic).choice(Wishes {}, subject) == table
+        assert why_not(.Computers(.Bios), Wishes {}, subject).is_empty() == !(starts_on is .Uefi)
+        assert !(Topic.Computers.values(Wishes {}, subject).contains(.Computers(starts_on))) || starts_on is .Automatic
+    }
+}
+
+priv fn windows_stick() -> Subject { Subject { task: .Write, image: .Some(windows_iso()), smallest_drive: 32 * GB, largest_drive: 32 * GB } }
+
+priv fn wishing(settings: [Setting]) -> Wishes {
+    let wishes = Wishes {}
+    for setting in settings { wishes.set(setting) }
+    wishes
+}
+
+test "on a drive past the reach of an MBR, Automatic with NTFS means UEFI and GPT, and old BIOS cannot be picked" {
+    let subject = Subject { image: .Some(etch.Image { starts_on: .UefiAndBios, ..windows_iso() }), smallest_drive: 5000 * GB, largest_drive: 5000 * GB, ..windows_stick() }
+    let ntfs = wishing([.FileSystem(.Ntfs)])
+    assert Setting.Computers(.Automatic).choice(ntfs, subject) == "Automatic (UEFI)" && Setting.Table(.Automatic).choice(ntfs, subject) == "Automatic (GPT)"
+    assert !why_not(.Computers(.Bios), ntfs, subject).is_empty() && why_not(.Computers(.Bios), ntfs, windows_stick()).is_empty()
+}
+
+test "nothing is changed until something is" {
+    assert Wishes {}.changed().is_empty()
+    let own = Region { locale: "en-GB", time_zone: "GMT Standard Time" }
+    let all: Vec<Setting> = [
+        .Use(.Portable), .Computers(.Uefi), .Table(.Mbr), .FileSystem(.Ntfs), .Cluster(4096), .Name("A"), .LongName(false), .FullFormat(true), .KeepFiles(GB)
+        .Test(2), .Requirements(true), .OnlineAccount(true), .Account("sam"), .ThisRegion(own), .Data(true), .Encryption(true), .Extras(true)
+    ]
+    let wishes = wishing(all)
+    assert wishes.changed().len() == all.len() && ALL_TOPICS.len() == all.len()
+    for setting in all { assert wishes.get(setting.topic()) == setting && !setting.words().is_empty() && !flag_for(setting.topic()).is_empty() }
+}
+
+test "options that cannot go together refuse each other, whichever came first" {
+    let subject = windows_stick()
+    let pairs: Vec<(Setting, Setting)> = [
+        (.Computers(.Bios), .Table(.Gpt)), (.Computers(.UefiAndBios), .Table(.Gpt)), (.Use(.Portable), .FileSystem(.Fat32))
+    ]
+    for pair in pairs {
+        assert !why_not(pair.1, wishing([pair.0.clone()]), subject).is_empty()
+        assert !why_not(pair.0, wishing([pair.1.clone()]), subject).is_empty()
+        assert !wishing([pair.0.clone(), pair.1.clone()]).problem(subject).is_empty()
+        assert why_not(pair.0, Wishes {}, subject).is_empty() && why_not(pair.1, Wishes {}, subject).is_empty()
+    }
+    assert !why_not(.FileSystem(.Ext4), Wishes {}, subject).is_empty()
+    assert why_not(.FileSystem(.Ext4), Wishes {}, Subject { task: .Format }).is_empty() == !(std.os.target() is .Windows)
+}
+
+test "each image and task shows only what applies" {
+    let windows = windows_stick().topics(Wishes {})
+    assert windows.contains(.Account) && windows.contains(.Test) && !windows.contains(.KeepFiles)
+    assert !windows_stick().topics(wishing([.Use(.Portable)])).contains(.Requirements)
+    let linux = Subject { task: .Write, image: .Some(linux_iso()) }
+    assert fitting_topics(linux, Wishes {}) == [Topic.KeepFiles, .Test]
+    assert Subject { task: .Write, image: .Some(etch.Image { name: "pi.img.xz", ..linux_iso() }) }.topics(Wishes {}) == [Topic.Test]
+    assert Subject { task: .Save }.topics(Wishes {}).is_empty()
+    let left = wishing([.Account("sam"), .Test(1)]).only_for(linux)
+    assert left.changed() == [Setting.Test(1)]
+}
+
+test "what the writer cannot do yet is offered nowhere" {
+    let subjects = [windows_stick(), Subject { image: .Some(linux_iso()), ..windows_stick() }]
+    for subject in subjects { for topic in subject.topics(Wishes {}) { assert topic.is_offered() } }
+    for verb in [Verb.Plan, .Write] {
+        for known in FLAGS { assert help_for(verb).contains("  ${known.0} ") == known.1.is_offered() }
+    }
+    for known in FLAGS {
+        if !known.1.is_offered() { assert refusal_of(["plan", "a", "--to", "b", known.0.clone(), "8GB"]).contains(known.0) }
+    }
+}
+
+test "clusters fit the file system and the drive" {
+    let format = Subject { task: .Format, smallest_drive: 2 * GB, largest_drive: 2 * GB }
+    assert !why_not(.Cluster(65_536), Wishes {}, format).is_empty()
+    assert why_not(.Cluster(65_536), wishing([.FileSystem(.ExFat)]), format).is_empty()
+    assert !why_not(.Cluster(8192), wishing([.FileSystem(.Ext4)]), format).is_empty()
+    assert !why_not(.FileSystem(.Ext4), wishing([.Cluster(8192)]), format).is_empty()
+    assert !why_not(.Table(.Mbr), Wishes {}, Subject { task: .Format, largest_drive: 4000 * GB }).is_empty()
+}
+
+test "names are checked before Windows or a drive gets to refuse them" {
+    let subject = windows_stick()
+    for name in ["TWELVE CHARS", "a/b", "ذاكرة", "\u{1f9db}", "a\u{202e}b", " ", "<script>"] { assert !why_not(.Name(name.clone()), Wishes {}, subject).is_empty() }
+    for name in ["", "WIN11", "My stick-1"] { assert why_not(.Name(name.clone()), Wishes {}, subject).is_empty() }
+    assert why_not(.Name("ذاكرة سام"), wishing([.FileSystem(.Ntfs)]), subject).is_empty()
+    assert why_not(.FileSystem(.Fat32), wishing([.FileSystem(.Ntfs), .Name("ذاكرة سام")]), subject).contains("name")
+    for name in ["administrator", "Guest", "a@b", "ends.", " sam", "a\u{0}b", "abcdefghijklmnopqrstu", "<b>x</b>", "sam\u{200b}"] { assert !why_not(.Account(name.clone()), Wishes {}, subject).is_empty() }
+    for name in ["sam", "Sam Lee", "سامي", "\u{1f9db}"] { assert why_not(.Account(name.clone()), Wishes {}, subject).is_empty() }
+}
+
+test "room for files must fit beside the image" {
+    let subject = Subject { task: .Write, image: .Some(linux_iso()), smallest_drive: 16 * GB, largest_drive: 32 * GB }
+    assert why_not(.KeepFiles(8 * GB), Wishes {}, subject).is_empty()
+    assert why_not(.KeepFiles(16 * GB), Wishes {}, subject).contains("9 GB left")
+}
+
+test "testing says how long it takes" {
+    assert test_time(wishing([.Test(2)]), windows_stick()) == "about 46 minutes"
+    assert test_time(Wishes {}, windows_stick()) == "" && test_time(wishing([.Test(1)]), Subject { task: .Format }) == ""
+}
+
+test "an automatic choice says what it picks when that is certain" {
+    let format = Subject { task: .Format, smallest_drive: 16 * GB, largest_drive: 16 * GB }
+    assert Setting.FileSystem(.Automatic).choice(Wishes {}, format) == "Automatic (FAT32)"
+    assert Setting.FileSystem(.Automatic).choice(Wishes {}, Subject { largest_drive: 64 * GB, ..format }) == "Automatic"
+    assert Setting.FileSystem(.Automatic).choice(wishing([.Use(.Portable)]), windows_stick()) == "Automatic (NTFS)"
+    assert Setting.Table(.Automatic).choice(wishing([.Computers(.Bios)]), windows_stick()) == "Automatic (MBR)"
+}
+
+test "this computer's language and time zone get their Windows names" {
+    assert windows_locale("en_GB.UTF-8") == "en-GB" && windows_locale("sr_RS.UTF-8@latin") == "sr-Latn-RS"
+    assert windows_locale("es_419") == "es-419"
+    for posix in ["C", "C.UTF-8", "POSIX", "", "en", "en_<b>", "../..", "en_DK.UTF-8"] { assert windows_locale(posix) == "" }
+    let known = [("Asia/Dubai", "Arabian Standard Time"), ("Europe/London", "GMT Standard Time"), ("America/New_York", "Eastern Standard Time"), ("Asia/Kolkata", "India Standard Time"), ("Europe/Kyiv", "FLE Standard Time")]
+    for zone in known { assert windows_zone(zone.0) == zone.1 }
+    assert windows_zone("Nowhere/Land") == "" && windows_zone("") == ""
+    assert region_in("en-GB\r\nGMT Standard Time\r\n") == Region { locale: "en-GB", time_zone: "GMT Standard Time" }
+    assert region_in("xx-<b>\nNowhere Time\n") == Region {} && region_in("") == Region {} && region_in("en-GB") == Region {}
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from([("TZ", ":Asia/Tokyo"), ("LANG", "ja_JP.UTF-8"), ("LC_ALL", "")])?) } {
+        assert this_region() == Region { locale: "ja-JP", time_zone: "Tokyo Standard Time" }
+    }
+}
+
+test "every flag changes its own option, and only for the right verbs" {
+    let words: Vec<str> = ["plan", "w.iso", "--to", "/dev/sdb", "--computers", "both", "--table=mbr", "--file-system", "NTFS", "--cluster-size", "64K", "--name", "A b", "--short-name-only", "--full-format", "--test", "4", "--skip-checks", "--no-online-account", "--account", "sam", "--language", "en-GB", "--time-zone", "europe/london", "--less-data", "--no-encryption", "--no-extras"]
+    if Topic.Use.is_offered() { words.push("--run-from-stick") }
+    if Topic.KeepFiles.is_offered() { words.append_move(["--keep-files", "8GB"]) }
+    assert refusal_of(words).contains("--time-zone")
+    let request = parse([if word == "europe/london" { "Europe/London" } else { word.clone() } for word in words])?
+    assert request.wishes.changed().len() == [topic for topic in ALL_TOPICS if topic.is_offered()].len()
+    assert request.wishes.layout.cluster_bytes == 65_536
+    assert request.wishes.setup.time_zone == "GMT Standard Time"
+    assert refusal_of(["save", "a.img", "--from", "/dev/sdb", "--test", "1"]).contains("--test")
+    assert refusal_of(["inspect", "a.iso", "--name", "x"]).contains("--name")
+    for bad in [["--table", "x"], ["--test", "5"], ["--test", "0"], ["--cluster-size", "3K"], ["--keep-files", "1"], ["--keep-files", "99999999999999999999GB"], ["--language", "xx_yy"], ["--language", "en-DK"], ["--computers", "\u{202e}"]] {
+        assert refusal_of(["plan", "a", "--to", "b", bad[0].clone(), bad[1].clone()]).contains(bad[0])
+    }
+    assert refusal_of(["plan", "a", "--to", "b", "--test", "1", "--test", "2"]).contains("twice")
+    assert refusal_of(["save", "a", "--from", "b", "--from", "c"]).contains("twice")
+}
+
+test "the four checksums come out right and a pasted one is recognised" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("digests")?
+        defer dir.close()?
+        let path = dir.join(if std.os.target() is .Windows { "odd name.img" } else { "odd\nname.img" })?
+        std.sys.write_text(path, "0123456789")?
+        let digests = digests_of(path, { _ => true })?
+        assert digests.md5 == "781e5e245d69b566979b86e28d23f2c7" && digests.sha1 == "87acec17cd9dcd20a716cc2cf67417b71c8a7016"
+        assert digests.sha256 == DIGITS_SHA256
+        let short = read_checksum(" MD5:781E5E245D69B566979B86E28D23F2C7 ") ?? Printed { kind: "", hex: "" }
+        assert short.kind == "MD5" && digests.has(short) && digests.for_writer(short) == "sha256:$DIGITS_SHA256"
+        let long = read_checksum(digests.sha512) ?? short
+        assert long.kind == "SHA-512" && digests.has(long) && digests.for_writer(long) == "sha512:${digests.sha512}"
+        let other = read_checksum(zeros(64)) ?? short
+        assert other.kind == "SHA-256" && !digests.has(other)
+        assert mismatch(path, "sha256:$DIGITS_SHA256", { _, _ => true }) == "" && !mismatch(path, "sha256:${zeros(64)}", { _, _ => true }).is_empty()
+        assert (try digests_of("/no/such", { _ => true })) is .Err(_)
+    }
+}
+
+test "a pasted checksum is read whole or not at all" {
+    for whole in ["$DIGITS_SHA256  odd.img", "$DIGITS_SHA256 *odd.img", "\\$DIGITS_SHA256  odd\\nname.img", "SHA256: $DIGITS_SHA256", "SHA256 (a) = b.img) = $DIGITS_SHA256"] {
+        assert read_checksum(whole) == .Some(Printed { kind: "SHA-256", hex: DIGITS_SHA256.clone() })
+    }
+    for broken in ["", "nope", "<b>", "781e", DIGITS_SHA256[0..63].clone(), "${DIGITS_SHA256}0", "${DIGITS_SHA256}xyz", "sha512:$DIGITS_SHA256", "md5:", "SHA256 (a) = ", "$DIGITS_SHA256\u{200b}", "\u{202e}$DIGITS_SHA256"] {
+        assert read_checksum(broken).is_none()
+    }
+}
+
+test "an empty drive is offered exactly what the writer makes" {
+    let subject = Subject { task: .Format, smallest_drive: 8 * GB, largest_drive: 4000 * GB }
+    let ex_fat = Wishes { layout: etch.Layout { file_system: .ExFat } }
+    for size in Topic.values(.Cluster, ex_fat, subject) {
+        if size is .Cluster(bytes) && bytes != 0 { assert (try blank.shape_for(etch.Layout { file_system: .ExFat, cluster_bytes: bytes }, 4000 * GB, PLAIN_SECTOR)).is_ok() }
+    }
+    assert Topic.values(.Cluster, ex_fat, subject).len() > 5
+    assert why_not(.FileSystem(.Fat32), Wishes {}, subject).contains("too large for FAT32")
+    assert why_not(.FileSystem(.ReFs), Wishes {}, subject).contains("ReFS drives")
+    assert why_not(.Name("Holiday pictures"), Wishes {}, subject).is_empty()
+    assert !why_not(.Name("Holiday pictures"), Wishes { layout: etch.Layout { branded: false } }, subject).is_empty()
+}
+
+test "a drive is emptied or saved only with the plan's id" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: std.text.replace(all_devices(), "8000000,", "8000000000,"), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true }
+        let bare = play(["format", "--to", "/dev/sdy", "--json"], script, false)?
+        assert bare.exit == EXIT_PLAN && error_code(bare)? == "plan_needed" && bare.diary.started.is_empty() && bare.out.contains("\"task\":\"format\"")
+        let format = play(["format", "--to", "/dev/sdy", "--name", "SAM", "--plan", "CURRENT", "--json"], script, false)?
+        let job = std.json.decode<etch.Job>(format.diary.jobs[0])?
+        assert format.exit == EXIT_OK && job.task == .Format && job.image == "" && job.layout.label == "SAM"
+        assert play(["format", "--to", "/dev/sda", "--json"], script, false)?.exit == EXIT_UNSAFE
+        let folder = std.r#test.TempDir.with_prefix("save")?
+        defer folder.close()?
+        let file = folder.join("new.img")?
+        let save = play(["save", file.clone(), "--from", "/dev/sdy", "--plan", "CURRENT", "--json"], script, false)?
+        let copy = std.json.decode<etch.Job>(save.diary.jobs[0])?
+        assert save.exit == EXIT_OK && copy.task == .Save && base_name(copy.image) == "new.img"
+        let shown_plan = play(["save", file.clone(), "--from", "/dev/sdy"], script, false)?
+        assert shown_plan.exit == EXIT_PLAN && !shown_plan.out.contains("erase") && !shown_plan.err.contains("erase")
+        std.sys.write_text(file, "mine")?
+        let taken = play(["save", file, "--from", "/dev/sdy", "--json"], script, false)?
+        assert taken.exit == EXIT_UNSAFE && error_code(taken)? == "file_refused"
+        let changed = play(["write", "IMAGE", "--to", "/dev/sdy", "--test", "1", "--plan", "CURRENT", "--json"], script, false)?
+        assert std.json.decode<etch.Job>(changed.diary.jobs[0])?.surface_passes == 1
+        assert play(["write", "IMAGE", "--to", "/dev/sdy", "--skip-checks", "--json"], script, false)?.exit == EXIT_USAGE
+    }
+}
+
+test "a person can change an option before the final yes, and save a drive" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let heard = walk(["write", "IMAGE"], [" ", "\r", "", "", "o", "\u{1b}[F\r", "$DOWN$DOWN\r", "\u{1b}", "", "", "", "y"])?
+        assert heard.exit == EXIT_OK && heard.out.contains("Drive tested 2× first")
+        assert std.json.decode<etch.Job>(heard.diary.jobs[0])?.surface_passes == 2
+        let folder = std.r#test.TempDir.with_prefix("save")?
+        defer folder.close()?
+        let file = folder.join("x.img")?
+        let saved = walk(["save"], ["\r", "/no/such/x.img", "\r", "\u{15}", file.clone(), "\r", "", "", "y"])?
+        assert saved.exit == EXIT_OK && !saved.out.contains("erase")
+        assert walk(["save"], ["\r", file, "\r", "", "", "\r"])?.exit == EXIT_CANCELLED
+        assert walk(["format"], [" ", "\r", "", "", "y"])?.exit == EXIT_OK
+        assert walk(["format"], [" ", "\r", "", "", "n"])?.exit == EXIT_CANCELLED
+    }
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+python3 -m unittest discover --quiet --start-directory tools --pattern 'test_*.py'
+python3 tools/check_rules.py
+git grep -lE '^#!/bin/sh' -- tools packaging .githooks | xargs shellcheck -x -P SCRIPTDIR tools/env
+uvx --quiet ruff@0.17.6 check --quiet tools packaging
+uvx --quiet ruff@0.17.6 format --check --quiet tools packaging
+python3 tools/boot_code.py
+blood check
+blood lint
+tools/test
+echo "All checks passed"

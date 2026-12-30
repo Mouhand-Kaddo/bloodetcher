@@ -1,0 +1,44 @@
+namespace engine
+
+@derive(Copy, Eq, Show)
+priv enum Algorithm { Blake3, Md5, Sha1, Sha256, Sha512 }
+
+/// A running digest. Only the state of its own algorithm is used.
+pub struct Digester {
+    priv algorithm: Algorithm
+    priv blake3: std.hash.Blake3
+    priv md5: Md5
+    priv sha1: std.crypto.Sha1
+    priv sha256: std.crypto.Sha256
+    priv sha512: std.crypto.Sha512
+}
+
+/// A digest of nothing yet.
+pub fn Digester.new(algorithm: Algorithm) -> Digester {
+    Digester {
+        algorithm, blake3: std.hash.Blake3.new(), md5: Md5.new(), sha1: std.crypto.Sha1.new()
+        sha256: std.crypto.Sha256.new(), sha512: std.crypto.Sha512.new()
+    }
+}
+
+/// Adds `bytes`.
+pub fn Digester.update(mut digester: Digester, bytes: [u8]) {
+    match digester.algorithm {
+        .Blake3 => digester.blake3.update(bytes)
+        .Md5 => digester.md5.update(bytes)
+        .Sha1 => digester.sha1.update(bytes)
+        .Sha256 => digester.sha256.update(bytes)
+        .Sha512 => digester.sha512.update(bytes)
+    }
+}
+
+/// The digest of everything added, in hexadecimal.
+pub fn Digester.finish(mut digester: Digester) -> str {
+    match digester.algorithm {
+        .Blake3 => std.enc.hex_str(digester.blake3.finish())
+        .Md5 => std.enc.hex_str(digester.md5.finish())
+        .Sha1 => std.enc.hex_str(digester.sha1.finish())
+        .Sha256 => std.enc.hex_str(digester.sha256.finish())
+        .Sha512 => std.enc.hex_str(digester.sha512.finish())
+    }
+}

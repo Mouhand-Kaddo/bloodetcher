@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+mkdir -p practice
+[ -f practice/sample.img ] || {
+  head -c 600M /dev/urandom >practice/sample.img
+  printf '\125\252' | dd of=practice/sample.img bs=1 seek=510 conv=notrunc status=none
+}
+for drive in "Red Stick:1G" "Bone Card:2G" "Marrow Disk:4G" "Too Small:256M"; do
+  truncate -s "${drive#*:}" "practice/${drive%:*}.drive"
+done
+exec dist/bin/bloodetcher --practice "$root/practice" "$@"

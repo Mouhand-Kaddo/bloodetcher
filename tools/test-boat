@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+packages=${*:-$(workspace_members)}
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+for package in $packages; do
+  (
+    status=0
+    boat run --no-env --push . --timeout 1200 -- bash -lc "tools/setup-ubuntu && tools/setup && tools/test $package" >"$logs/$package" 2>&1 || status=$?
+    echo "$status" >"$logs/$package.status"
+  ) &
+done
+wait
+failed=0
+for package in $packages; do
+  echo "== $package (exit $(cat "$logs/$package.status"))"
+  if [ "$(cat "$logs/$package.status")" = 0 ]; then tail -n 6 "$logs/$package"; else tail -n 80 "$logs/$package"; failed=1; fi
+done
+exit "$failed"

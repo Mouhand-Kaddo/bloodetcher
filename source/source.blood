@@ -1,0 +1,99 @@
+/// Describes image files and unpacks them as a stream of bytes.
+namespace source
+
+/// The image could not be read or unpacked. `message` is shown to the user as it is.
+@derive(Eq, Show)
+pub struct Unreadable { pub message: str }
+
+/// Windows has no xz or bzip2 to run, so this program unpacks those files itself.
+priv const HAS_NO_TOOLS: bool = std.os.target() is .Windows
+
+/// Reads just enough of `path` to describe it. The path in the answer is absolute, with symlinks followed.
+pub fn inspect(path: str) -> etch.Image needs { std.sys.Fs, std.sys.Process } fails { Unreadable } {
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+    let real_path = if is_held_open(path) { path.clone() } else { std.sys.Fs.resolve(path) catch { e => fail unopenable(name, e.kind) } }
+    let fd = open_image(real_path, name)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = size_of(fd, name)?
+    let modified = (std.sys.Fs.stat_fd(fd) catch { e => fail read_failed(name, e.kind) }).modified
+    let head = read_range(fd, 0, HEAD_LEN, name)?
+    let tail = read_range(fd, size.saturating_sub(TAIL_LEN), TAIL_LEN, name)?
+    let packing = match recognise(head.view_of(), tail.view_of()) {
+        .Foreign(format) => fail cannot_write(name, format)
+        .Packed(packing) => packing
+        .Plain => etch.Packing.Raw
+    }
+    if !HAS_NO_TOOLS {
+        match packing {
+            .Xz => require_helper("xz", name)?
+            .Bzip2 => require_helper("bzip2", name)?
+            .Raw | .Gzip | .Zstd | .Zip => {}
+        }
+    }
+    let install: Option<Install> = if packing is .Raw { find_install(fd, size)? } else { .None }
+    let unpacked_size: Option<u64> = match packing {
+        .Raw => .Some(if install is .Some(found) { found.smallest_drive } else { size })
+        .Xz => xz_unpacked_size(fd, size, name)?
+        .Zstd => zstd_unpacked_size(fd, size, name)?
+        .Zip => .Some(zip_find_image(fd, size, name)?.unpacked)
+        .Gzip | .Bzip2 => .None
+    }
+    let image = etch.Image {
+        path: real_path
+        name
+        packing
+        packed_size: size
+        unpacked_size
+        bootable: !(packing is .Raw) || install.is_some() || has_boot_signature(head.view_of())
+        modified_ns: std.num.max(modified.ns, 0).to_u64()
+        windows: install.is_some()
+        starts_on: if install is .Some(found) { found.starts_on } else { etch.Firmware.Automatic }
+    }
+    if !(packing is .Raw) && holds_windows_disc(image) { image.windows = true }
+    image
+}
+
+/// Unpacks only the first megabytes, where a disc keeps its file names. Damage is reported later, by whoever unpacks it all.
+priv fn holds_windows_disc(image: etch.Image) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let head = std.bytes.Bytes.new()
+    let _damage = try stream(image, { bytes =>
+        head.push_bytes(bytes[..std.num.min(bytes.len(), winstick.DISC_HEAD - head.len())])
+        head.len() < winstick.DISC_HEAD
+    })
+    winstick.names_windows_files(head.view_of())
+}
+
+/// The smallest drive that holds an install stick made from an image, and which computers that stick can start.
+priv struct Install { smallest_drive: u64, starts_on: etch.Firmware }
+
+/// What an install stick made from this image is like, or nothing when it is not a Windows one.
+priv fn find_install(fd: std.os.Fd, size: u64) -> Option<Install> needs { std.sys.Fs } fails { Unreadable } {
+    let found = winstick.recognise(fd, size) catch { winstick.Unusable { message } => fail Unreadable { message } }
+    let .Some(contents) = found else { return .None }
+    let starts_on: etch.Firmware = if !contents.can_start_bios() { .Uefi } else if contents.can_start_uefi() { .UefiAndBios } else { .Bios }
+    .Some(Install { smallest_drive: contents.needed_bytes(), starts_on })
+}
+
+/// Unpacks `image` from start to end into `sink`, which answers false to stop early.
+/// Returns how many unpacked bytes were handed over.
+pub fn stream(image: etch.Image, sink: |[u8]| -> bool from {}) -> u64 needs { std.sys.Fs, std.sys.Process } fails { Unreadable } {
+    let fd = open_image(image.path, image.name)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = size_of(fd, image.name)?
+    if size != image.packed_size { fail changed(image.name) }
+    let delivery = Delivery {
+        name: image.name.clone(), packed: !(image.packing is .Raw), expected: image.unpacked_size
+        handed_over: 0, stopped: false
+    }
+    match image.packing {
+        .Raw => stream_raw(fd, size, mut delivery, sink)?
+        .Gzip => stream_gzip(fd, size, mut delivery, sink)?
+        .Zstd => stream_zstd(fd, size, mut delivery, sink)?
+        .Zip => stream_zip(fd, size, mut delivery, sink)?
+        .Xz if HAS_NO_TOOLS => stream_xz(fd, size, mut delivery, sink)?
+        .Bzip2 if HAS_NO_TOOLS => stream_bzip2(fd, size, mut delivery, sink)?
+        .Xz => stream_helper("xz", ["--decompress", "--stdout", "--threads=0", "--", image.path.clone()], mut delivery, sink)?
+        .Bzip2 => stream_helper("bzip2", ["-dc", "--", image.path.clone()], mut delivery, sink)?
+    }
+    delivery.finish()?
+}

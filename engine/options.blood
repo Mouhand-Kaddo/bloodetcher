@@ -1,0 +1,24 @@
+namespace engine
+
+priv const NOT_YET: str = "This version of BloodEtcher cannot do that yet. Set the option back to automatic and try again."
+priv const TOO_MANY_PASSES: str = "A drive can be tested at most ${etch.MAX_SURFACE_PASSES} times. Pick a smaller number."
+priv const TEST_ERASES: str = "Testing a drive erases it, so a drive cannot be tested while it is being saved. Turn the test off and try again."
+
+/// Refuses every option the writer does not carry out, so that none is ever quietly ignored.
+priv fn check_options(job: etch.Job) fails { Refused } {
+    if job.surface_passes > etch.MAX_SURFACE_PASSES { fail Refused { message: TOO_MANY_PASSES } }
+    if job.task is .Save && job.surface_passes > 0 { fail Refused { message: TEST_ERASES } }
+    let wished = job.layout
+    let carried_out = match job.task {
+        .Write => wished.clone()
+        .Save => etch.Layout {}
+        .Format => etch.Layout {
+            table: wished.table, file_system: wished.file_system, cluster_bytes: wished.cluster_bytes
+            label: wished.label.clone(), branded: wished.branded, full_format: wished.full_format
+        }
+    }
+    let has_stray_checksum = !(job.task is .Write) && !job.checksum.is_empty()
+    let has_stray_answers = !(job.task is .Write) && !job.setup.is_untouched()
+    if wished != carried_out || has_stray_checksum || has_stray_answers { fail Refused { message: NOT_YET } }
+    setupanswers.check(job.setup) catch { setupanswers.Refused { message } => fail Refused { message } }
+}

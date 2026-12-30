@@ -1,0 +1,864 @@
+namespace app
+
+/// What the window is doing.
+@derive(Copy, Eq, Show)
+pub enum Phase { Choosing, Confirming, Writing, Finished }
+
+/// What the wide half of the window shows while choosing.
+@derive(Copy, Eq, Show)
+pub enum Side { Drives, Options, Checksums }
+
+/// Why a writer process ended.
+@derive(Copy, Eq, Show)
+pub enum WriterEnd { Exited(u8), Killed, NotStarted }
+
+/// A job for the writer. `packed` is set when that image has to be unpacked before the writer starts.
+@derive(Eq, Show)
+pub struct Assignment { pub job: etch.Job, pub packed: Option<etch.Image> = .None }
+
+/// Work the window asks the background crew to do.
+@derive(Eq, Show)
+pub enum Order {
+    OpenPicker(str)
+    OpenPlacePicker(str)
+    Inspect(str)
+    CheckPlace(str)
+    SuggestPlace(str)
+    Paste
+    AskPortal(Parcel)
+    WorkOutChecksums(str)
+    Write(Assignment)
+    StopWriter
+    Copy(str)
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    OpenPicker
+    PickerClosed
+    PickerMissing
+    FilesHovering(bool)
+    Paste
+    ParcelArrived(Parcel)
+    PortalAnswered { files: Vec<str>, parcel: Parcel }
+    RecentFound(Vec<command.RecentImage>)
+    PickRecent(str)
+    PathTyped(str)
+    PathEntered
+    ImageChosen(str)
+    ImageRead { path: str, image: etch.Image }
+    ImageUnreadable { path: str, message: str }
+    DrivesListed(Vec<etch.Drive>)
+    DrivesUnavailable(str)
+    ToggleDrive(etch.Target)
+    ToggleSystemDrives
+    ToggleVerify
+    ToggleEject
+    ToggleChecked
+    AskToWrite
+    ConfirmWrite
+    NameTyped { target: etch.Target, text: str }
+    GoBack
+    PickTask(etch.Task)
+    Show(Side)
+    SetOption(command.Setting)
+    ResetOptions
+    ToggleAdvanced
+    Explain(Tip)
+    Unexplain(str)
+    OpenPlacePicker
+    PlaceTyped(str)
+    PlaceSuggested(str)
+    PlaceChecked { typed: str, answer: Result<str, str> }
+    ChecksumsReading { path: str, bytes: u64 }
+    ChecksumsRead { path: str, checksums: command.Digests }
+    ChecksumsFailed { path: str, message: str }
+    ChecksumPasted(str)
+    ClearChecksum
+    CopyChecksum { name: str, value: str }
+    WriterSaid(str)
+    WriterNoted(str)
+    WriterEnded(WriterEnd)
+    StopWriting
+    WindowClosing
+    KeepWriting
+    StopAndClose
+    WriteAgain
+    NewImage
+    CopyDigest
+    CopiedShown
+}
+
+/// One drive being written, and how far it has come.
+@derive(Eq, Show)
+pub struct Lane {
+    pub target: etch.Target
+    pub name: str
+    pub stage: etch.Stage
+    pub bytes: u64
+    pub total: u64
+    pub bytes_per_second: u64
+    pub written_share: f32
+    pub message: str
+}
+
+/// What the user typed to prove they mean to erase one built-in drive.
+@derive(Eq, Show)
+pub struct TypedName { pub target: etch.Target, pub text: str }
+
+/// The totals the writer reported at the end.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub digest: str = ""
+    pub seconds: u64 = 0
+    pub cancelled: bool = false
+}
+
+/// How the image compares with the checksum the user pasted. Nothing is written until it matches or is cleared.
+@derive(Eq, Show)
+pub enum Comparison {
+    NotAsked
+    Malformed
+    Reading
+    Unreadable(str)
+    Differs
+    Matches(command.Printed)
+}
+
+/// A short explanation beside the control it belongs to, whose place in the window is given.
+@derive(Eq, Show)
+pub struct Tip { pub key: str, pub text: str, pub id: ui.Id = ui.Id.none(), pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+@derive(Eq, Show)
+pub struct State {
+    pub practice_dir: str = ""
+    pub task: etch.Task = .Write
+    pub side: Side = .Drives
+    pub write_wishes: command.Wishes = command.Wishes {}
+    pub format_wishes: command.Wishes = command.Wishes {}
+    /// Whether the rarely needed options are unfolded, or `.None` to unfold them only when one is changed.
+    pub advanced: Option<bool> = .None
+    pub tip: Option<Tip> = .None
+    /// The control whose explanation was closed with Escape and stays closed until it is left.
+    pub hushed: str = ""
+    pub own_region: command.Region = command.Region {}
+    pub place_text: str = ""
+    pub place: str = ""
+    pub place_error: str = ""
+    /// Whether the user chose the place, so that picking another drive leaves it alone.
+    pub is_own_place: bool = false
+    pub checksums: Option<command.Digests> = .None
+    pub checksums_error: str = ""
+    /// How much of the image was read for its checksums so far.
+    pub checksums_bytes: u64 = 0
+    pub is_checksumming: bool = false
+    pub pasted_checksum: str = ""
+    pub copied_name: str = ""
+    pub phase: Phase = .Choosing
+    pub path_text: str = ""
+    pub reading: str = ""
+    pub image: Option<etch.Image> = .None
+    pub image_error: str = ""
+    pub picker_open: bool = false
+    pub has_picker: bool = true
+    /// Where downloads are, or empty.
+    pub downloads: str = ""
+    /// Whether a file from another program is held over the window.
+    pub is_hovering: bool = false
+    /// Whether the image being read was dropped or pasted, so it may be any kind of file.
+    pub is_handed: bool = false
+    pub recent: Vec<command.RecentImage> = []
+    pub home: str = ""
+    pub host: str = ""
+    pub drives: Vec<etch.Drive> = []
+    pub drives_listed: bool = false
+    pub drives_error: str = ""
+    pub picked: Vec<etch.Target> = []
+    pub show_system: bool = false
+    pub verify: bool = true
+    pub eject: bool = true
+    pub checked: bool = false
+    pub typed_names: Vec<TypedName> = []
+    pub notice: str = ""
+    pub lanes: Vec<Lane> = []
+    pub writer_spoke: bool = false
+    pub writer_live: bool = false
+    pub eject_note: str = ""
+    pub stopping: bool = false
+    pub outcome: Outcome = Outcome {}
+    pub asking_to_close: bool = false
+    pub closing: bool = false
+    pub quit: bool = false
+    pub copied: bool = false
+    pub orders: Vec<Order> = []
+}
+
+pub const PRACTICE_BYTES_PER_SECOND: u64 = etch.PRACTICE_BYTES_PER_SECOND
+
+priv fn stopped_note(task: etch.Task) -> str { "Stopped before it was done. ${next_try(task)}" }
+priv fn no_result_note(task: etch.Task) -> str { "There was no result for this drive. ${next_try(task)}" }
+
+pub fn target_of(d: etch.Drive) -> etch.Target {
+    etch.Target { path: d.path.clone(), serial: d.serial.clone(), size: d.size, sequence: d.sequence }
+}
+
+pub fn State.is_practice(s: State) -> bool { !s.practice_dir.is_empty() }
+
+pub fn State.is_picked(s: State, t: etch.Target) -> bool { s.picked.contains(t) }
+
+/// What is worth knowing about `d` for the task at hand.
+pub fn State.concerns(s: State, d: etch.Drive) -> Vec<etch.Concern> {
+    command.concerns_for(s.task, d, if s.task is .Write { s.image.clone() } else { .None }, s.place)
+}
+
+pub fn State.subject(s: State) -> command.Subject { command.Subject.about(s.task, s.image, s.picked_drives()) }
+
+/// The options as chosen for the task at hand, without those that mean nothing for this image.
+pub fn State.wishes(s: State) -> command.Wishes {
+    match s.task {
+        .Write => s.write_wishes.only_for(s.subject())
+        .Format => s.format_wishes.only_for(s.subject())
+        .Save => command.Wishes {}
+    }
+}
+
+/// Why the chosen options cannot be carried out on the picked drives, or empty.
+pub fn State.option_problem(s: State) -> str { s.wishes().problem(s.subject()) }
+
+pub fn State.is_advanced_open(s: State) -> bool {
+    s.advanced ?? s.wishes().changed().any { setting => setting.topic().is_advanced(s.task) }
+}
+
+pub fn State.has_options(s: State) -> bool { !s.subject().topics(s.wishes()).is_empty() }
+
+/// The first concern that stops `d` from being picked.
+pub fn State.blocker(s: State, d: etch.Drive) -> Option<etch.Concern> {
+    for c in s.concerns(d) { if c.blocks() { return .Some(c) } }
+    .None
+}
+
+/// The picked drives in the order the list shows them.
+pub fn State.picked_drives(s: State) -> Vec<etch.Drive> {
+    [d.clone() for d in s.drives if s.is_picked(target_of(d))]
+}
+
+/// Whether `d` is kept out of the main list, because it belongs to this computer.
+pub fn is_tucked_away(d: etch.Drive) -> bool { d.system || !d.removable }
+
+/// What has to be typed before the built-in drive `d` is erased: its name, or its path when the
+/// name is missing, hard to type, or shared with another drive.
+pub fn State.words_to_type(s: State, d: etch.Drive) -> str {
+    let name = drive_name(d)
+    let namesakes = s.drives.count { o => drive_name(o) == name }
+    let nameless = plain(d.vendor).is_empty() && plain(d.model).is_empty()
+    if namesakes > 1 || nameless || name.len() > 40 || !is_easy_to_type(name) { plain(d.path) } else { name }
+}
+
+pub fn State.typed_for(s: State, t: etch.Target) -> str {
+    for typed in s.typed_names { if typed.target == t { return typed.text.clone() } }
+    ""
+}
+
+/// Whether every picked built-in drive has been named by the user.
+pub fn State.named_all(s: State) -> bool {
+    for d in s.picked_drives() {
+        if !d.removable && !same_words(s.typed_for(target_of(d)), s.words_to_type(d)) { return false }
+    }
+    true
+}
+
+/// Whether a picked removable drive is unusual enough to need an extra tick before it is erased.
+pub fn State.needs_check(s: State) -> bool {
+    for d in s.picked_drives() {
+        if d.removable && !s.concerns(d).is_empty() { return true }
+    }
+    false
+}
+
+pub fn State.comparison(s: State) -> Comparison {
+    if s.pasted_checksum.trim().is_empty() { return .NotAsked }
+    let .Some(printed) = command.read_checksum(s.pasted_checksum) else { return .Malformed }
+    if !s.checksums_error.is_empty() { return .Unreadable(s.checksums_error.clone()) }
+    let .Some(all) = s.checksums else { return .Reading }
+    if all.has(printed) { .Matches(printed) } else { .Differs }
+}
+
+/// Whether the pasted checksum keeps the image from being written.
+pub fn State.is_held_back(s: State) -> bool { s.task is .Write && s.image.is_some() && !(s.comparison() is .NotAsked | .Matches(_)) }
+
+/// The checksum that the writer compares the image with, or empty.
+priv fn State.checksum_for_writer(s: State) -> str {
+    if s.task is .Write && s.comparison() is .Matches(printed) && s.checksums is .Some(all) { all.for_writer(printed) } else { "" }
+}
+
+pub fn State.can_ask(s: State) -> bool {
+    let has_source = match s.task {
+        .Write => s.image.is_some() && s.reading.is_empty() && !s.is_held_back()
+        .Format => true
+        .Save => !s.place.is_empty()
+    }
+    s.phase == .Choosing && has_source && !s.picked.is_empty() && s.option_problem().is_empty()
+}
+
+pub fn State.can_confirm(s: State) -> bool {
+    s.phase == .Confirming && !s.is_held_back() && !s.picked.is_empty() && (s.checked || !s.needs_check()) && s.named_all()
+}
+
+pub fn is_final(stage: etch.Stage) -> bool {
+    match stage {
+        .Done | .Failed | .Cancelled => true
+        .Waiting | .Unpacking | .Testing | .Writing | .Flushing | .Verifying => false
+    }
+}
+
+pub fn State.count_lanes(s: State, stage: etch.Stage) -> u64 {
+    let n: u64 = 0
+    for l in s.lanes { if l.stage == stage { n += 1 } }
+    n
+}
+
+priv fn forget_answers(mut s: State) {
+    s.checked = false
+    s.typed_names = []
+}
+
+priv fn note_typed(mut s: State, target: etch.Target, text: str) {
+    if !(s.phase == .Confirming) { return }
+    let kept = [n.clone() for n in s.typed_names if !(n.target == target)]
+    kept.push(TypedName { target: target.clone(), text: text.clone() })
+    s.typed_names = move kept
+}
+
+priv fn drop_unusable_picks(mut s: State) {
+    let kept: Vec<etch.Target> = []
+    let lost: Vec<str> = []
+    for t in s.picked {
+        let present = false
+        for d in s.drives {
+            if target_of(d) == t {
+                present = true
+                match s.blocker(d) {
+                    .None => kept.push(t.clone())
+                    .Some(c) => lost.push("${apart(drive_name(d))} was unpicked. ${why_blocked(c)}")
+                }
+            }
+        }
+        if !present { lost.push("A picked drive was unplugged. The rest are still picked.") }
+    }
+    if lost.is_empty() { return }
+    if kept.is_empty() && lost.len() == 1 && lost[0].starts_with("A picked drive") {
+        s.notice = "The picked drive was unplugged."
+    } else {
+        s.notice = lost[0].clone()
+    }
+    s.picked = move kept
+    forget_answers(mut s)
+    if s.phase == .Confirming && s.picked.is_empty() { s.phase = .Choosing }
+}
+
+/// Linux opens nothing with a longer path.
+priv const LONGEST_REAL_PATH: u64 = 4095
+
+priv fn begin_reading(mut s: State, path: str) {
+    let wanted = clean_path(path)
+    if wanted.is_empty() || !(s.phase == .Choosing) { return }
+    if wanted.len() > LONGEST_REAL_PATH { return refuse_file(mut s, "This file's name is too long. Shorten it, then try again.") }
+    s.path_text = wanted.clone()
+    s.reading = wanted.clone()
+    s.image_error = ""
+    s.is_handed = false
+    s.notice = ""
+    s.orders.push(.Inspect(move wanted))
+}
+
+/// Whether a file dropped on the window now would be used.
+pub fn State.takes_files(s: State) -> bool { s.phase == .Choosing && !s.asking_to_close && !s.closing }
+
+/// Says why a file cannot be the image. An image that was already chosen stays.
+priv fn refuse_file(mut s: State, why: str) {
+    if s.image.is_none() && s.task is .Write { s.image_error = why.clone() } else { s.notice = why.clone() }
+}
+
+priv fn take_handed(mut s: State, handed: Handed) {
+    if !s.takes_files() { return }
+    match handed {
+        .File(path) => {
+            pick_task(mut s, .Write)
+            begin_reading(mut s, path)
+            s.is_handed = true
+        }
+        .Refused(why) => refuse_file(mut s, why)
+        .Nothing => refuse_file(mut s, "There is no file to use.")
+    }
+}
+
+/// Suggests where to save the picked drive, unless the user chose a place.
+priv fn suggest_place(mut s: State) {
+    if !(s.task is .Save) || s.is_own_place { return }
+    s.place_text = ""
+    s.place = ""
+    s.place_error = ""
+    let chosen = s.picked_drives()
+    if !chosen.is_empty() { s.orders.push(.SuggestPlace(file_name_for(drive_name(chosen[0])))) }
+}
+
+priv fn toggle_drive(mut s: State, t: etch.Target) {
+    if !(s.phase == .Choosing) { return }
+    s.notice = ""
+    forget_answers(mut s)
+    if s.is_picked(t) {
+        s.picked = [p.clone() for p in s.picked if !(p == t)]
+        suggest_place(mut s)
+        return
+    }
+    for d in s.drives {
+        if target_of(d) == t && s.blocker(d).is_none() {
+            if s.task is .Save { s.picked = [] }
+            s.picked.push(t.clone())
+            suggest_place(mut s)
+            return
+        }
+    }
+}
+
+priv fn begin_writing(mut s: State) {
+    if !s.can_confirm() && !(s.task is .Save && s.can_ask()) { return }
+    let chosen = s.picked_drives()
+    let image_path = ""
+    let image_size: u64 = 0
+    let image_modified_ns: u64 = 0
+    let total: u64 = 0
+    let is_unpacked_first = false
+    if s.task is .Save {
+        image_path = s.place.clone()
+        total = chosen[0].size
+    } else if s.task is .Format {
+        image_path = ""
+    } else if s.image is .Some(img) {
+        image_path = img.path.clone()
+        image_size = img.packed_size
+        image_modified_ns = img.modified_ns
+        is_unpacked_first = img.windows && !(img.packing is .Raw)
+        total = img.unpacked_size ?? 0
+    } else {
+        return
+    }
+    s.lanes = [Lane {
+        target: target_of(d), name: drive_name(d), stage: .Waiting, bytes: 0, total
+        bytes_per_second: 0, written_share: 0.0, message: ""
+    } for d in chosen]
+    let wishes = s.wishes()
+    s.phase = .Writing
+    s.side = .Drives
+    s.notice = ""
+    s.writer_spoke = false
+    s.writer_live = true
+    s.eject_note = ""
+    s.stopping = false
+    s.copied = false
+    s.outcome = Outcome {}
+    let job = etch.Job {
+        task: s.task, layout: wishes.layout.clone(), setup: wishes.setup.clone(), surface_passes: wishes.surface_passes
+        image: move image_path
+        image_size
+        image_modified_ns
+        checksum: s.checksum_for_writer()
+        targets: [target_of(d) for d in chosen]
+        verify: s.verify
+        eject: s.eject
+        practice_dir: s.practice_dir.clone()
+        max_bytes_per_second: if s.is_practice() { PRACTICE_BYTES_PER_SECOND } else { 0 }
+    }
+    let packed = if is_unpacked_first { s.image.clone() } else { Option<etch.Image>.None }
+    s.orders.push(.Write(Assignment { job, packed }))
+}
+
+/// How much of `total` is done, from 0 to 1; 0 when the total is unknown.
+pub fn share(bytes: u64, total: u64) -> f32 {
+    if total == 0 { return 0.0 }
+    if bytes >= total { return 1.0 }
+    (bytes.to_f64() / total.to_f64()).to_f32()
+}
+
+priv fn settle_open_lanes(mut s: State, stage: etch.Stage, message: str) {
+    for l in mut s.lanes {
+        if !is_final(l.stage) {
+            l.stage = stage
+            l.message = message.clone()
+        }
+    }
+}
+
+priv fn finish(mut s: State) {
+    s.phase = .Finished
+    s.stopping = false
+    s.asking_to_close = false
+}
+
+priv fn apply_event(mut s: State, move event: etch.Event) {
+    if !(s.phase == .Writing) { return }
+    if !(event is .Progress { stage: .Unpacking | .Waiting, .. }) { s.writer_spoke = true }
+    match move event {
+        .Progress { target, stage, bytes, total, bytes_per_second } => {
+            if target >= s.lanes.len() || is_final(s.lanes[target].stage) { return }
+            s.lanes[target].stage = stage
+            s.lanes[target].bytes = bytes
+            s.lanes[target].total = total
+            s.lanes[target].bytes_per_second = bytes_per_second
+            if stage == .Writing { s.lanes[target].written_share = share(bytes, total) }
+            if stage == .Cancelled { s.lanes[target].message = stopped_note(s.task) }
+            if stage == .Failed { s.lanes[target].message = no_result_note(s.task) }
+            if stage is .Flushing | .Verifying | .Done { s.lanes[target].written_share = 1.0 }
+        }
+        .TargetFailed { target, message } => {
+            if target >= s.lanes.len() { return }
+            s.lanes[target].stage = .Failed
+            s.lanes[target].message = plain(message)
+        }
+        .JobFailed { message } => {
+            let unexplained = no_result_note(s.task)
+            for l in mut s.lanes { if l.message == unexplained { l.message = plain(message) } }
+            settle_open_lanes(mut s, .Failed, plain(message))
+            finish(mut s)
+        }
+        .Finished { succeeded, digest, seconds, cancelled, .. } => {
+            s.outcome = Outcome { digest: plain(digest), seconds, cancelled }
+            if succeeded == s.lanes.len() - s.count_lanes(.Failed) - s.count_lanes(.Cancelled) {
+                settle_open_lanes(mut s, .Done, "")
+            } else if cancelled {
+                settle_open_lanes(mut s, .Cancelled, stopped_note(s.task))
+            } else {
+                settle_open_lanes(mut s, .Failed, no_result_note(s.task))
+            }
+            finish(mut s)
+        }
+    }
+}
+
+priv fn return_to_choosing(mut s: State, notice: str) {
+    s.phase = .Choosing
+    s.lanes = []
+    forget_answers(mut s)
+    s.stopping = false
+    s.asking_to_close = false
+    s.notice = notice.clone()
+    if s.task is .Save { s.orders.push(.CheckPlace(clean_path(s.place_text))) }
+}
+
+priv fn writer_ended(mut s: State, end: WriterEnd) {
+    s.writer_live = false
+    if s.closing { s.quit = true }
+    if !(s.phase == .Writing) { return }
+    if s.writer_spoke {
+        if s.stopping {
+            s.outcome.cancelled = true
+            settle_open_lanes(mut s, .Cancelled, stopped_note(s.task))
+        } else {
+            settle_open_lanes(mut s, .Failed, "The writer stopped unexpectedly. ${next_try(s.task)}")
+        }
+        finish(mut s)
+        return
+    }
+    if s.stopping {
+        return_to_choosing(mut s, "Stopped. ${nothing_done(s.task)}")
+        return
+    }
+    let nothing = nothing_done(s.task)
+    return_to_choosing(mut s, match end {
+        .Exited(126) => if std.os.target() is .Windows { "Administrator rights were not given. $nothing" } else { "The password prompt was closed. $nothing" }
+        .Exited(127) => "Permission to use the drive was not given. $nothing"
+        .NotStarted => if s.is_practice() {
+            "The writer could not be started. $nothing"
+        } else if std.os.target() is .Windows {
+            "Windows could not ask for administrator rights. Install BloodEtcher again."
+        } else {
+            "The password prompt could not be opened. Install polkit (pkexec), then try again."
+        }
+        .Exited(_) | .Killed => "The writer stopped before it began. $nothing Try again."
+    })
+}
+
+priv fn start_over(mut s: State) {
+    s.phase = .Choosing
+    s.lanes = []
+    s.outcome = Outcome {}
+    s.is_own_place = false
+    forget_answers(mut s)
+    s.copied = false
+    s.notice = ""
+    drop_unusable_picks(mut s)
+    s.notice = ""
+    suggest_place(mut s)
+}
+
+priv fn stop_writer(mut s: State) {
+    if !(s.phase == .Writing) || s.stopping { return }
+    s.stopping = true
+    s.orders.push(.StopWriter)
+}
+
+priv fn go_back(mut s: State) {
+    if s.tip is .Some(tip) {
+        s.hushed = tip.key.clone()
+        s.tip = .None
+        return
+    }
+    if s.asking_to_close {
+        s.asking_to_close = false
+        return
+    }
+    match s.phase {
+        .Confirming => { s.phase = .Choosing; forget_answers(mut s) }
+        .Finished => if !s.writer_live { start_over(mut s) }
+        .Choosing => { s.notice = ""; s.side = .Drives }
+        .Writing => {}
+    }
+}
+
+priv fn forget_checksums(mut s: State) {
+    s.checksums = .None
+    s.checksums_error = ""
+    s.is_checksumming = false
+    s.pasted_checksum = ""
+}
+
+/// Keeps the start of what was pasted, which is enough to see that it is no checksum when it is longer.
+priv fn paste_checksum(mut s: State, text: str) {
+    if !(s.phase == .Choosing) || !s.reading.is_empty() { return }
+    let kept = ""
+    for c in text.chars() {
+        if kept.len() >= LONGEST_REAL_PATH { break }
+        kept.push_char(c)
+    }
+    s.pasted_checksum = move kept
+}
+
+/// Changes the task. Picks are dropped, so that a drive picked to be saved is never one click from being erased.
+priv fn pick_task(mut s: State, task: etch.Task) {
+    if !(s.phase == .Choosing) || s.task == task { return }
+    s.task = task
+    s.side = .Drives
+    s.tip = .None
+    s.picked = []
+    s.notice = ""
+    s.is_own_place = false
+    s.place_text = ""
+    s.place = ""
+    s.place_error = ""
+    forget_answers(mut s)
+}
+
+priv fn show_side(mut s: State, side: Side) {
+    if side is .Options && !s.has_options() { return }
+    if side is .Checksums {
+        let .Some(img) = s.image.clone() else { return }
+        if s.checksums.is_none() && !s.is_checksumming {
+            s.is_checksumming = true
+            s.checksums_error = ""
+            s.checksums_bytes = 0
+            s.orders.push(.WorkOutChecksums(img.path.clone()))
+        }
+    }
+    s.side = side
+    s.tip = .None
+}
+
+/// Sets one option, unless it cannot go with the others. Typed names are kept as they are, and explained when wrong.
+priv fn set_option(mut s: State, setting: command.Setting) {
+    if !(s.phase == .Choosing) { return }
+    let is_typed = setting is .Name(_) | .Account(_)
+    if !is_typed && !command.why_not(setting, s.wishes(), s.subject()).is_empty() { return }
+    if s.task is .Format { s.format_wishes.set(setting) } else { s.write_wishes.set(setting) }
+}
+
+priv fn ask_to_write(mut s: State) {
+    if s.can_ask() && s.task is .Save {
+        begin_writing(mut s)
+        if s.phase is .Writing { s.place = "" }
+    } else if s.can_ask() {
+        s.phase = .Confirming
+        forget_answers(mut s)
+        s.notice = ""
+    }
+}
+
+/// Moves the open explanation along when its control has scrolled to `place`. Answers whether anything changed.
+pub fn State.follow_tip(mut s: State, place: Option<ui.Rect>) -> bool {
+    let .Some(tip) = s.tip.clone() else { return false }
+    let .Some(now) = place else { s.tip = .None; return true }
+    if now.x == tip.x && now.y == tip.y && now.w == tip.w && now.h == tip.h { return false }
+    s.tip = .Some(Tip { x: now.x, y: now.y, w: now.w, h: now.h, ..tip })
+    true
+}
+
+/// Every state change in the app: takes a message, edits the state, and queues orders for the crew.
+pub fn update(mut s: State, move msg: Msg) {
+    match move msg {
+        .OpenPicker => {
+            if !(s.phase == .Choosing) || s.picker_open { return }
+            s.picker_open = true
+            let folder = if s.image is .Some(img) { std.path.parent_in(std.path.host_flavor(), img.path) ?? "" } else if s.home.is_empty() { "" } else { s.downloads.clone() }
+            s.orders.push(.OpenPicker(folder))
+        }
+        .PickerClosed => s.picker_open = false
+        .PickerMissing => { s.picker_open = false; s.has_picker = false }
+        .FilesHovering(is_hovering) => s.is_hovering = is_hovering && s.takes_files()
+        .Paste => if s.takes_files() { s.orders.push(.Paste) }
+        .ParcelArrived(parcel) => if s.takes_files() {
+            if parcel.portal_key.is_empty() {
+                let handed = handed_file(parcel.text, s.home, s.host)
+                if handed is .Nothing && parcel.is_pasted && s.side is .Checksums && !parcel.text.trim().is_empty() {
+                    paste_checksum(mut s, parcel.text.trim())
+                } else {
+                    take_handed(mut s, handed)
+                }
+            } else {
+                s.orders.push(.AskPortal(move parcel))
+            }
+        }
+        .PortalAnswered { files, parcel } => {
+            let handed: Handed = if files.len() == 1 { .File(files[0].clone()) } else if files.is_empty() { handed_file(parcel.text, s.home, s.host) } else { .Refused(ONE_AT_A_TIME) }
+            take_handed(mut s, handed)
+        }
+        .RecentFound(found) => s.recent = move found
+        .PickRecent(path) => begin_reading(mut s, path)
+        .PathTyped(text) => s.path_text = move text
+        .PathEntered => { let typed = s.path_text.clone(); begin_reading(mut s, typed) }
+        .ImageChosen(path) => { s.picker_open = false; begin_reading(mut s, path) }
+        .ImageRead { path, image } => {
+            if !(path == s.reading) { return }
+            s.reading = ""
+            if s.is_handed && !image.bootable && !image.windows && !command.is_image_name(image.name) {
+                refuse_file(mut s, "That file is not a disk image.")
+                return
+            }
+            s.path_text = ""
+            s.image = .Some(move image)
+            forget_checksums(mut s)
+            if s.side is .Checksums { s.side = .Drives }
+            drop_unusable_picks(mut s)
+        }
+        .ImageUnreadable { path, message } => {
+            if !(path == s.reading) { return }
+            s.reading = ""
+            if s.is_handed && s.image.is_some() {
+                s.notice = plain(message)
+                return
+            }
+            s.image = .None
+            s.side = .Drives
+            forget_checksums(mut s)
+            s.image_error = plain(message)
+        }
+        .DrivesListed(found) => {
+            s.drives = move found
+            s.drives_listed = true
+            s.drives_error = ""
+            if s.phase is .Choosing | .Confirming { drop_unusable_picks(mut s) }
+        }
+        .DrivesUnavailable(why) => {
+            s.drives_error = plain(why)
+            s.drives_listed = true
+            s.drives = []
+            if s.phase is .Choosing | .Confirming { drop_unusable_picks(mut s) }
+        }
+        .ToggleDrive(t) => toggle_drive(mut s, t)
+        .ToggleSystemDrives => s.show_system = !s.show_system
+        .ToggleVerify => if s.phase == .Choosing { s.verify = !s.verify }
+        .ToggleEject => if s.phase == .Choosing { s.eject = !s.eject }
+        .ToggleChecked => s.checked = !s.checked
+        .AskToWrite => { s.tip = .None; ask_to_write(mut s) }
+        .NameTyped { target, text } => note_typed(mut s, target, text)
+        .ConfirmWrite => begin_writing(mut s)
+        .GoBack => go_back(mut s)
+        .WriterSaid(line) => {
+            let heard: Option<etch.Event> = try { .Some(std.json.decode<etch.Event>(line)?) } catch { std.json.Bad { .. } => .None }
+            if move heard is .Some(event) { apply_event(mut s, move event) }
+        }
+        .WriterNoted(note) => if s.phase == .Finished && s.count_lanes(.Done) + s.count_lanes(.Cancelled) > 0 { s.eject_note = plain(note) }
+        .WriterEnded(end) => writer_ended(mut s, end)
+        .StopWriting => stop_writer(mut s)
+        .WindowClosing => if s.phase == .Writing {
+            s.asking_to_close = !s.closing
+        } else if s.writer_live {
+            s.closing = true
+        } else {
+            s.quit = true
+        }
+        .KeepWriting => s.asking_to_close = false
+        .StopAndClose => {
+            s.closing = true
+            s.asking_to_close = false
+            if s.phase == .Writing { stop_writer(mut s) } else if !s.writer_live { s.quit = true }
+        }
+        .WriteAgain => if s.phase == .Finished && !s.writer_live { start_over(mut s) }
+        .NewImage => if s.phase == .Finished && !s.writer_live {
+            start_over(mut s)
+            s.image = .None
+            s.path_text = ""
+            forget_checksums(mut s)
+            s.picked = []
+        }
+        .CopyDigest => if !s.outcome.digest.is_empty() {
+            s.copied = true
+            s.orders.push(.Copy(s.outcome.digest.clone()))
+        }
+        .CopiedShown => { s.copied = false; s.copied_name = "" }
+        .PickTask(task) => pick_task(mut s, task)
+        .Show(side) => if s.phase == .Choosing { show_side(mut s, side) }
+        .SetOption(setting) => set_option(mut s, setting)
+        .ResetOptions => if s.phase == .Choosing {
+            if s.task is .Format { s.format_wishes = command.Wishes {} } else { s.write_wishes = command.Wishes {} }
+            s.advanced = .None
+        }
+        .ToggleAdvanced => s.advanced = .Some(!s.is_advanced_open())
+        .Explain(tip) => if s.hushed != tip.key { s.tip = .Some(move tip) }
+        .Unexplain(key) => {
+            if s.hushed == key { s.hushed = "" }
+            if s.tip is .Some(tip) && tip.key == key { s.tip = .None }
+        }
+        .OpenPlacePicker => {
+            if !(s.phase == .Choosing) || s.picker_open { return }
+            s.picker_open = true
+            let chosen = s.picked_drives()
+            s.orders.push(.OpenPlacePicker(if !s.place_text.is_empty() { clean_path(s.place_text) } else { file_name_for(if chosen.is_empty() { "drive" } else { drive_name(chosen[0]) }) }))
+        }
+        .PlaceTyped(text) => {
+            s.picker_open = false
+            s.is_own_place = true
+            s.place = ""
+            s.place_error = ""
+            s.place_text = text.clone()
+            let wanted = clean_path(text)
+            if !wanted.is_empty() { s.orders.push(.CheckPlace(move wanted)) }
+        }
+        .PlaceSuggested(path) => if s.task is .Save && !s.is_own_place && !s.picked.is_empty() {
+            if path.is_empty() { s.place_error = "Choose where to save it." }
+            s.place_text = path.clone()
+            s.place = move path
+            drop_unusable_picks(mut s)
+        }
+        .PlaceChecked { typed, answer } => {
+            if typed != clean_path(s.place_text) { return }
+            match answer {
+                .Ok(path) => { s.place = path; s.place_error = ""; drop_unusable_picks(mut s) }
+                .Err(message) => { s.place = ""; s.place_error = plain(message) }
+            }
+        }
+        .ChecksumsReading { path, bytes } => if s.image is .Some(img) && img.path == path { s.checksums_bytes = bytes }
+        .ChecksumsRead { path, checksums } => if s.is_checksumming && s.image is .Some(img) && img.path == path {
+            s.checksums = .Some(move checksums)
+            s.is_checksumming = false
+        }
+        .ChecksumsFailed { path, message } => if s.is_checksumming && s.image is .Some(img) && img.path == path {
+            s.checksums_error = plain(message)
+            s.is_checksumming = false
+        }
+        .ChecksumPasted(text) => paste_checksum(mut s, text)
+        .ClearChecksum => if s.phase == .Choosing { s.pasted_checksum = "" }
+        .CopyChecksum { name, value } => {
+            s.copied_name = move name
+            s.orders.push(.Copy(move value))
+        }
+    }
+}

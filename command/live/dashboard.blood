@@ -1,0 +1,593 @@
+/// The writing and result screen: one bar per drive and a large graph for the drive in focus.
+namespace command
+
+priv const WIDE_ENOUGH: u64 = 60
+priv const LABEL_CELLS: u64 = 5
+priv const LEAST_AREA: u64 = 4
+priv const GRAPH_EXTRAS: u64 = 4
+priv const STAGE_CELLS: u64 = 11
+priv const LARGE_CELLS: u64 = 19
+priv const FACT_CELLS: u64 = 15
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Waiting, Running, Stopping, Over }
+
+/// How much room every drive gets.
+@derive(Copy, Eq, Show)
+priv enum Density { Airy, Close, Single }
+
+pub struct Dashboard {
+    task: etch.Task
+    image: str
+    drives: Vec<etch.Drive>
+    verify: bool
+    eject: bool
+    phase: Phase = .Waiting
+    /// What to do meanwhile, such as answering a password prompt elsewhere.
+    hint: str = ""
+    focus: u64 = 0
+    is_asking: bool = false
+    wants_stop: bool = false
+    is_dismissed: bool = false
+    started_ns: Option<u64> = .None
+    seconds: u64 = 0
+    warnings: Vec<str> = []
+}
+
+priv struct Pair { keys: str, what: str }
+
+/// Text with a margin on the left.
+priv fn indented(columns: u64) -> Line {
+    let line = Line {}
+    line.to(margin_for(columns))
+    line
+}
+
+priv fn margin_for(columns: u64) -> u64 { if columns >= WIDE_ENOUGH { 2 } else { 1 } }
+
+/// The top row of every screen.
+priv fn title_line(columns: u64, note: str) -> Line {
+    let line = indented(columns)
+    line.add("◆ ", ACCENT)
+    line.add("BloodEtcher", STRONG)
+    let end = columns - margin_for(columns)
+    if !note.is_empty() && line.width + 3 + cells(note) <= end { line.add_ending_at(end, note, QUIET) }
+    line
+}
+
+/// The keys that do something here. The least important ones, at the end, go first when it is narrow.
+priv fn keys_line(columns: u64, pairs: [Pair]) -> Line {
+    let line = indented(columns)
+    for pair in pairs {
+        if line.width + cells(pair.keys) + cells(pair.what) + 4 > columns { break }
+        if line.width > margin_for(columns) { line.to(line.width + 3) }
+        line.add(pair.keys, STRONG)
+        line.add(" ${pair.what}", QUIET)
+    }
+    line
+}
+
+pub fn Dashboard.press(mut board: Dashboard, press: Press) {
+    if board.is_asking {
+        match press {
+            .Interrupt => board.stop()
+            .Char { c } if c == 0x79 || c == 0x59 => board.stop()
+            .Idle | .Backdrop { .. } => {}
+            _ => board.is_asking = false
+        }
+        return
+    }
+    match press {
+        .Up | .Left => board.focus = board.focus.saturating_sub(1)
+        .Down | .Right | .Tab => board.focus = std.num.min(board.focus + 1, board.drives.len().saturating_sub(1))
+        .Interrupt | .Escape => {
+            if board.phase is .Over { board.is_dismissed = true }
+            if board.phase is .Waiting { board.stop() }
+            if board.phase is .Running { board.is_asking = true }
+        }
+        .Enter => if board.phase is .Over { board.is_dismissed = true }
+        .Char { c } if c == 0x71 || c == 0x51 => {
+            if board.phase is .Over { board.is_dismissed = true }
+            if board.phase is .Running { board.is_asking = true }
+        }
+        _ => {}
+    }
+}
+
+pub fn Dashboard.stop(mut board: Dashboard) {
+    board.is_asking = false
+    board.wants_stop = true
+    board.phase = .Stopping
+}
+
+/// Seconds until `track` is finished, counting the check that is still to come. While it is tested or unpacked,
+/// only until that is over.
+pub fn Track.seconds_left(track: Track, verify: bool) -> Option<u64> {
+    if track.speed == 0 || track.total == 0 { return .None }
+    let rest = track.total.saturating_sub(track.bytes)
+    match track.stage {
+        .Writing => .Some((rest + (if verify { track.total } else { 0 })) / track.speed + 1)
+        .Unpacking | .Testing | .Verifying => .Some(rest / track.speed + 1)
+        _ => .None
+    }
+}
+
+/// How far the whole job is for `track`, in ten-thousandths.
+priv fn whole_share(track: Track, verify: bool) -> u64 {
+    let share = track.share()
+    match track.stage {
+        .Waiting | .Unpacking | .Testing => 0
+        .Writing => if verify { share / 2 } else { share }
+        .Flushing => if verify { WHOLE / 2 } else { WHOLE }
+        .Verifying => WHOLE / 2 + share / 2
+        .Done => WHOLE
+        .Failed | .Cancelled => 0
+    }
+}
+
+/// What all drives that go on are being prepared with, when none of them has got to the job itself.
+priv fn shared_early(tracks: [Track]) -> Option<etch.Stage> {
+    let going = [track.stage for track in tracks if !(track.stage is .Waiting) && !is_final(track.stage)]
+    if going.is_empty() || !going.all({ stage => is_early(stage) }) { .None } else { .Some(going[0]) }
+}
+
+priv fn overall_share(tracks: [Track], verify: bool) -> u64 {
+    let is_all_early = shared_early(tracks).is_some()
+    let going = [if is_all_early { track.share() } else { whole_share(track, verify) } for track in tracks if !(track.stage is .Failed | .Cancelled)]
+    if going.is_empty() { return 0 }
+    let sum: u64 = 0
+    for share in going { sum += share }
+    sum / going.len()
+}
+
+priv fn longest_left(tracks: [Track], verify: bool) -> Option<u64> {
+    let longest: Option<u64> = .None
+    for track in tracks {
+        if track.seconds_left(verify) is .Some(seconds) { longest = .Some(std.num.max(longest ?? 0, seconds)) }
+    }
+    longest
+}
+
+priv fn stage_words(stage: etch.Stage, task: etch.Task) -> str {
+    match stage {
+        .Waiting => "Waiting"
+        .Unpacking => "Unpacking"
+        .Testing => "Testing"
+        .Writing => work_word(task)
+        .Flushing => "Finishing"
+        .Verifying => "Checking"
+        .Done => "✓ Done"
+        .Failed => "✗ Failed"
+        .Cancelled => "! Stopped"
+    }
+}
+
+priv fn work_word(task: etch.Task) -> str {
+    match task {
+        .Write => "Writing"
+        .Format => "Formatting"
+        .Save => "Saving"
+    }
+}
+
+priv fn done_word(task: etch.Task, verify: bool) -> str {
+    match task {
+        .Write => if verify { "written and checked" } else { "written" }
+        .Format => "formatted"
+        .Save => if verify { "saved and checked" } else { "saved" }
+    }
+}
+
+priv fn stage_paint(stage: etch.Stage) -> Paint {
+    match stage {
+        .Waiting => QUIET
+        .Unpacking | .Testing => STRONG
+        .Writing | .Flushing => ACCENT
+        .Verifying | .Done => BONE
+        .Failed | .Cancelled => Paint { ink: .Caution, is_bold: true }
+    }
+}
+
+/// Everything on the screen, never more than `rows` rows.
+pub fn Dashboard.lines(board: Dashboard, tracks: [Track], columns: u64, rows: u64, look: Look) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    if rows >= 22 { lines.push(Line {}) }
+    if rows >= 12 { lines.push(title_line(columns, board.reminder())) }
+    if rows >= 18 { lines.push(Line {}) }
+    for line in board.hero(tracks, columns, rows, look) { lines.push(line.clone()) }
+    if rows >= 16 { lines.push(Line {}) }
+    let foot: u64 = if rows >= 20 { 2 } else { 1 }
+    let room = rows.saturating_sub(lines.len() + foot)
+    let density = density_for(tracks.len(), room)
+    let taken = board.add_drives(mut lines, tracks, columns, room, density, look)
+    let is_told = tracks.len() > 1 && !(density is .Single) && cells(tame(tracks[board.focus].message)) <= columns - 2 * margin_for(columns)
+    board.add_details(mut lines, tracks[board.focus], is_told, columns, room - taken, look)
+    while lines.len() + 1 < rows { lines.push(Line {}) }
+    lines.truncate(rows - 1)
+    lines.push(board.foot_line(columns, tracks))
+    lines
+}
+
+pub fn Dashboard.reminder(board: Dashboard) -> str {
+    match board.phase {
+        .Waiting | .Over => ""
+        .Running => if board.drives.len() == 1 { "Keep the drive plugged in" } else { "Keep the drives plugged in" }
+        .Stopping => "Stopping, please wait"
+    }
+}
+
+pub fn Dashboard.foot_line(board: Dashboard, columns: u64, tracks: [Track]) -> Line {
+    let count = tracks.len()
+    if board.is_asking {
+        let line = indented(columns)
+        let is_untouched = tracks.all({ track => track.stage is .Unpacking })
+        let long = if is_untouched { "Stop? Nothing has been written yet." } else if board.task is .Save { "Stop? The new file will not be complete." } else { "Stop? Drives that are not finished cannot be used until you start again." }
+        let question = if columns >= 84 { long } else { "Stop now?" }
+        line.add(question, Paint { ink: .Caution, is_bold: true })
+        line.add(" [y/N]", STRONG)
+        return line
+    }
+    let pairs: Vec<Pair> = []
+    match board.phase {
+        .Over => pairs.push(Pair { keys: "enter", what: "close" })
+        .Stopping => {}
+        .Waiting | .Running => pairs.push(Pair { keys: "ctrl+c", what: "stop" })
+    }
+    if count > 1 { pairs.push(Pair { keys: "↑ ↓", what: "look at another drive" }) }
+    keys_line(columns, pairs)
+}
+
+/// The large figure with the most important words beside it.
+pub fn Dashboard.hero(board: Dashboard, tracks: [Track], columns: u64, rows: u64, look: Look) -> Vec<Line> {
+    let said = board.said(tracks, columns >= 70)
+    let signs = board.signs(tracks)
+    let has_large = look.has_unicode && columns >= 48 && rows >= 14
+    let end = columns - margin_for(columns)
+    if !has_large {
+        let first = indented(columns)
+        first.add(std.text.join(signs, ""), STRONG)
+        first.to(first.width + 1)
+        first.add(clip(said.0, end - first.width), said.3)
+        let second = indented(columns)
+        second.add_foreign(said.1, end - second.width, STRONG)
+        return if rows >= 9 { [first, second] } else { [first] }
+    }
+    let paint = match board.phase {
+        .Over => if tracks.all({ track => track.stage is .Done }) { BONE } else { CAUTION }
+        .Waiting => QUIET
+        .Running | .Stopping => STRONG
+    }
+    let figures = large(signs, paint)
+    let lines: Vec<Line> = []
+    for i in 0..3 {
+        let line = indented(columns)
+        line.append(figures[i])
+        line.to(margin_for(columns) + (if columns >= 70 { LARGE_CELLS } else { LARGE_CELLS - 2 }))
+        let room = end - line.width
+        match i {
+            0 => line.add(clip(said.0, room), said.3)
+            1 => if board.phase is .Over { line.add_sentence(said.1, room, STRONG) } else { line.add_foreign(said.1, room, STRONG) }
+            _ => line.add_sentence(said.2, room, QUIET)
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+pub fn Dashboard.signs(board: Dashboard, tracks: [Track]) -> Vec<str> {
+    if board.phase is .Over {
+        if tracks.all({ track => track.stage is .Done }) { return ["✓"] }
+        return if tracks.any({ track => track.stage is .Failed }) { ["✗"] } else { ["!"] }
+    }
+    if !tracks.is_empty() && tracks.all({ track => track.stage is .Unpacking && track.total == 0 }) { return ["-", "-"] }
+    let share = if tracks.len() == 1 { tracks[0].share() } else { overall_share(tracks, board.verify) }
+    if tracks.len() == 1 && tracks[0].stage is .Flushing { share = WHOLE }
+    signs_of("${share / 100}%")
+}
+
+/// Three rows of words, and how the first one looks.
+pub fn Dashboard.said(board: Dashboard, tracks: [Track], is_wide: bool) -> (str, str, str, Paint) {
+    let only = tracks.len() == 1
+    let to_what: str = if only { "${if board.task is .Write { "to " } else { "" }}${tracks[0].name}, ${size_text(board.drives[0].size)}, ${node_name(board.drives[0])}" } else if board.task is .Write { "to ${drives_count(tracks.len())}" } else { drives_count(tracks.len()) }
+    match board.phase {
+        .Waiting => (if board.hint.is_empty() { "Starting" } else { board.hint.clone() }, board.image.clone(), to_what, ACCENT)
+        .Stopping => ("Stopping", board.image.clone(), "The drives finish what they are doing. This can take a moment.", CAUTION)
+        .Over => board.verdict_words(tracks)
+        .Running => {
+            let left: str = if longest_left(tracks, board.verify) is .Some(seconds) { "about ${left_text(seconds)} left" } else { "" }
+            if only {
+                let track = tracks[0]
+                let amount: str = if track.total == 0 { "${size_text(track.bytes)} so far" } else { "${size_text(track.bytes)} of ${size_text(track.total)}" }
+                let then: str = if !is_wide { "" } else if is_early(track.stage) { ", then ${std.text.ascii_lower_str(work_word(board.task))}" } else if board.verify && track.stage is .Writing | .Flushing { ", then checking" } else { "" }
+                return ("${stage_words(track.stage, board.task)} $amount$then", board.image.clone(), to_what, stage_paint(track.stage))
+            }
+            let finished = [true for track in tracks if is_final(track.stage)].len()
+            let progress = if finished > 0 { "$finished of ${tracks.len()} finished" } else { "${clock_text(board.seconds)} so far" }
+            if shared_early(tracks) is .Some(stage) {
+                let what: str = if stage is .Unpacking { "the image" } else { drives_count(tracks.len()) }
+                let then: str = if is_wide { ", then ${std.text.ascii_lower_str(work_word(board.task))}" } else { "" }
+                return ("${stage_words(stage, board.task)} $what$then", board.image.clone(), if left.is_empty() { progress } else { "$progress, $left" }, STRONG)
+            }
+            ("${work_word(board.task)} $to_what${if is_wide && board.verify { ", then checking" } else { "" }}", board.image.clone(), if left.is_empty() { progress } else { "$progress, $left" }, ACCENT)
+        }
+    }
+}
+
+pub fn Dashboard.verdict_words(board: Dashboard, tracks: [Track]) -> (str, str, str, Paint) {
+    let total = tracks.len()
+    let done = [true for track in tracks if track.stage is .Done].len()
+    let failed = [true for track in tracks if track.stage is .Failed].len()
+    let took = "in ${duration_text(board.seconds)}"
+    let loud = Paint { ink: .Caution, is_bold: true }
+    if done == total {
+        let next = if board.warnings.is_empty() && board.eject { if total == 1 { "You can unplug it now." } else { "You can unplug them now." } } else { "" }
+        let who: str = if total == 1 { tracks[0].name.clone() } else if total == 2 { "Both drives" } else { "All ${drives_count(total)}" }
+        return ("Done $took", "$who ${done_word(board.task, board.verify)}", next, BONE)
+    }
+    if failed == 0 {
+        return ("Stopped", "$done of ${drives_count(total)} finished", next_try(board.task), loud)
+    }
+    if total == 1 { return ("Failed", "${tracks[0].name} was not ${if board.task is .Save { "saved" } else if board.task is .Format { "formatted" } else { "written" }}", "What to do is below.", loud) }
+    ("$failed of ${drives_count(total)} failed", "$done finished $took", "What to do is below.", loud)
+}
+
+/// The roomiest rows that still leave a graph, or all drives on screen without one.
+priv fn density_for(count: u64, room: u64) -> Density {
+    if count == 1 { return .Airy }
+    let graph = LEAST_AREA + GRAPH_EXTRAS + 1
+    if count * 3 + graph + 2 <= room { return .Airy }
+    if count * 2 + graph <= room { return .Close }
+    if count + graph <= room || count * 2 > room { .Single } else { .Close }
+}
+
+/// Adds the drives and answers how many rows they took.
+pub fn Dashboard.add_drives(board: Dashboard, mut lines: Vec<Line>, tracks: [Track], columns: u64, room: u64, density: Density, look: Look) -> u64 {
+    let before = lines.len()
+    if tracks.len() == 1 {
+        if room > 0 { lines.push(bar_line(tracks[0], false, columns, look)) }
+        if room > 8 { lines.push(Line {}) }
+        return lines.len() - before
+    }
+    let each: u64 = match density {
+        .Airy => 3
+        .Close => 2
+        .Single => 1
+    }
+    let fits = room / each
+    let is_cut = fits < tracks.len()
+    let shown = if is_cut { std.num.max((room.saturating_sub(1)) / each, 1) } else { tracks.len() }
+    let first = std.num.min(board.focus.saturating_sub(shown / 2), tracks.len() - std.num.min(shown, tracks.len()))
+    for i in first..std.num.min(first + shown, tracks.len()) {
+        let is_focused = i == board.focus
+        if density is .Single {
+            lines.push(single_line(tracks[i], board.task, board.verify, is_focused, columns, look))
+            continue
+        }
+        lines.push(name_line(tracks[i], board.drives[i], board.task, board.verify, is_focused, columns))
+        let second = if tracks[i].message.is_empty() { bar_line(tracks[i], true, columns, look) } else { message_line(tracks[i], columns) }
+        if is_focused { mark_focus(mut second) }
+        lines.push(second)
+        if density is .Airy { lines.push(Line {}) }
+    }
+    if is_cut && room > 1 {
+        let line = indented(columns)
+        line.add(clip("${tracks.len() - shown} more, use ↑ ↓", columns - 4), QUIET)
+        lines.push(line)
+    }
+    if density is .Single && lines.len() - before < room { lines.push(Line {}) }
+    lines.len() - before
+}
+
+priv fn mark_focus(mut line: Line) {
+    if line.pieces.is_empty() || !line.pieces[0].text.starts_with(" ") { return }
+    let first = line.pieces[0].text.clone()
+    line.pieces[0].text = "┃${first[1..first.len()]}"
+    line.pieces[0].paint = ACCENT
+}
+
+priv fn share_text(track: Track) -> str { if track.total == 0 { size_text(track.bytes) } else { "${track.share() / 100}%" } }
+
+priv fn bar_line(track: Track, has_figure: bool, columns: u64, look: Look) -> Line {
+    let line = indented(columns)
+    let end = columns - margin_for(columns)
+    let figure: str = if !has_figure { "" } else { match track.stage {
+        .Waiting => ""
+        .Done => "100%"
+        .Flushing => "100%"
+        .Failed | .Cancelled => ""
+        .Unpacking | .Testing | .Writing | .Verifying => share_text(track)
+    } }
+    let kept: u64 = if has_figure { std.num.max(cells(figure), 4) + 1 } else { 0 }
+    line.add_bar(track.fill, end - line.width - kept, look)
+    line.add_ending_at(end, figure, STRONG)
+    line
+}
+
+priv fn message_line(track: Track, columns: u64) -> Line {
+    let line = indented(columns)
+    line.add_sentence(track.message, columns - 2 * margin_for(columns), CAUTION)
+    line
+}
+
+priv fn name_line(track: Track, drive: etch.Drive, task: etch.Task, verify: bool, is_focused: bool, columns: u64) -> Line {
+    let line = indented(columns)
+    let end = columns - margin_for(columns)
+    let inner = end - line.width
+    let spark: u64 = if inner >= 92 { 18 } else { 0 }
+    let left_cells: u64 = if inner >= 56 { 13 } else { 0 }
+    let speed_cells: u64 = if inner >= 44 { 12 } else { 0 }
+    let node_cells: u64 = if inner >= 74 { 10 } else { 0 }
+    let name_cells = inner - spark - left_cells - speed_cells - node_cells - STAGE_CELLS
+    line.add_foreign(track.name, name_cells - 1, if is_focused { STRONG } else { TEXT })
+    line.to(end - inner + name_cells)
+    if node_cells > 0 { line.add_foreign(node_name(drive), node_cells - 1, QUIET) }
+    line.to(end - inner + name_cells + node_cells)
+    line.add(stage_words(track.stage, task), stage_paint(track.stage))
+    line.to(end - inner + name_cells + node_cells + STAGE_CELLS)
+    if speed_cells > 0 && is_moving(track.stage) { line.add(speed_text(track.speed), TEXT) }
+    if is_final(track.stage) && speed_cells > 0 { line.add(duration_text(track.seconds), QUIET) }
+    if left_cells > 0 && track.seconds_left(verify) is .Some(seconds) {
+        line.to(end - spark - left_cells)
+        line.add(clip(if seconds < 10 { "seconds left" } else { "${left_text(seconds)} left" }, left_cells - 1), QUIET)
+    }
+    if spark > 0 {
+        line.to(end - spark)
+        line.add_spark(track.history, spark)
+    }
+    if is_focused { mark_focus(mut line) }
+    line
+}
+
+priv fn single_line(track: Track, task: etch.Task, verify: bool, is_focused: bool, columns: u64, look: Look) -> Line {
+    let line = indented(columns)
+    let start = line.width
+    let inner = columns - 2 * start
+    let name_cells = std.num.min(if inner < WIDE_ENOUGH { inner * 3 / 8 } else { inner * 3 / 10 }, 34)
+    line.add_foreign(track.name, name_cells - 1, if is_focused { STRONG } else { TEXT })
+    line.to(start + name_cells)
+    if track.stage is .Failed {
+        line.add(stage_words(track.stage, task), stage_paint(track.stage))
+        line.to(start + name_cells + STAGE_CELLS)
+        line.add_sentence(track.message, start + inner - line.width, QUIET)
+        if is_focused { mark_focus(mut line) }
+        return line
+    }
+    let speed_cells: u64 = if inner >= 56 { 12 } else { 0 }
+    let left_cells: u64 = if inner >= 84 { 13 } else { 0 }
+    let bar = inner - name_cells - 6 - STAGE_CELLS - speed_cells - left_cells
+    line.add_bar(track.fill, bar, look)
+    line.add_ending_at(start + name_cells + bar + 5, if track.stage is .Done { "100%" } else if track.total > 0 { share_text(track) } else { "" }, STRONG)
+    line.to(start + name_cells + bar + 7)
+    line.add(stage_words(track.stage, task), stage_paint(track.stage))
+    if speed_cells > 0 {
+        line.to(start + name_cells + bar + 7 + STAGE_CELLS)
+        if is_moving(track.stage) { line.add(speed_text(track.speed), TEXT) }
+        if is_final(track.stage) { line.add(duration_text(track.seconds), QUIET) }
+    }
+    if left_cells > 0 && track.seconds_left(verify) is .Some(seconds) {
+        line.to(columns - start - left_cells + 1)
+        line.add(clip(if seconds < 10 { "seconds left" } else { "${left_text(seconds)} left" }, left_cells - 1), QUIET)
+    }
+    if is_focused { mark_focus(mut line) }
+    line
+}
+
+/// The rest of the screen: what went wrong, or the graph and its figures.
+pub fn Dashboard.add_details(board: Dashboard, mut lines: Vec<Line>, track: Track, is_told: bool, columns: u64, room: u64, look: Look) {
+    let left = room
+    let end = columns - margin_for(columns)
+    let said: Vec<str> = []
+    if !is_told && !track.message.is_empty() { said.push(tame(track.message)) }
+    if !said.is_empty() || !board.warnings.is_empty() {
+        for warning in board.warnings { said.push(tame(warning)) }
+        for text in said {
+            for row in wrap(text, std.num.min(end - margin_for(columns), 88)) {
+                if left == 0 || text.is_empty() { break }
+                let line = indented(columns)
+                line.add_foreign(row, end - line.width, CAUTION)
+                lines.push(line)
+                left -= 1
+            }
+        }
+        if left > 0 {
+            lines.push(Line {})
+            left -= 1
+        }
+    }
+    if left < LEAST_AREA + GRAPH_EXTRAS || track.history.samples.len() < 2 { return }
+    let is_stacked = left >= 13 && columns >= 72
+    let area = left - (if is_stacked { 5u64 } else { 4 })
+    add_graph(mut lines, track, board.task, board.drives.len() > 1, columns, area)
+    if left >= 9 { lines.push(Line {}) }
+    board.add_figures(mut lines, track, columns, is_stacked)
+}
+
+priv fn add_graph(mut lines: Vec<Line>, track: Track, task: etch.Task, is_named: bool, columns: u64, area: u64) {
+    let start = margin_for(columns)
+    let end = columns - start
+    let width = end - start - LABEL_CELLS
+    let ceiling = track.history.ceiling()
+    let (unit, unit_name): (u64, str) = if ceiling >= 1_000_000_000 { (1_000_000_000, "GB/s") } else if ceiling >= 1_000_000 { (1_000_000, "MB/s") } else { (1000, "kB/s") }
+    let has_check = track.history.checked.count > 0
+    let head = indented(columns)
+    head.add_ending_at(start + LABEL_CELLS - 1, unit_name, QUIET)
+    head.to(start + LABEL_CELLS)
+    let is_ready = !track.history.is_early()
+    let word = std.text.ascii_lower_str(if is_ready { work_word(task) } else if track.stage is .Unpacking { "Unpacking" } else { "Testing" })
+    let legend: u64 = cells(word) + 2 + (if has_check { 12 } else { 0 })
+    if is_named { head.add_foreign(track.name, width.saturating_sub(legend + 2), STRONG) } else { head.add("Speed", STRONG) }
+    head.to(end - legend)
+    head.add("■", Paint { ink: if is_ready { .Vein { level: 200 } } else { .Quiet } })
+    head.add(" $word", QUIET)
+    if has_check {
+        head.add("  ", QUIET)
+        head.add("■", Paint { ink: .Proof { level: 230 } })
+        head.add(" checking", QUIET)
+    }
+    lines.push(head)
+    let samples = track.history.spread(width)
+    let guides: u64 = if area >= 12 { 4 } else { 2 }
+    for down in 0..area {
+        let row = area - 1 - down
+        let line = indented(columns)
+        let part = ((row + 1) * guides + area / 2) / area
+        let labelled = row > 0 && part > 0 && (area * part + guides / 2) / guides == row + 1
+        if labelled {
+            line.add_ending_at(start + LABEL_CELLS - 1, amount_text(ceiling * part / guides, unit), QUIET)
+        } else if row == 0 {
+            line.add_ending_at(start + LABEL_CELLS - 1, "0", QUIET)
+        }
+        line.to(start + LABEL_CELLS)
+        line.add_area(samples, ceiling, row, area, labelled)
+        lines.push(line)
+    }
+    let marks: u64 = if width >= 60 { 4 } else { 2 }
+    let axis = indented(columns)
+    let seconds = track.history.seconds()
+    for i in 0..marks + 1 {
+        let text = clock_text(seconds * i / marks)
+        if i > 0 && text == clock_text(seconds * (i - 1) / marks) { continue }
+        let at = start + LABEL_CELLS + (width - cells(text)) * i / marks
+        axis.to(at)
+        axis.add(text, QUIET)
+    }
+    lines.push(axis)
+}
+
+priv fn amount_text(value: u64, unit: u64) -> str {
+    let tenths = value * 10 / unit
+    if tenths % 10 == 0 || tenths >= 1000 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+pub fn Dashboard.add_figures(board: Dashboard, mut lines: Vec<Line>, track: Track, columns: u64, is_stacked: bool) {
+    let facts: Vec<Pair> = []
+    let history = track.history
+    if board.phase is .Running | .Stopping && !is_final(track.stage) { facts.push(Pair { what: "Now", keys: speed_text(track.speed) }) }
+    if board.phase is .Running && track.seconds_left(board.verify) is .Some(seconds) { facts.push(Pair { what: "Left", keys: left_text(seconds) }) }
+    facts.push(Pair { what: if history.checked.count > 0 { if board.task is .Save { "Save average" } else { "Write average" } } else { "Average" }, keys: speed_text(history.wrote.average()) })
+    if history.checked.count > 0 { facts.push(Pair { what: "Check average", keys: speed_text(history.checked.average()) }) }
+    facts.push(Pair { what: "Peak", keys: speed_text(history.peak) })
+    facts.push(Pair { what: "Elapsed", keys: clock_text(if is_final(track.stage) { track.seconds } else { board.seconds }) })
+    let start = margin_for(columns) + LABEL_CELLS
+    let labels = Line {}
+    let values = Line {}
+    if is_stacked { facts.truncate((columns - start) / FACT_CELLS) }
+    let step = std.num.max((columns - start) / facts.len(), FACT_CELLS)
+    for i in 0..facts.len() {
+        if is_stacked {
+            labels.to(start + i * step)
+            labels.add(facts[i].what, QUIET)
+            values.to(start + i * step)
+            values.add(facts[i].keys, STRONG)
+            continue
+        }
+        let wide = cells(facts[i].keys) + cells(facts[i].what) + 1
+        let from = if i == 0 { start } else { values.width + 3 }
+        if from + wide > columns - 1 { break }
+        values.to(from)
+        values.add(facts[i].keys, STRONG)
+        values.add(" ${std.text.ascii_lower_str(facts[i].what)}", QUIET)
+    }
+    if is_stacked { lines.push(labels) }
+    lines.push(values)
+}

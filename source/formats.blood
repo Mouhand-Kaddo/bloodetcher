@@ -1,0 +1,111 @@
+namespace source
+
+priv const HEAD_LEN: u64 = 4_104
+priv const TAIL_LEN: u64 = 512
+
+@derive(Copy, Eq, Show)
+priv enum Remedy { ConvertToRaw, UnpackFirst }
+
+@derive(Copy, Eq, Show)
+enum Foreign { Qcow2, Vmdk, Vhd, Vhdx, Vdi, Dmg, Rar, SevenZip, Lz4, Tar }
+
+@derive(Copy, Eq, Show)
+priv enum Contents { Plain, Packed(etch.Packing), Foreign(Foreign) }
+
+fn Foreign.label(format: Foreign) -> str {
+    match format {
+        .Qcow2 => "a qcow2 virtual disk"
+        .Vmdk => "a VMDK virtual disk"
+        .Vhd => "a VHD virtual disk"
+        .Vhdx => "a VHDX virtual disk"
+        .Vdi => "a VDI virtual disk"
+        .Dmg => "an Apple DMG disk image"
+        .Rar => "a RAR archive"
+        .SevenZip => "a 7z archive"
+        .Lz4 => "an LZ4 file"
+        .Tar => "a tar archive"
+    }
+}
+
+fn Foreign.remedy(format: Foreign) -> Remedy {
+    match format {
+        .Qcow2 | .Vmdk | .Vhd | .Vhdx | .Vdi | .Dmg => .ConvertToRaw
+        .Rar | .SevenZip | .Lz4 | .Tar => .UnpackFirst
+    }
+}
+
+priv fn cannot_write(name: str, format: Foreign) -> Unreadable {
+    let advice = match format.remedy() {
+        .ConvertToRaw => "Convert it to a raw .img file first."
+        .UnpackFirst => "Unpack it first, then pick the image inside."
+    }
+    Unreadable { message: "$name is ${format.label()}, which cannot be written to a drive. $advice" }
+}
+
+priv fn holds_no_image(name: str, contents: str) -> Unreadable {
+    Unreadable { message: "$name holds $contents instead of a disk image. Unpack it first, then pick the image inside." }
+}
+
+priv fn recognise(head: [u8], tail: [u8]) -> Contents {
+    if recognise_trailer(tail) is .Some(format) { return .Foreign(format) }
+    if recognise_foreign(head) is .Some(format) { return .Foreign(format) }
+    if recognise_packing(head) is .Some(packing) { return .Packed(packing) }
+    .Plain
+}
+
+priv fn recognise_trailer(tail: [u8]) -> Option<Foreign> {
+    if tail.len() != TAIL_LEN { return .None }
+    if has(tail, 0, b"koly") { return .Some(.Dmg) }
+    if has(tail, 0, b"conectix") { return .Some(.Vhd) }
+    .None
+}
+
+priv fn recognise_foreign(head: [u8]) -> Option<Foreign> {
+    if has(head, 0, b"QFI\xfb") { return .Some(.Qcow2) }
+    if has(head, 0, b"KDMV") || has(head, 0, b"COWD") || has(head, 0, b"# Disk DescriptorFile") { return .Some(.Vmdk) }
+    if has(head, 0, b"conectix") { return .Some(.Vhd) }
+    if has(head, 0, b"vhdxfile") { return .Some(.Vhdx) }
+    if has(head, 64, b"\x7f\x10\xda\xbe") { return .Some(.Vdi) }
+    if has(head, 0, b"Rar!\x1a\x07") { return .Some(.Rar) }
+    if has(head, 0, b"7z\xbc\xaf\x27\x1c") { return .Some(.SevenZip) }
+    if has(head, 0, b"\x04\x22\x4d\x18") { return .Some(.Lz4) }
+    if has(head, 257, b"ustar") { return .Some(.Tar) }
+    .None
+}
+
+priv fn recognise_packing(head: [u8]) -> Option<etch.Packing> {
+    if has(head, 0, b"\x1f\x8b\x08") { return .Some(.Gzip) }
+    if has(head, 0, b"\xfd7zXZ\x00") { return .Some(.Xz) }
+    if has(head, 0, b"\x28\xb5\x2f\xfd") || starts_with_skippable_zstd_frame(head) { return .Some(.Zstd) }
+    if is_bzip2(head) { return .Some(.Bzip2) }
+    if has(head, 0, b"PK\x03\x04") || has(head, 0, b"PK\x05\x06") || has(head, 0, b"PK\x07\x08") { return .Some(.Zip) }
+    .None
+}
+
+priv fn starts_with_skippable_zstd_frame(head: [u8]) -> bool {
+    head.len() >= 8 && std.compress.zstd.is_skippable_magic(std.bytes.load_u32_le(head, 0).to_u64())
+}
+
+priv fn is_bzip2(head: [u8]) -> bool {
+    has(head, 0, b"BZh") && head.len() > 3 && head[3] >= '1' && head[3] <= '9'
+        && (has(head, 4, b"1AY&SY") || has(head, 4, b"\x17\x72\x45\x38\x50\x90"))
+}
+
+priv fn has_boot_signature(head: [u8]) -> bool {
+    has(head, 510, b"\x55\xaa") || has(head, 512, b"EFI PART") || has(head, 4_096, b"EFI PART")
+}
+
+priv fn has(bytes: [u8], at: u64, magic: [u8]) -> bool {
+    fits(at, magic.len(), bytes.len()) && std.bytes.starts_with(bytes[at..], magic)
+}
+
+priv fn packing_label(packing: etch.Packing) -> str {
+    match packing {
+        .Raw => "a disk image"
+        .Gzip => "another gzip file"
+        .Xz => "another xz file"
+        .Zstd => "another zstd file"
+        .Bzip2 => "another bzip2 file"
+        .Zip => "another zip file"
+    }
+}

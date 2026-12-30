@@ -1,0 +1,75 @@
+/// Times, speeds and drives in few words.
+namespace command
+
+priv const DAY_SECONDS: u64 = 86_400
+
+priv fn speed_text(bytes_per_second: u64) -> str { if bytes_per_second == 0 { "–" } else { "${size_text(bytes_per_second)}/s" } }
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// "0:34" or "1:02:03".
+priv fn clock_text(seconds: u64) -> str {
+    if seconds < 3600 { "${seconds / 60}:${two(seconds % 60)}" } else { "${seconds / 3600}:${two(seconds % 3600 / 60)}:${two(seconds % 60)}" }
+}
+
+priv fn duration_text(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    if seconds < 3600 { return if seconds % 60 == 0 { "${seconds / 60} min" } else { "${seconds / 60} min ${seconds % 60} s" } }
+    "${seconds / 3600} h ${seconds % 3600 / 60} min"
+}
+
+/// Rounded, so that it does not flicker.
+priv fn left_text(seconds: u64) -> str {
+    if seconds < 10 { return "a few seconds" }
+    if seconds < 60 { return "${(seconds + 4) / 5 * 5} s" }
+    if seconds < 3600 { return "${(seconds + 30) / 60} min" }
+    if seconds < 360_000 { "${seconds / 3600} h ${seconds % 3600 / 60} min" } else { "days" }
+}
+
+priv fn age_text(modified_ns: i64, now_ns: i64) -> str {
+    let seconds = (std.num.max(now_ns - modified_ns, 0) / 1_000_000_000).to_u64()
+    if seconds < 120 { return "just now" }
+    if seconds < 7200 { return "${seconds / 60} min ago" }
+    if seconds < DAY_SECONDS { return "${seconds / 3600} h ago" }
+    let days = seconds / DAY_SECONDS
+    if days < 2 { return "yesterday" }
+    if days < 60 { return "$days days ago" }
+    if days < 730 { "${days / 30} months ago" } else { "${days / 365} years ago" }
+}
+
+priv fn drives_count(count: u64) -> str { if count == 1 { "1 drive" } else { "$count drives" } }
+
+/// "sdb" for a real drive. Practice drives are files, so they have no such name.
+priv fn node_name(drive: etch.Drive) -> str {
+    if drive.practice { return "practice" }
+    if drives.disk_number(drive.path) is .Some(number) { return "Disk $number" }
+    (drive.path.strip_prefix("/dev/") ?? drive.path).clone()
+}
+
+/// The USB port a drive is plugged into, such as "2-1.4", which tells two sticks of one kind apart.
+priv fn port_of(drive: etch.Drive) -> str needs { std.sys.Fs } {
+    if drive.practice || drive.transport != "usb" { return "" }
+    let real = std.sys.Fs.resolve("/sys/block/${node_name(drive)}") catch { std.sys.IoError { .. } => return "" }
+    let port = ""
+    for part in real.split("/") { if is_port(part) { port = part.clone() } }
+    port
+}
+
+priv fn is_port(name: str) -> bool {
+    let has_dash = false
+    for b in std.bytes.of_str(name) {
+        if b == '-' { has_dash = true }
+        if !((b >= '0' && b <= '9') || b == '-' || b == '.') { return false }
+    }
+    has_dash
+}
+
+/// What a person loses when the drive is erased, as far as it can be seen.
+priv fn contents_text(drive: etch.Drive) -> str {
+    let names = [name.clone() for name in drive.volumes]
+    if names.is_empty() { names = [base_name(mount) for mount in drive.mounts] }
+    if names.is_empty() { return if drive.practice { "a file standing in for a drive" } else { "nothing found on it" } }
+    let shown_names = [tame(name) for name in names[0..std.num.min(names.len(), 3)]]
+    let more = if names.len() > 3 { " and ${names.len() - 3} more" } else { "" }
+    "holds ${std.text.join(shown_names, ", ")}$more"
+}

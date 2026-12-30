@@ -1,0 +1,204 @@
+namespace drives
+
+/// The drive list could not be read, or a drive refused an action.
+@derive(Eq, Show)
+pub struct Unavailable { pub message: str }
+
+priv const VERY_LARGE_BYTES: u64 = 256_000_000_000
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+priv const PRACTICE_SUFFIX: str = ".drive"
+priv const BUILT_IN: str = "This drive is built in and cannot be ejected. Leave it connected."
+
+/// Every whole disk on this computer, system disks included and marked.
+pub fn list() -> Vec<etch.Drive> needs { std.sys.Process, std.sys.Fs } fails { Unavailable } {
+    if std.os.target() is .Windows { return list_windows()? }
+    let output = run_lsblk(true) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail Unavailable { message: "The lsblk tool is missing. Install util-linux and try again." }
+        std.sys.IoError { kind: .TimedOut, .. } => fail Unavailable { message: "A drive is not answering. Unplug it and try again." }
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail Unavailable { message: "The drives could not be listed. Update util-linux and try again." }
+    }
+    [with_kernel_sequence(drive, "/sys/block") for drive in parse_lsblk(output.stdout)?]
+}
+
+/// Asks the kernel for the sequence number that an older lsblk leaves out.
+priv fn with_kernel_sequence(drive: etch.Drive, block_dir: str) -> etch.Drive needs { std.sys.Fs } {
+    if drive.sequence != 0 { return drive.clone() }
+    let name = drive.path.strip_prefix("/dev/") ?? ""
+    let text: Option<str> = try std.sys.Fs.read_text("$block_dir/$name/diskseq")
+    etch.Drive { sequence: std.text.parse_u64((text ?? "").trim()) ?? 0, ..drive.clone() }
+}
+
+/// Runs lsblk, once more without the sequence column when an older version does not know it.
+priv fn run_lsblk(with_sequence: bool) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("lsblk")
+    command.args = lsblk_args(with_sequence)
+    command.timeout_ns = 20 * NS_PER_SECOND
+    std.sys.Process.run(command) catch {
+        std.sys.Nonzero { output } if with_sequence && output.stderr.contains(SEQUENCE_COLUMN) => run_lsblk(false)?
+        _ => ?
+    }
+}
+
+/// The `*.drive` files in `dir`, shown as drives for trying the app without hardware.
+pub fn list_practice(dir: str) -> Vec<etch.Drive> needs { std.sys.Fs } fails { Unavailable } {
+    try {
+        let root = std.sys.Fs.resolve(dir)?
+        let found: Vec<etch.Drive> = []
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name.starts_with(".") || !entry.name.ends_with(PRACTICE_SUFFIX) { continue }
+            let path = std.path.join_in(std.path.host_flavor(), root, entry.name)
+            let stat = std.sys.Fs.lstat(path)?
+            if stat.kind is .File { found.push(practice_drive(path, entry.name, stat.len)) }
+        }
+        found
+    } catch {
+        std.sys.IoError { .. } => fail Unavailable { message: "The practice folder ${readable(dir)} could not be read. Check that it exists and try again." }
+    }
+}
+
+priv fn practice_drive(path: str, file_name: str, size: u64) -> etch.Drive {
+    etch.Drive {
+        path: path.clone(), model: readable(file_name[0..file_name.len() - PRACTICE_SUFFIX.len()])
+        vendor: "", serial: file_name.clone(), transport: "practice", size
+        removable: true, read_only: false, system: false, practice: true, mounts: []
+    }
+}
+
+/// Everything worth telling the user before `drive` is written with `image`.
+pub fn concerns(drive: etch.Drive, image: Option<etch.Image>) -> Vec<etch.Concern> {
+    let found: Vec<etch.Concern> = []
+    if drive.system { found.push(.System) }
+    if image is .Some(chosen) && holds_file(drive, chosen.path) { found.push(.HoldsImage) }
+    if drive.read_only { found.push(.ReadOnly) }
+    if drive.size == 0 {
+        found.push(.NoMedia)
+    } else if image is .Some(chosen) && drive.size < (chosen.unpacked_size ?? chosen.packed_size) {
+        found.push(.TooSmall)
+    }
+    if !drive.removable { found.push(.NotRemovable) }
+    if drive.size > VERY_LARGE_BYTES { found.push(.VeryLarge) }
+    found
+}
+
+priv fn holds_file(drive: etch.Drive, file: str) -> bool {
+    let path = std.path.normalize_in(flavor_of(file), file)
+    path == drive.path || drive.mounts.any { mount => is_at_or_under(path, mount) }
+}
+
+/// Finds the drive the user confirmed in a fresh listing, refusing one that changed or is unsafe to write.
+pub fn confirm(target: etch.Target, now: [etch.Drive]) -> etch.Drive fails { Unavailable } {
+    let drive = find_confirmed(target, now)?
+    for concern in concerns(drive, .None) {
+        if concern.blocks() { fail Unavailable { message: refusal(concern) } }
+    }
+    drive
+}
+
+/// Like `confirm`, for a drive that is only read, so write protection does not matter. `file` must not be stored on it.
+pub fn confirm_reading(target: etch.Target, now: [etch.Drive], file: str) -> etch.Drive fails { Unavailable } {
+    let drive = find_confirmed(target, now)?
+    if holds_file(drive, file) { fail Unavailable { message: "The new file would be on the drive that is being saved. Choose a folder on another drive." } }
+    if drive.system { fail Unavailable { message: refusal(.System) } }
+    if drive.size == 0 { fail Unavailable { message: refusal(.NoMedia) } }
+    drive
+}
+
+priv fn find_confirmed(target: etch.Target, now: [etch.Drive]) -> etch.Drive fails { Unavailable } {
+    let at_path = [drive.clone() for drive in now if drive.path == target.path]
+    if at_path.is_empty() {
+        fail Unavailable { message: "The drive is no longer connected. Plug it in and pick it again." }
+    }
+    if at_path.len() > 1 {
+        fail Unavailable { message: "Two drives share the same address. Unplug one and pick the drive again." }
+    }
+    let drive = at_path[0].clone()
+    let is_replugged = drive.sequence != 0 && target.sequence != 0 && drive.sequence != target.sequence
+    if drive.serial != target.serial || drive.size != target.size || is_replugged {
+        fail Unavailable { message: "A different drive is connected now. Pick the drive again." }
+    }
+    drive
+}
+
+priv fn refusal(concern: etch.Concern) -> str {
+    match concern {
+        .System => "This drive is in use by your computer. Pick another drive."
+        .ReadOnly => "This drive is write-protected. Unlock it or pick another drive."
+        .NoMedia => "There is no card in this reader. Insert one and pick it again."
+        .TooSmall => "The image does not fit on this drive. Pick a larger drive."
+        .HoldsImage => "The image is stored on this drive. Move the image or pick another drive."
+        .NotRemovable | .VeryLarge => "This drive needs a second look. Pick it again."
+    }
+}
+
+/// Why a drive that never lets go of its last work is turned away.
+pub const TOO_SLOW: str = "This drive takes too long to finish its last work. Wait until its light stops blinking, or plug it in again, then retry."
+priv const NO_SUCH_TOOL: u8 = 127
+priv const LONGEST_UNMOUNT_NS: u64 = 300 * NS_PER_SECOND
+
+/// Unmounts every filesystem on `drive`, and gives up on one that takes longer than `patience_ns`.
+/// On Windows the writer locks them when it opens the drive.
+pub fn unmount(drive: etch.Drive, patience_ns: u64 = LONGEST_UNMOUNT_NS) needs { std.sys.Process } fails { Unavailable } {
+    if drive.practice { return }
+    if std.os.target() is .Windows {
+        if drive.system { fail Unavailable { message: refusal(.System) } }
+        return
+    }
+    if drive.system || !(drive.mounts.all { mount => is_user_mount(mount) }) {
+        fail Unavailable { message: refusal(.System) }
+    }
+    for mount in deepest_first(drive.mounts) {
+        let _ = std.sys.Process.run(abandonable("umount", ["--", mount.clone()], patience_ns)) catch {
+            std.sys.Nonzero { output } if output.stderr.contains("not mounted") => output
+            std.sys.Nonzero { output } if output.status == .Code { code: NO_SUCH_TOOL } => fail Unavailable { message: "The umount tool is missing. Install util-linux and try again." }
+            std.sys.IoError { kind: .TimedOut, .. } => fail Unavailable { message: TOO_SLOW }
+            std.sys.Nonzero { .. } | std.sys.IoError { .. } => fail Unavailable { message: "${readable(mount)} is still in use. Close any files and windows using it and try again." }
+        }
+    }
+}
+
+/// A command that is given up on after `patience_ns` even while a drive that does not answer keeps it from ending.
+/// The kernel cannot stop such a command, so it runs below `timeout`, which can be stopped in its place.
+priv fn abandonable(program: str, move args: Vec<str>, patience_ns: u64) -> std.sys.Command {
+    let command = std.sys.command("timeout")
+    command.args = ["0", program.clone()]
+    command.args.append_move(move args)
+    command.timeout_ns = patience_ns
+    command
+}
+
+priv fn deepest_first(mounts: [str]) -> Vec<str> {
+    let ordered = mounts.to_vec()
+    ordered.sort_by { (a: str, b: str) -> Ordering => std.text.count(b, "/").cmp(std.text.count(a, "/")) }
+    ordered
+}
+
+/// Powers `drive` down so it can be pulled out.
+pub fn eject(drive: etch.Drive) needs { std.sys.Process } fails { Unavailable } {
+    if drive.practice { return }
+    if std.os.target() is .Windows { return eject_windows(drive)? }
+    if drive.system || !drive.removable || !drive.path.starts_with("/dev/") { fail Unavailable { message: BUILT_IN } }
+    if succeeds("udisksctl", ["power-off", "--no-user-interaction", "-b", drive.path.clone()]) { return }
+    if succeeds("eject", ["--", drive.path.clone()]) { return }
+    fail Unavailable { message: "The drive could not be powered off. Wait until its light stops blinking, then pull it out." }
+}
+
+priv fn succeeds(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let finished: Option<std.sys.Output> = try std.sys.Process.run(abandonable(program, move args, 60 * NS_PER_SECOND))
+    finished.is_some()
+}
+
+/// `text` without the control and direction characters that could disguise it on screen.
+pub fn readable(text: str) -> str {
+    let shown = ""
+    for c in text.chars() {
+        if !is_disguise(c) { shown.push_char(c) }
+    }
+    shown.trim()
+}
+
+priv fn is_disguise(c: u32) -> bool {
+    let is_control = c < 0x20 || (c >= 0x7f && c <= 0x9f)
+    let is_direction = c == 0x61c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+    let is_invisible = c == 0x200b || c == 0x2028 || c == 0x2029 || c == 0x2060 || c == 0xfeff
+    is_control || is_direction || is_invisible
+}

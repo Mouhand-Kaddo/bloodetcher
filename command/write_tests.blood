@@ -1,0 +1,626 @@
+namespace command
+
+priv struct Script {
+    listing: str = ""
+    chunks: Vec<str>
+    exit: std.sys.Exit = .Code(0)
+    complaint: str = ""
+    is_root: bool = false
+    accepts_password: bool = true
+    stop_at: Option<u64> = .None
+    is_missing: bool = false
+    typed: Vec<str> = []
+    columns: u64 = 80
+}
+
+priv struct Diary { script: Script, ran: Vec<str>, started: Vec<str>, jobs: Vec<str>, replies: Vec<Reply>, unlocks: u64, entered: u64, left: u64 }
+
+priv shareable service Backstage {
+    fn prepare(script: Script)
+    fn diary() -> Diary
+    fn ran(line: str)
+    fn started(line: str, job: str)
+    fn replied(reply: Reply)
+    fn unlocked()
+    fn next_typed() -> Option<str>
+    fn entered()
+    fn left()
+}
+
+priv layer Rehearsal: Backstage {
+    let state: std.sync.Shared<std.sync.Mutex<Diary>> =
+        std.sync.Shared.new_mutex<Diary>(Diary { script: Script { chunks: [] }, ran: [], started: [], jobs: [], replies: [], unlocks: 0, entered: 0, left: 0 })
+    fn prepare(script: Script) { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.script = script.clone() } }
+    fn diary() -> Diary { std.sync.Shared.with_mutex<Diary, Diary>(state) { mut d => d.clone() } }
+    fn ran(line: str) { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.ran.push(line.clone()) } }
+    fn started(line: str, job: str) {
+        std.sync.Shared.with_mutex<Diary, ()>(state) { mut d =>
+            d.started.push(line.clone())
+            d.jobs.push(job.clone())
+        }
+    }
+    fn replied(reply: Reply) { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.replies.push(reply) } }
+    fn unlocked() { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.unlocks += 1 } }
+    fn next_typed() -> Option<str> {
+        std.sync.Shared.with_mutex<Diary, Option<str>>(state) { mut d =>
+            if d.script.typed.is_empty() { return .None }
+            let next = d.script.typed[0].clone()
+            d.script.typed.drop_front(1)
+            .Some(next)
+        }
+    }
+    fn entered() { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.entered += 1 } }
+    fn left() { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.left += 1 } }
+}
+
+/// Plays back what a person types. Each piece answers one read; "" means that nobody typed for a while.
+priv layer FakeTerminal: Terminal needs { Backstage, std.sys.Signals.TestControl, std.sys.Clock.TestControl } {
+    fn size() -> (u64, u64) { (Backstage.diary().script.columns, 24) }
+    fn enter_keys() -> std.sys.TtyMode fails { std.sys.IoError } {
+        Backstage.entered()
+        std.sys.TtyMode { words: [0; 9] }
+    }
+    fn leave_keys(_mode: std.sys.TtyMode) { Backstage.left() }
+    fn read_keys(mut into: std.bytes.Bytes, _wait_ns: u64) -> Option<u64> fails { std.sys.IoError } {
+        std.sys.Clock.Test.advance(std.time.millis(1100))
+        let .Some(piece) = Backstage.next_typed() else { return .Some(0) }
+        if piece == "SIGTERM" { std.sys.Signals.Test.inject(.Term) }
+        if piece.is_empty() || piece == "SIGTERM" { return .None }
+        into.push_str(piece)
+        .Some(piece.len())
+    }
+}
+
+priv layer FakeProcess: std.sys.Process needs { Backstage } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        Backstage.ran("${cmd.program} ${std.text.join(cmd.args, " ")}")
+        std.sys.Output { status: .Code(0), stdout: as_told_here(Backstage.diary().script.listing), stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/opt/bloodetcher" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv layer FakeHelper: Helper needs { Backstage, std.sys.Signals.TestControl, std.sys.Clock.TestControl } {
+    fn is_root() -> bool { Backstage.diary().script.is_root }
+    fn own_path() -> str fails { std.sys.IoError } { "/opt/bloodetcher" }
+    fn unlock_sudo() -> bool {
+        Backstage.unlocked()
+        Backstage.diary().script.accepts_password
+    }
+    fn converse(command: std.sys.Command, first_line: str, _shares_terminal: bool, on_heard: |[u8]| -> Reply) -> Ended fails { std.sys.IoError } {
+        let script = Backstage.diary().script
+        if script.is_missing { fail std.sys.io(.NotFound, command.program) }
+        Backstage.started("${command.program} ${std.text.join(command.args, " ")}", first_line)
+        for at in 0..script.chunks.len() {
+            if script.stop_at == .Some(at) { std.sys.Signals.Test.inject(.Int) }
+            std.sys.Clock.Test.advance(std.time.millis(600))
+            Backstage.replied(on_heard(std.bytes.of_str(script.chunks[at]).view_of()))
+        }
+        Ended { exit: script.exit, complaint: script.complaint }
+    }
+}
+
+priv const STICK: str = r#"{"path":"/dev/sdy","size":8000000,"type":"disk","tran":"usb","rm":true,"ro":false,"hotplug":true,"model":"Stick","vendor":"Bone","serial":"S1","mountpoints":[null]}"#
+priv const SECOND_STICK: str = r#"{"path":"/dev/sdz","size":9000000,"type":"disk","tran":"usb","rm":true,"ro":false,"hotplug":true,"model":"Other","vendor":"","serial":"S2","mountpoints":[null]}"#
+priv const SYSTEM_DISK: str = r#"{"path":"/dev/sda","size":9000000,"type":"disk","tran":"sata","rm":false,"ro":false,"hotplug":false,"model":"Home","vendor":"","serial":"S0","mountpoints":["/"]}"#
+priv const BUILT_IN_DISK: str = r#"{"path":"/dev/sdx","size":9000000,"type":"disk","tran":"sata","rm":false,"ro":false,"hotplug":false,"model":"Spare","vendor":"","serial":"S3","mountpoints":[null]}"#
+
+@derive(std.Json)
+priv struct ToldDevice {
+    path: str
+    size: u64
+    tran: str
+    ro: bool
+    model: str
+    vendor: str
+    serial: str
+    mountpoints: Vec<Option<str>>
+    @std.Json(rename: "disk-seq") sequence: Option<u64>
+}
+
+@derive(std.Json)
+priv struct ToldListing { blockdevices: Vec<ToldDevice> }
+
+/// The tests name drives as Linux does. On Windows the same drives go by their number, a being 0.
+priv const LETTERS: str = "abcdefghijklmnopqrstuvwxyz"
+
+priv fn name_here(text: str) -> str {
+    let named = text.clone()
+    if std.os.target() is .Windows {
+        for number in 0u32..26 { named = named.replace("/dev/sd${LETTERS[number.to_u64()..number.to_u64() + 1]}", drives.disk_path(number)) }
+    }
+    named
+}
+
+/// Undoes `name_here` in what the program said, inside JSON too.
+priv fn name_there(text: str) -> str {
+    let named = text.clone()
+    if std.os.target() is .Windows {
+        for back in 0u32..26 {
+            let number = 25 - back
+            let letter = LETTERS[number.to_u64()..number.to_u64() + 1]
+            let path = drives.disk_path(number)
+            let escaped = std.json.encode(path)
+            named = named.replace(escaped[1..escaped.len() - 1], "/dev/sd$letter").replace(path, "/dev/sd$letter").replace("Disk $number  ", "sd$letter  ")
+        }
+    }
+    named
+}
+
+/// The answer of `lsblk`, turned into what this program lists for itself on Windows.
+priv fn as_told_here(listing: str) -> str {
+    if !(std.os.target() is .Windows) || listing.is_empty() { return listing.clone() }
+    let told = std.json.decode<ToldListing>(listing) catch { std.json.Bad { .. } => return listing.clone() }
+    let disks: Vec<drives.Disk> = []
+    for device in told.blockdevices {
+        let mounts: Vec<str> = []
+        for mount in device.mountpoints { if mount is .Some(at) { mounts.push(at.clone()) } }
+        disks.push(drives.Disk {
+            number: drives.disk_number(name_here(device.path)) ?? 0, bus: if device.tran == "usb" { 7 } else { 11 }
+            vendor: device.vendor.clone(), product: device.model.clone(), serial: device.serial.clone(), size: device.size
+            removable_media: false, read_only: device.ro, system: mounts.contains("/"), mounts: mounts.clone(), arrival: device.sequence ?? 0, media_changes: 0, sector: 512
+        })
+    }
+    drives.encode_disks(move disks)
+}
+
+priv fn listing_of(devices: [str]) -> str { "{\"blockdevices\":[${std.text.join(devices.to_vec(), ",")}]}" }
+
+priv fn all_devices() -> str { listing_of([STICK, SECOND_STICK, SYSTEM_DISK, BUILT_IN_DISK]) }
+
+priv fn say(event: etch.Event) -> str { "${std.json.encode(event)}\n" }
+
+priv fn progress(target: u64, stage: etch.Stage, bytes: u64) -> str {
+    say(.Progress { target, stage, bytes, total: 1000, bytes_per_second: 10 })
+}
+
+priv fn finished(succeeded: u64, failed: u64, cancelled: bool) -> str {
+    say(.Finished { succeeded, failed, digest: if cancelled { "" } else { "d1g" }, seconds: 7, cancelled })
+}
+
+priv struct Heard { exit: u8, out: str, err: str, diary: Diary }
+
+@derive(std.Json)
+priv struct AnyPlan { id: str, needs_allow_unusual: bool }
+
+@derive(std.Json)
+priv struct AnyLine {
+    ok: Option<bool>
+    event: Option<str>
+    error: Option<ErrorBody>
+    plan: Option<AnyPlan>
+    drives: Option<Vec<DriveResult>>
+}
+
+/// Runs the words in `args` against `script`. The word IMAGE stands for a small image file.
+priv fn play(args: [str], script: Script, tty: bool) -> Heard
+    needs { std.sys.Fs, std.sys.Env, std.sys.Threads } fails { std.sys.IoError, std.Malformed }
+{
+    let dir = std.r#test.TempDir.with_prefix("command")?
+    defer dir.close()?
+    let image = dir.join("os.img")?
+    std.sys.write_text(image, "0123456789")?
+    let words = [if word == "IMAGE" { image.clone() } else { name_here(word) } for word in args]
+    let typed = [name_here(piece) for piece in script.typed]
+    let patch = std.sys.EnvPatch.new().set("TERM", "xterm")?.unset("NO_COLOR")
+    provide { std.sys.Env.Overlay(patch), Rehearsal, FakeProcess, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Signals.Test, FakeHelper, FakeTerminal } {
+        Backstage.prepare(Script { typed, ..script.clone() })
+        std.sys.Stdio.Capture.set_tty(tty)
+        if words.contains("CURRENT") {
+            let asking = [word.clone() for word in words if word != "--plan" && word != "CURRENT"]
+            asking.push("--json")
+            let _ = answer(asking)
+            let shown_plan = std.sys.Stdio.Capture.stdout_text()?
+            let line = std.json.decode<AnyLine>(shown_plan) catch { std.json.Bad { .. } => AnyLine { ok: .None, event: .None, error: .None, plan: .None, drives: .None } }
+            let id = if line.plan is .Some(plan) { plan.id.clone() } else { "none" }
+            words = [if word == "CURRENT" { id.clone() } else { word.clone() } for word in words]
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+        }
+        let exit = answer(words)
+        assert std.sys.Signals.Test.open_count() == 0 && Backstage.diary().entered == Backstage.diary().left
+        let diary = Backstage.diary()
+        diary.jobs = [name_there(job) for job in diary.jobs]
+        diary.ran = [name_there(line) for line in diary.ran]
+        Heard { exit, out: name_there(std.sys.Stdio.Capture.stdout_text()?), err: name_there(std.sys.Stdio.Capture.stderr_text()?), diary }
+    }
+}
+
+priv fn json_lines(heard: Heard) -> Vec<AnyLine> fails { std.json.Bad } {
+    let lines: Vec<AnyLine> = []
+    for line in heard.out.lines() { lines.push(std.json.decode<AnyLine>(line)?) }
+    lines
+}
+
+priv fn error_code(heard: Heard) -> str fails { std.json.Bad } {
+    let lines = json_lines(heard)?
+    let last = lines[lines.len() - 1].clone()
+    assert last.ok == .Some(false)
+    if last.error is .Some(why) { why.code.clone() } else { "none" }
+}
+
+test "a write without a plan writes nothing and shows the plan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--json"], Script { listing: all_devices(), chunks: [] }, false)?
+        assert heard.exit == EXIT_PLAN && heard.diary.started.is_empty()
+        assert error_code(heard)? == "plan_needed"
+        assert json_lines(heard)?[0].plan.is_some()
+        let read = play(["write", "IMAGE", "--to", "/dev/sdy"], Script { listing: all_devices(), chunks: [] }, false)?
+        assert read.exit == EXIT_PLAN && read.out.contains("Bone Stick") && read.out.contains("will be erased")
+    }
+}
+
+test "a stale plan writes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        for stale in ["0123", "../x", "\u{202e}"] {
+            let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--plan", stale.clone(), "--json"], Script { listing: all_devices(), chunks: [] }, false)?
+            assert heard.exit == EXIT_PLAN && heard.diary.started.is_empty()
+            assert error_code(heard)? == "plan_changed"
+        }
+    }
+}
+
+test "the writer is told which very card was confirmed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let card = STICK.replace("\"serial\"", "\"disk-seq\":11,\"serial\"")
+        let script = Script { listing: listing_of([card]), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true }
+        let job = std.json.decode<etch.Job>(play(["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT"], script, false)?.diary.jobs[0])?
+        assert job.targets[0].sequence == 11 && job.checksum.is_empty() && job.image_size == 10
+    }
+}
+
+test "a system drive is refused with every option there is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let heard = play(["write", "IMAGE", "--to", "/dev/sda", "--to", "/dev/sdy", "--allow-unusual", "--plan", "x", "--json"], Script { listing: all_devices(), chunks: [], is_root: true }, false)?
+        assert heard.exit == EXIT_UNSAFE && heard.diary.started.is_empty()
+        assert error_code(heard)? == "drive_unsafe"
+        assert play(["plan", "IMAGE", "--to", "/dev/sda"], Script { listing: all_devices(), chunks: [] }, false)?.exit == EXIT_UNSAFE
+    }
+}
+
+test "a built-in drive needs its own yes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true }
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdx", "--plan", "CURRENT", "--json"], script, false)?
+        assert heard.exit == EXIT_UNSAFE && heard.diary.started.is_empty() && error_code(heard)? == "unusual_drive"
+        assert play(["write", "IMAGE", "--to", "/dev/sdx", "--plan", "CURRENT", "--allow-unusual"], script, false)?.exit == EXIT_OK
+    }
+}
+
+test "unknown and repeated drives are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: [] }
+        assert error_code(play(["plan", "IMAGE", "--to", "/dev/sdy1", "--json"], script, false)?)? == "drive_not_found"
+        assert play(["plan", "IMAGE", "--to", "/dev/sdy", "--to", "/dev/sdy"], script, false)?.exit == EXIT_USAGE
+        assert error_code(play(["plan", "/no/such.iso", "--to", "/dev/sdy", "--json"], script, false)?)? == "image_unreadable"
+        assert error_code(play(["plan", "IMAGE", "--to", "/dev/sdy", "--json", "--nope"], script, false)?)? == "usage"
+    }
+}
+
+test "a finished write reports every drive as JSON lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let ready = progress(0, .Writing, 10)
+        let chunks: Vec<str> = [
+            ready[0..12].clone(), ready[12..ready.len()].clone(), progress(0, .Writing, 20), "not json\n", progress(9, .Writing, 5)
+            progress(0, .Done, 1000), progress(1, .Failed, 0), say(.TargetFailed { target: 1, message: "worn \"out\"\n\u{202e}" })
+            finished(1, 1, false), ""
+        ]
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--to", "/dev/sdz", "--plan", "CURRENT", "--json"], Script { listing: all_devices(), chunks, is_root: true }, false)?
+        assert heard.exit == EXIT_FAILED && error_code(heard)? == "drives_failed"
+        assert heard.diary.started == ["/opt/bloodetcher --writer"]
+        assert !heard.out.contains("\u{1b}") && !heard.out.contains("\u{202e}")
+        let job = std.json.decode<etch.Job>(heard.diary.jobs[0])?
+        assert job.targets == [target("/dev/sdy", "S1", 8000000), target("/dev/sdz", "S2", 9000000)]
+        assert job.verify && job.eject && job.practice_dir == ""
+        let lines = json_lines(heard)?
+        let results = (lines[lines.len() - 1].drives.clone()) ?? []
+        assert results[0].outcome == "done" && results[0].blake3 == "d1g"
+        assert results[1].outcome == "failed" && results[1].message == "worn \"out\"\n\u{202e}" && results[1].blake3 == ""
+        assert heard.diary.replies.contains(.HangUp) && !heard.diary.replies.contains(.Cancel)
+    }
+}
+
+test "JSON progress comes at most once a second for each drive" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let chunks: Vec<str> = []
+        for i in 0..20 { chunks.push(progress(0, .Writing, i)) }
+        chunks.push(finished(1, 0, false))
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT", "--json"], Script { listing: all_devices(), chunks, is_root: true }, false)?
+        assert heard.exit == EXIT_OK
+        assert json_lines(heard)?.len() <= 13 && json_lines(heard)?.len() >= 6
+    }
+}
+
+test "a writer that dies halfway fails the unfinished drives" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let chunks: Vec<str> = [progress(0, .Done, 1000), progress(1, .Writing, 10)]
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--to", "/dev/sdz", "--plan", "CURRENT", "--json"], Script { listing: all_devices(), chunks, exit: .Signal(9), is_root: true }, false)?
+        assert heard.exit == EXIT_FAILED && error_code(heard)? == "writer_stopped"
+        let lines = json_lines(heard)?
+        let results = (lines[lines.len() - 1].drives.clone()) ?? []
+        assert results[0].outcome == "done" && results[1].outcome == "failed" && results[1].message.starts_with(LOST_CONTACT)
+    }
+}
+
+test "a refused job passes the writer's reason on" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let chunks: Vec<str> = [say(.JobFailed { message: "A different drive is connected now." }), finished(0, 1, false)]
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT", "--json"], Script { listing: all_devices(), chunks, exit: .Code(1), is_root: true }, false)?
+        assert heard.exit == EXIT_FAILED && error_code(heard)? == "write_failed" && heard.out.contains("A different drive")
+    }
+}
+
+test "a drive that could not be ejected is a warning, not a failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script {
+            listing: all_devices(), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true
+            complaint: "Bone Stick could not be ejected.\n\n\u{1b}[2JPull it out later.\n"
+        }
+        let args = ["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT"]
+        let read = play(args, script, false)?
+        assert read.exit == EXIT_OK && read.err.contains("Warning: Bone Stick could not be ejected.") && !read.err.contains("\u{1b}")
+        let words = args.to_vec()
+        words.push("--json")
+        let heard = play(words, script, false)?
+        assert heard.exit == EXIT_OK && heard.out.contains("\"warnings\":[\"Bone Stick could not be ejected.\",")
+    }
+}
+
+test "raw file names inside a failure are cleaned for people" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let heard = play(["inspect", "/no/\u{202e}\u{1b}[2Jgpj.iso"], Script { chunks: [] }, false)?
+        assert heard.exit == EXIT_FAILED && !heard.err.contains("\u{1b}") && !heard.err.contains("\u{202e}")
+    }
+}
+
+test "Ctrl+C cancels once and waits for the last report" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let chunks: Vec<str> = [progress(0, .Writing, 10), "", "", finished(0, 0, true), ""]
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT", "--json"], Script { listing: all_devices(), chunks, exit: .Code(1), is_root: true, stop_at: .Some(1) }, false)?
+        assert heard.exit == EXIT_CANCELLED && error_code(heard)? == "cancelled"
+        assert heard.diary.replies == [.Listen, .Cancel, .Listen, .HangUp, .Listen]
+    }
+}
+
+test "a drive that gives up without a reason after Ctrl+C counts as cancelled" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let args = ["write", "IMAGE", "--to", "/dev/sdy", "--to", "/dev/sdz", "--plan", "CURRENT", "--json"]
+        let chunks: Vec<str> = [progress(0, .Waiting, 0), progress(0, .Failed, 0), progress(1, .Failed, 0), finished(0, 2, false)]
+        let stopped = Script { listing: all_devices(), chunks: chunks.clone(), exit: .Code(1), is_root: true, stop_at: .Some(0) }
+        assert play(args, stopped, false)?.exit == EXIT_CANCELLED
+        let untouched = Script { listing: all_devices(), chunks, exit: .Code(1), is_root: true }
+        assert play(args, untouched, false)?.exit == EXIT_FAILED
+    }
+}
+
+test "Ctrl+C at the desktop password prompt closes the prompt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: ["", "", "", "", "", ""], exit: .Signal(15), stop_at: .Some(1) }
+        let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT", "--elevate", if std.os.target() is .Windows { "auto" } else { "pkexec" }, "--json"], script, false)?
+        assert heard.exit == EXIT_CANCELLED && heard.out.contains("before anything was written")
+        assert heard.diary.replies == [.Listen, .Cancel, .Listen, .Dismiss, .Listen, .Listen]
+    }
+}
+
+test "a closed or refused question for rights is a permission failure on Windows" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        for code in [126u8, 127] {
+            let heard = play(["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT", "--json"], Script { listing: all_devices(), chunks: [""], exit: .Code(code) }, false)?
+            assert heard.exit == EXIT_PERMISSION && error_code(heard)? == "permission_refused"
+            assert heard.diary.started == ["/opt/bloodetcher --elevate"]
+        }
+    }
+}
+
+@target(os: "linux")
+test "a closed or refused password prompt is a permission failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let args = ["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT", "--json", "--elevate"]
+        for code in [126u8, 127] {
+            let words = args.to_vec()
+            words.push("pkexec")
+            let heard = play(words, Script { listing: all_devices(), chunks: [""], exit: .Code(code) }, false)?
+            assert heard.exit == EXIT_PERMISSION && error_code(heard)? == "permission_refused"
+            assert heard.diary.started == ["pkexec --disable-internal-agent /opt/bloodetcher --writer"]
+        }
+        let words = args.to_vec()
+        words.push("sudo")
+        let heard = play(words, Script { listing: all_devices(), chunks: [], exit: .Code(1) }, false)?
+        assert heard.exit == EXIT_PERMISSION && heard.err.contains("their own terminal") && heard.diary.unlocks == 0
+        assert heard.diary.started == ["sudo -n -- /opt/bloodetcher --writer"]
+        let refused = play(words, Script { listing: all_devices(), chunks: [], accepts_password: false }, true)?
+        assert refused.exit == EXIT_PERMISSION && refused.diary.unlocks == 1 && refused.diary.started.is_empty()
+        assert play(words, Script { listing: all_devices(), chunks: [], is_missing: true }, false)?.exit == EXIT_PERMISSION
+    }
+}
+
+test "the way to get permission follows the desktop, root and practice" {
+    if std.os.target() is .Windows {
+        assert choose_route(.Auto, false, false, true) == .Uac && choose_route(.Never, false, false, true) == .Direct
+        assert choose_route(.Auto, true, false, true) == .Direct && choose_route(.Auto, false, true, true) == .Direct
+        return
+    }
+    assert choose_route(.Auto, false, false, true) == .Pkexec
+    assert choose_route(.Auto, false, false, false) == .Sudo
+    assert choose_route(.Never, false, false, true) == .Direct
+    for how in [Elevate.Auto, Elevate.Pkexec, Elevate.Sudo] {
+        assert choose_route(how, true, false, true) == .Direct
+        assert choose_route(how, false, true, true) == .Direct
+    }
+}
+
+test "a terminal gets a live screen and a pipe gets plain lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: [progress(0, .Writing, 420), progress(0, .Verifying, 500), finished(1, 0, false)], is_root: true }
+        let args = ["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT"]
+        let live = play(args, script, true)?
+        assert live.exit == EXIT_OK && live.out.contains("Writing 420 B of 1 kB") && live.out.contains("Bone Stick")
+        assert live.out.contains(ENTER_SCREEN) && live.out.find(LEAVE_SCREEN)? > live.out.rfind("\u{1b}[?2026l")?
+        let piped = play(args, script, false)?
+        assert !piped.out.contains("\u{1b}") && piped.out.contains("Bone Stick (/dev/sdy): verifying\n") && piped.out.contains("done after")
+    }
+}
+
+test "NO_COLOR and pipes drop the colours" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("NO_COLOR", "1")])?) } { assert look_here().depth == .Bare }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", "xterm")])?) } { assert look_here().depth == .Sixteen }
+        std.sys.Stdio.Capture.set_tty(false)
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", "xterm")])?) } { assert look_here().depth == .Bare }
+    }
+}
+
+test "system drives are listed only on request and always blocked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: [] }
+        let usual = play(["drives", "--json"], script, false)?
+        assert usual.exit == EXIT_OK && !usual.out.contains("/dev/sda") && usual.out.contains("\"hidden_system_drives\":1")
+        let all = std.json.decode<DrivesLine>(play(["drives", "--json", "--all"], script, false)?.out)?
+        for drive in all.drives {
+            if drive.path == "/dev/sda" { assert !drive.writable && drive.concerns[0].code == "system" }
+            if drive.path == "/dev/sdx" { assert drive.writable && drive.needs_allow_unusual }
+        }
+        assert all.drives.len() == 4
+        assert play(["drives", "--all"], script, false)?.out.contains("cannot be written: in use by this computer")
+        let small = play(["drives", "--image", "IMAGE"], Script { listing: listing_of([STICK.replace("8000000", "5")]), chunks: [] }, false)?
+        assert small.out.contains("too small for the image")
+    }
+}
+
+test "drive names are cleaned for people and kept raw for programs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: listing_of([STICK.replace("\"S1\"", "\"S\\u202e\\u001b[2J\"")]), chunks: [] }
+        assert !play(["drives"], script, false)?.out.contains("\u{1b}")
+        let line = std.json.decode<DrivesLine>(play(["drives", "--json"], script, false)?.out)?
+        assert line.drives[0].serial == "S\u{202e}\u{1b}[2J"
+    }
+}
+
+test "only a removable drive that is not in use can be ejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: [] }
+        for path in ["/dev/sda", "/dev/sdx"] {
+            let heard = play(["eject", path.clone(), "--json"], script, false)?
+            assert heard.exit == EXIT_UNSAFE && error_code(heard)? == "drive_unsafe" && heard.diary.ran.len() == 1
+        }
+        let heard = play(["eject", "/dev/sdy", "--json"], script, false)?
+        assert heard.exit == EXIT_OK && heard.out == "{\"ok\":true,\"ejected\":\"/dev/sdy\"}\n"
+        assert heard.diary.ran.len() == 2 && heard.diary.ran[1].contains("/dev/sdy")
+    }
+}
+
+test "guide and help keep to JSON when asked" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { chunks: [] }
+        assert play(["guide"], script, false)?.out.starts_with("BloodEtcher")
+        let guide = std.json.decode<TextLine>(play(["guide", "--json"], script, false)?.out)?.text
+        assert guide.len() > 1_000 && name_there(name_here(guide)) == name_there(for_this_system(GUIDE))
+        assert std.json.decode<TextLine>(play(["write", "--help", "--json"], script, false)?.out)?.ok
+    }
+}
+
+priv layer IdleProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io(.Denied, cmd.program) }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn events_of(job: etch.Job) -> Vec<str>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc }
+{
+    let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+    let desk = engine.Desk.new(events.sink(), engine.Flag.new())
+    let _is_success = engine.run(job, desk)
+    desk.release()
+    let lines: Vec<str> = []
+    while (try events.recv()).ok() is .Some(event) { lines.push(say(event)) }
+    std.sync.Channel.release(move events)
+    lines
+}
+
+test "a practice run from plan to verified bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("practice")?
+        defer dir.close()?
+        let content: Vec<u8> = []
+        for i in 0..3_000_007 { content.push(((i * 31 + i / 251) % 256).to_u8()) }
+        let image = dir.join("os image \u{1f4bf}.img")?
+        let first = dir.join("Red Stick.drive")?
+        let second = dir.join("Bone Card.drive")?
+        std.sys.Fs.write(image, content)?
+        std.sys.Fs.write(first, Vec.filled<u8>(4 * 1_048_576, 7))?
+        std.sys.Fs.write(second, Vec.filled<u8>(5 * 1_048_576, 7))?
+        let drives_and_image: Vec<str> = ["--to", first.clone(), "--to", second.clone(), "--practice", dir.path().clone(), "--json", "--", image.clone()]
+        let plan_words: Vec<str> = ["plan"]
+        plan_words.append_cloned(drives_and_image)
+        let planned = std.json.decode<AnyLine>(play(plan_words, Script { chunks: [] }, false)?.out)?
+        assert planned.ok == .Some(true) && std.sys.Fs.read(first)?[0] == 7
+        let id = if planned.plan is .Some(plan) { plan.id.clone() } else { "none" }
+        let write_words: Vec<str> = ["write", "--plan", id]
+        write_words.append_cloned(drives_and_image)
+        let sent = play(write_words, Script { chunks: [] }, false)?.diary
+        assert sent.started == ["/opt/bloodetcher --writer"]
+        let job = std.json.decode<etch.Job>(sent.jobs[0])?
+        let chunks = provide { std.sys.Stdio.Null, IdleProcess, std.sys.Clock.Live, std.sys.Threads.Live, std.os.Libc } { events_of(job) }
+        let heard = play(write_words, Script { chunks }, false)?
+        assert heard.exit == EXIT_OK
+        let lines = json_lines(heard)?
+        for result in (lines[lines.len() - 1].drives.clone()) ?? [] { assert result.outcome == "done" && !result.blake3.is_empty() }
+        for drive in [first, second.clone()] {
+            assert std.sys.Fs.read(drive)?.view_of()[0..content.len()] == content.view_of()
+        }
+        assert std.sys.Fs.read(second)?.len() == 5 * 1_048_576
+    }
+}
+
+priv layer CacheIn(folder: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "XDG_CACHE_HOME" { .Some(folder.clone()) } else { std.sys.Env.var(name) } }
+    ..
+}
+
+@target(os: "linux")
+test "a packed Windows ISO is unpacked before the writer starts, and nothing starts when that fails" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("packed")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let iso = "${dir.path()}/windows.iso"
+        std.sys.Fs.write(iso, windisc.iso(windisc.windows_files(windisc.wim([windisc.noise(100, 1)], 0)), .Plain))?
+        let size = std.sys.Fs.read(iso)?.len()
+        let packer = std.sys.command("gzip")
+        std.sys.arg(mut packer, "-1")
+        std.sys.arg(mut packer, iso.clone())
+        let packed = std.sys.Process.run_status(packer)?
+        assert packed.status == .Code(0)
+        let drive = std.sys.Fs.open("${dir.path()}/Red Stick.drive", .Truncate)?
+        let made = try std.sys.Fs.truncate(drive, 1 << 30)
+        std.sys.Fs.close_quiet(move drive)
+        made?
+        std.sys.Fs.write("${dir.path()}/not a folder", [])?
+        let words: Vec<str> = ["$iso.gz", "--to", "${dir.path()}/Red Stick.drive", "--practice", dir.path().clone(), "--json"]
+        let asked: Vec<str> = ["plan"]
+        asked.append_cloned(words)
+        let planned = std.json.decode<AnyLine>(play(asked, Script { chunks: [] }, false)?.out)?
+        let id = if planned.plan is .Some(plan) { plan.id.clone() } else { "none" }
+        let write: Vec<str> = ["write", "--plan", id]
+        write.append_cloned(words)
+        provide { CacheIn(dir.path().clone()) } {
+            let heard = play(write, Script { chunks: [progress(0, .Done, 1000), finished(1, 0, false)] }, false)?
+            assert heard.exit == EXIT_OK && heard.out.contains("\"unpacking\"")
+            let job = std.json.decode<etch.Job>(heard.diary.jobs[0])?
+            assert source.is_held_open(job.image) && job.image_size == size
+            assert std.sys.Fs.list("${dir.path()}/bloodetcher")?.is_empty()
+        }
+        provide { CacheIn("${dir.path()}/not a folder") } {
+            let heard = play(write, Script { chunks: [] }, false)?
+            assert heard.exit == EXIT_FAILED && heard.out.contains("unpack_failed") && heard.diary.started.is_empty()
+        }
+    }
+}

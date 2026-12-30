@@ -1,0 +1,30 @@
+/// The rights this program has as administrator.
+namespace engine
+
+priv const RIGHTS_LAYOUT: u32 = 0x2008_0522
+priv const PASSES_QUOTAS: u32 = 1 << 24
+
+@repr(C) @derive(Copy)
+priv struct RightsOwner { layout: u32, thread: i32 }
+
+@repr(C) @derive(Copy)
+priv struct RightsHeld { effective: u32, permitted: u32, inheritable: u32, more_effective: u32, more_permitted: u32, more_inheritable: u32 }
+
+/// The kernel's list of what the calling thread may do.
+pub shareable extern service Rights {
+    @target(os: "linux")
+    priv fn read(mut owner: RightsOwner, mut held: RightsHeld) -> i32 = "capget"
+    @target(os: "linux")
+    priv fn change(mut owner: RightsOwner, held: RightsHeld) -> i32 = "capset"
+}
+
+/// Gives up the administrator's right to write past disk quotas, for this thread and the threads it starts.
+priv fn obey_disk_quotas() needs { Rights } {
+    if std.os.target() is .Linux {
+        let owner = RightsOwner { layout: RIGHTS_LAYOUT, thread: 0 }
+        let held = RightsHeld { effective: 0, permitted: 0, inheritable: 0, more_effective: 0, more_permitted: 0, more_inheritable: 0 }
+        if Rights.read(mut owner, mut held) != 0 { return }
+        held.effective = held.effective & ~PASSES_QUOTAS
+        let _unchanged = Rights.change(mut owner, held)
+    }
+}

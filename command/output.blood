@@ -1,0 +1,103 @@
+/// What every verb prints, for people and for programs.
+namespace command
+
+priv const EXIT_OK: u8 = 0
+priv const EXIT_FAILED: u8 = 1
+priv const EXIT_USAGE: u8 = 2
+priv const EXIT_PLAN: u8 = 3
+priv const EXIT_UNSAFE: u8 = 4
+priv const EXIT_PERMISSION: u8 = 5
+priv const EXIT_CANCELLED: u8 = 130
+
+priv const LONGEST_NAME: u64 = 120
+priv const FIRST_NON_ASCII: u32 = 0x7f
+
+/// Why a command stopped: the exit status, a stable code for programs and a sentence for people.
+@derive(Eq, Show)
+priv struct Failure { exit: u8, code: str, message: str }
+
+@derive(std.Json)
+priv struct ErrorBody { code: str, message: str }
+
+@derive(std.Json)
+priv struct FailureLine { ok: bool, error: ErrorBody }
+
+@derive(std.Json)
+priv struct TextLine { ok: bool, text: str }
+
+priv fn failure(exit: u8, code: str, message: str) -> Failure {
+    Failure { exit, code: code.clone(), message: message.clone() }
+}
+
+priv fn error_body(why: Failure) -> ErrorBody {
+    ErrorBody { code: why.code.clone(), message: why.message.clone() }
+}
+
+/// Prints `text` for a reader who may already have gone away, which must not stop a write halfway.
+priv fn print(text: str) needs { std.sys.Stdio } {
+    let _reader_gone = try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str(text).view_of())
+}
+
+priv fn note(text: str) needs { std.sys.Stdio } {
+    let _reader_gone = try std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str("$text\n").view_of())
+}
+
+priv fn print_json<T: std.Json>(value: T) needs { std.sys.Stdio } {
+    print("${escape_disguises(std.json.encode(value))}\n")
+}
+
+priv fn print_text(text: str, json: bool) needs { std.sys.Stdio } {
+    if json { print_json(TextLine { ok: true, text: text.clone() }) } else { print(text) }
+}
+
+priv fn report(why: Failure, json: bool) needs { std.sys.Stdio } {
+    if json { print_json(FailureLine { ok: false, error: error_body(why) }) }
+    explain(why)
+}
+
+/// Says why a command stopped, without the disguises a file name inside the message could carry.
+priv fn explain(why: Failure) needs { std.sys.Stdio } { note("bloodetcher: ${drives.readable(why.message)}") }
+
+/// Writes characters that could rearrange or hide text on screen as `\u` escapes, which decode to the same value.
+priv fn escape_disguises(json: str) -> str {
+    let escaped = ""
+    for c in json.chars() {
+        let single = ""
+        single.push_char(c)
+        if c >= FIRST_NON_ASCII && c <= 0xffff && drives.readable(single).is_empty() {
+            escaped.push("\\u${hex_digit(c >> 12)}${hex_digit(c >> 8)}${hex_digit(c >> 4)}${hex_digit(c)}")
+        } else {
+            escaped.push(single)
+        }
+    }
+    escaped
+}
+
+priv fn hex_digit(value: u32) -> str {
+    let at = (value & 0xf).to_u64()
+    "0123456789abcdef"[at..at + 1].clone()
+}
+
+/// Text from outside, safe and short enough to show in a sentence.
+priv fn shown(raw: str) -> str {
+    let text = drives.readable(raw)
+    if text.len() <= LONGEST_NAME { return text }
+    "${text[0..text.floor_char_boundary(LONGEST_NAME)]}…"
+}
+
+/// A path from outside, safe to show and whole, so it can be copied into the next command.
+priv fn shown_path(raw: str) -> str { drives.readable(raw) }
+
+/// A size the way drive makers print it: "31.9 GB".
+priv fn size_text(bytes: u64) -> str {
+    let units = ["kB", "MB", "GB", "TB", "PB", "EB"]
+    if bytes < 1000 { return "$bytes B" }
+    let unit: u64 = 1000
+    let at: u64 = 0
+    while bytes / unit >= 1000 && at + 1 < units.len() {
+        unit *= 1000
+        at += 1
+    }
+    let tenths = bytes / (unit / 10)
+    if tenths % 10 == 0 { "${tenths / 10} ${units[at]}" } else { "${tenths / 10}.${tenths % 10} ${units[at]}" }
+}

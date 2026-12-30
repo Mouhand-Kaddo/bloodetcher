@@ -1,0 +1,75 @@
+namespace blank
+
+priv const FAT_RESERVED: u64 = 32
+priv const FAT_SPARE_AT: u64 = 6
+priv const LABEL_AT: u64 = 71
+
+/// An empty FAT32 file system on `len` bytes with nothing in it yet, or nothing when it cannot be one.
+priv fn fat_layout(len: u64, cluster: u64, sector: u64) -> Option<winstick.Layout> {
+    let sectors = len / sector
+    if sectors > MOST_SECTOR_NUMBERS || sectors / (cluster / sector) < FEWEST_FAT32_CLUSTERS { return .None }
+    let per_cluster = cluster / sector
+    let table = ((sectors / per_cluster + 2) * 4 + sector - 1) / sector
+    let front = round_up((FAT_RESERVED + 2 * table) * sector, MEBIBYTE) / sector
+    if front >= sectors { return .None }
+    let clusters = (sectors - front) / per_cluster
+    if clusters < FEWEST_FAT32_CLUSTERS || clusters > MOST_CLUSTERS { return .None }
+    .Some(winstick.Layout { sectors, per_cluster, reserved: front - 2 * table, table, clusters, used: 1, extents: [winstick.Extent { first: 2, count: 1 }] })
+}
+
+priv fn fat_stretches(shape: Shape, serial: u32) -> Vec<Stretch> {
+    let (start, len) = shape.partition()
+    let sector = shape.sector
+    let .Some(layout) = fat_layout(len, shape.cluster, sector) else { return [] }
+    let root = std.bytes.Bytes.new()
+    if !shape.label.is_empty() {
+        winstick.push_entry(mut root, padded_label(shape.label), winstick.Listed { mark: winstick.LABEL_MARK, stamp: MADE_AT, cluster: 0, size: 0 })
+    }
+    let files: Vec<Stretch> = []
+    let data_at = start + (layout.reserved + 2 * layout.table) * sector
+    for resident in residents_of(shape) {
+        let first = 2 + layout.used
+        let count = round_up(resident.bytes.len(), shape.cluster) / shape.cluster
+        winstick.push_entry(mut root, short_name(resident.name), winstick.Listed { mark: HIDDEN_FILE, stamp: MADE_AT, cluster: first, size: resident.bytes.len() })
+        layout.extents.push(winstick.Extent { first, count })
+        layout.used += count
+        files.push(Stretch { at: data_at + (first - 2) * shape.cluster, len: count * shape.cluster, bytes: resident.bytes.clone() })
+    }
+    let chains = winstick.chain_table(layout)
+    let tables: Vec<Stretch> = [Stretch { at: start, len: layout.reserved * sector, bytes: fat_reserved(shape, layout, serial) }]
+    for copy in 0..2u64 {
+        tables.push(Stretch { at: start + (layout.reserved + copy * layout.table) * sector, len: layout.table * sector, bytes: chains.view_of().to_vec() })
+    }
+    tables.push(Stretch { at: data_at, len: shape.cluster, bytes: root.into_vec() })
+    tables.append_move(move files)
+    tables
+}
+
+/// The boot sector and the free space summary, and a spare of both.
+priv fn fat_reserved(shape: Shape, layout: winstick.Layout, serial: u32) -> Vec<u8> {
+    let area = std.bytes.Bytes.zeroed(layout.reserved * shape.sector)
+    let boot = std.bytes.Bytes.from_vec(winstick.boot_sector(layout, serial))
+    boot.put_u16_le(11, shape.sector.to_u16())
+    boot.put_u32_le(28, (PARTITION_AT / shape.sector).to_u32())
+    winstick.put(mut boot, LABEL_AT, padded_label(if shape.label.is_empty() { "NO NAME" } else { shape.label }))
+    for at in [0u64, FAT_SPARE_AT] {
+        winstick.put(mut area, at * shape.sector, boot.view_of())
+        winstick.put(mut area, (at + 1) * shape.sector, winstick.space_summary(layout))
+        winstick.put(mut area, (at + 2) * shape.sector + 508, b"\x00\x00\x55\xaa")
+    }
+    area.into_vec()
+}
+
+priv fn padded_label(label: str) -> Vec<u8> {
+    let padded = std.bytes.of_str(label)
+    if padded.len() < SHORT_LABEL { padded.resize_u8(SHORT_LABEL, ' ') }
+    padded
+}
+
+priv fn short_name(name: str) -> Vec<u8> {
+    let dot = std.text.find(name, ".") ?? name.len()
+    let padded = std.bytes.of_str(name)[..dot].to_vec()
+    padded.resize_u8(SHORT_LABEL - 3, ' ')
+    padded.push_bytes(std.bytes.of_str(name)[dot + 1..])
+    padded
+}

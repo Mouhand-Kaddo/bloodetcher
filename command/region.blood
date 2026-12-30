@@ -1,0 +1,79 @@
+/// This computer's language, region and time zone, in the names Windows uses for them.
+namespace command
+
+priv const ZONE_FOLDER: str = "zoneinfo/"
+priv const LOCALE_VARIABLES: [str; 3] = ["LC_ALL", "LC_MESSAGES", "LANG"]
+
+/// `locale` is like `en-GB` and `time_zone` like `GMT Standard Time`. Either is empty when this computer does not say.
+@derive(Eq, Show)
+pub struct Region { pub locale: str = "", pub time_zone: str = "" }
+
+pub fn Region.is_known(own: Region) -> bool { !own.locale.is_empty() || !own.time_zone.is_empty() }
+
+pub fn this_region() -> Region needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows { return region_of_windows() }
+    let locale = ""
+    for name in LOCALE_VARIABLES {
+        if locale.is_empty() && std.sys.Env.var_non_empty(name) is .Some(set) { locale = windows_locale(set) }
+    }
+    Region { locale, time_zone: windows_zone(this_zone()) }
+}
+
+priv fn region_of_windows() -> Region needs { std.sys.Process } {
+    let ask = std.sys.command(std.sys.Process.self_path() ?? "")
+    ask.args = [win.REGION_OPTION.clone()]
+    let told: Option<std.sys.Output> = try std.sys.Process.run(ask)
+    if told is .Some(output) { region_in(output.stdout) } else { Region {} }
+}
+
+/// Reads what the hidden option prints, and leaves out names that Windows Setup would not take.
+priv fn region_in(told: str) -> Region {
+    let lines = told.lines()
+    if lines.len() < 2 { return Region {} }
+    Region { locale: if is_locale(lines[0]) { lines[0].clone() } else { "" }, time_zone: known_windows_zone(lines[1]) ?? "" }
+}
+
+priv fn this_zone() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("TZ") is .Some(set) { return if set.starts_with(":") { set[1..set.len()].clone() } else { set } }
+    let link = std.sys.Fs.resolve("/etc/localtime") ?? ""
+    let at = link.find(ZONE_FOLDER) catch { NotFound { .. } => return "" }
+    let zone = link[at + ZONE_FOLDER.len()..link.len()].clone()
+    zone.strip_prefix("posix/") ?? zone
+}
+
+/// `en-GB` for `en_GB.UTF-8`, or empty for one that Windows does not know, such as `C`.
+priv fn windows_locale(posix: str) -> str {
+    let end = posix.find(".") ?? posix.find("@") ?? posix.len()
+    let place = posix[0..end].clone()
+    let parts = place.split("_")
+    if parts.len() != 2 { return "" }
+    let language = parts[0].clone()
+    let script = if posix.ends_with("@latin") { "-Latn" } else if posix.ends_with("@cyrillic") { "-Cyrl" } else { "" }
+    let tag = "$language$script-${parts[1]}"
+    if is_locale(tag) { tag } else { "" }
+}
+
+/// Whether Windows knows the language and region `tag`, such as `en-GB` or `sr-Latn-RS`.
+priv fn is_locale(tag: str) -> bool { setupanswers.locales().contains(tag) }
+
+/// The Windows name of an IANA time zone such as `Europe/London`, or empty for an unknown one.
+priv fn windows_zone(zone: str) -> str {
+    if zone.is_empty() { return "" }
+    for line in WINDOWS_ZONES.lines() {
+        let at = line.find("=") catch { NotFound { .. } => continue }
+        let names = line[at + 1..line.len()].clone()
+        if names.split(" ").contains(zone) { return line[0..at].clone() }
+    }
+    ""
+}
+
+/// The Windows time zone whose name is `typed`, in any capitals.
+priv fn known_windows_zone(typed: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(typed.trim())
+    for line in WINDOWS_ZONES.lines() {
+        let at = line.find("=") catch { NotFound { .. } => continue }
+        let name = line[0..at].clone()
+        if std.text.ascii_lower_str(name) == wanted { return .Some(name) }
+    }
+    .None
+}

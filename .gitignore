@@ -1,0 +1,6 @@
+.toolchain/
+dist/
+practice/
+*.o
+__pycache__/
+.ruff_cache/

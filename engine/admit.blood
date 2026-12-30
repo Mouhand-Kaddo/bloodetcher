@@ -1,0 +1,197 @@
+namespace engine
+
+priv const MAX_TARGETS: u64 = 32
+/// How long a drive may take to finish what other programs wrote to it.
+priv const LONE_PATIENCE_NS: u64 = 300 * NS_PER_SECOND
+/// The same while other drives wait for it.
+priv const SHARED_PATIENCE_NS: u64 = 20 * NS_PER_SECOND
+priv const FILE_TYPE_MASK: u16 = 0xf000
+priv const BLOCK_DEVICE: u16 = 0x6000
+priv const UNREADABLE_JOB: str = "The request to write the drive did not arrive in one piece. Start again."
+priv const OTHER_DRIVE: str = "A different drive is connected now. Pick the drive again."
+priv const ASK_DISK_SEQUENCE: u64 = 0x8008_1280
+priv const NO_ROOT_PRACTICE: str = "Practice mode does not run as administrator. Start the app normally."
+priv const NOT_A_DRIVE: str = "This is not a drive that can be written. Pick the drive again."
+
+/// The whole job was turned down before anything was written.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+priv linear struct Admitted { held: HeldImage, opened: Vec<Opened> }
+
+/// An open drive, and whether it bypasses the page cache.
+/// `sector` is known only where opening the drive tells it.
+pub linear struct Handle { fd: std.os.Fd, is_direct: bool, sector: Option<u64> = .None }
+
+priv struct Guest { index: u64, drive: etch.Drive }
+
+priv fn check_request(job: etch.Job) fails { Refused } {
+    if job.targets.is_empty() { fail Refused { message: "No drive was picked. Pick at least one drive." } }
+    if job.targets.len() > MAX_TARGETS { fail Refused { message: "Too many drives were picked. Pick at most $MAX_TARGETS." } }
+    let has_path = std.path.is_abs_in(std.path.host_flavor(), job.image)
+    match job.task {
+        .Write => if !has_path { fail Refused { message: NO_IMAGE } }
+        .Format => if !job.image.is_empty() { fail Refused { message: UNREADABLE_JOB } }
+        .Save => if !has_path { fail Refused { message: NO_FILE_NAME } }
+    }
+    if !is_usable_checksum(job.checksum) { fail Refused { message: BAD_CHECKSUM } }
+    check_options(job)?
+    let seen: Vec<str> = []
+    for target in job.targets {
+        if seen.contains(target.path) { fail Refused { message: "The same drive was picked twice. Pick each drive once." } }
+        seen.push(target.path.clone())
+    }
+}
+
+priv fn list_drives(job: etch.Job) -> Vec<etch.Drive> needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let is_practice = !job.practice_dir.is_empty()
+    if is_practice && std.os.current_euid() == .Some(0) {
+        fail Refused { message: NO_ROOT_PRACTICE }
+    }
+    try {
+        if is_practice { drives.list_practice(job.practice_dir)? } else { drives.list()? }
+    } catch {
+        drives.Unavailable { message } => fail Refused { message }
+    }
+}
+
+priv fn confirm_target(target: etch.Target, listed: [etch.Drive], image: etch.Image) -> etch.Drive fails { drives.Unavailable } {
+    let drive = drives.confirm(target, listed)?
+    for concern in drives.concerns(drive, .Some(image.clone())) {
+        if concern.blocks() { fail drives.Unavailable { message: objection(concern) } }
+    }
+    etch.Drive { sequence: target.sequence, ..drive }
+}
+
+priv fn objection(concern: etch.Concern) -> str {
+    match concern {
+        .TooSmall => TOO_BIG
+        .HoldsImage => "The image is stored on this drive. Move the image or pick another drive."
+        .System => "This drive is in use by your computer. Pick another drive."
+        .ReadOnly => "This drive is write-protected. Unlock it or pick another drive."
+        .NoMedia => "There is no card in this reader. Insert one and pick it again."
+        .NotRemovable | .VeryLarge => "This drive needs a second look. Pick it again."
+    }
+}
+
+priv fn admit(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.Fd -> Result<Option<Grip>, str>, open: etch.Drive -> Result<Handle, str>) -> Admitted
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.os.Libc } fails { Refused }
+{
+    let listed = list_drives(job)?
+    let held = hold_image(job, caller, keep)?
+    let guests: Vec<Guest> = []
+    for i in 0..job.targets.len() {
+        match try confirm_target(job.targets[i], listed, held.described) {
+            .Ok(drive) => guests.push(Guest { index: i, drive })
+            .Err(refusal) => desk.turn_away(i, refusal.message)
+        }
+    }
+    Admitted { held: move held, opened: open_guests(move guests, desk, open) }
+}
+
+/// Unmounts the drives and opens each one for this job alone.
+priv fn open_guests(move guests: Vec<Guest>, desk: Desk, open: etch.Drive -> Result<Handle, str>) -> Vec<Opened>
+    needs { std.sys.Process, std.sys.Threads }
+{
+    let opened: Vec<Opened> = Vec.new_linear()
+    for guest in unmount_all(move guests, desk) {
+        if desk.is_stopped() { break }
+        match open(guest.drive) {
+            .Ok(handle) => {
+                let Handle { fd, is_direct, sector } = move handle
+                opened.push_linear(Opened { index: guest.index, drive: guest.drive.clone(), fd: move fd, is_direct, sector })
+            }
+            .Err(message) => desk.turn_away(guest.index, message)
+        }
+    }
+    opened
+}
+
+priv struct Unmounted { guest: Guest, problem: Option<str> }
+
+priv struct Unmounting { guest: Guest, patience_ns: u64 }
+
+priv fn unmount_guest(move task: Unmounting) -> Unmounted needs { std.sys.Process } {
+    let Unmounting { guest, patience_ns } = move task
+    let problem = (try drives.unmount(guest.drive, patience_ns)).err()
+    Unmounted { guest: move guest, problem: problem.map { move refusal => refusal.message } }
+}
+
+priv fn unmount_all(move guests: Vec<Guest>, desk: Desk) -> Vec<Guest> needs { std.sys.Process, std.sys.Threads } {
+    let patience_ns = if guests.len() == 1 { LONE_PATIENCE_NS } else { SHARED_PATIENCE_NS }
+    let threads: Vec<std.sys.Thread<Unmounted>> = Vec.new_linear()
+    for guest in move guests {
+        match std.sys.Thread.spawn(Unmounting { guest: move guest, patience_ns }, { move own => unmount_guest(move own) }) {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(refusal) => desk.turn_away(refusal.arg.guest.index, NO_THREAD)
+        }
+    }
+    let ready: Vec<Guest> = []
+    Vec.drain_with(move threads) { move thread =>
+        let Unmounted { guest, problem } = std.sys.Thread.join(move thread)
+        match problem {
+            .None => ready.push(move guest)
+            .Some(message) => desk.turn_away(guest.index, message)
+        }
+    }
+    ready
+}
+
+priv fn open_practice(drive: etch.Drive, task: etch.Task = .Write) -> Result<Handle, str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(drive.path, if task is .Save { .ReadNonBlockNoFollow } else { .ReadWriteNoFollow }) catch {
+        std.sys.IoError { kind, .. } => return .Err(open_problem(kind))
+    }
+    keep_if(Handle { fd: move fd, is_direct: false }) { stat => stat.kind is .File && stat.len == drive.size }
+}
+
+priv fn open_device(drive: etch.Drive, task: etch.Task = .Write) -> Result<Handle, str> needs { std.sys.Fs, std.os.Libc } {
+    let handle = open_uncached(drive.path, if task is .Save { std.os.O_RDONLY } else { std.os.O_RDWR }) catch { std.os.Errno { code } => return .Err(open_problem(std.sys.io_of(code, "").kind)) }
+    let capacity = handle.fd.lseek(0, std.os.SEEK_END) catch { std.os.Errno { .. } => 0 }
+    let is_same = is_same_disk(handle.fd, drive.sequence)
+    let kept = keep_if(move handle) { stat => is_same && (stat.mode & FILE_TYPE_MASK) == BLOCK_DEVICE && capacity == drive.size }
+    if is_same { kept } else { kept.map_err { move _ => OTHER_DRIVE } }
+}
+
+/// Compares the kernel's count for the opened disk, which changes on every re-plug. Kernels before 5.15 keep none.
+priv fn is_same_disk(fd: std.os.Fd, expected: u64) -> bool needs { std.os.Libc } {
+    if expected == 0 { return true }
+    let answer = std.os.SockValue { bytes: [0; 128] }
+    match try std.os.Libc.ioctl(fd.borrow().raw_fd(), ASK_DISK_SEQUENCE, mut answer) {
+        .Ok(_) => std.bytes.load_u64_le(answer.bytes, 0) == expected
+        .Err(std.os.Errno { code }) => code == std.os.ENOTTY || code == std.os.EINVAL
+    }
+}
+
+priv fn open_uncached(path: str, access: i32) -> Handle needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    let flags = access | std.os.O_EXCL | std.os.o_nofollow()
+    if (try std.os.open(path, flags | uncached_flag(), 0)) is .Ok(fd) {
+        if ReadBuffer.fitting(fd).is_some() { return Handle { fd: move fd, is_direct: true } }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    Handle { fd: std.os.open(path, flags, 0)?, is_direct: false }
+}
+
+priv fn uncached_flag() -> i32 {
+    match std.os.host_cpu() {
+        .X86_64 => 0x4000
+        .Aarch64 => 0x10000
+    }
+}
+
+priv fn keep_if(move handle: Handle, is_expected: std.sys.Stat -> bool) -> Result<Handle, str> needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.stat_fd(handle.fd)).ok()
+    if stat is .Some(known) && is_expected(known) { return .Ok(move handle) }
+    let Handle { fd, .. } = move handle
+    std.sys.Fs.close_quiet(move fd)
+    .Err(NOT_A_DRIVE)
+}
+
+priv fn open_problem(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => "This drive cannot be written. Remove its write protection or pick another drive."
+        .NotFound => "The drive is no longer connected. Plug it in and pick it again."
+        .Other { code } if code == std.os.EROFS => "This drive is write-protected. Unlock it or pick another drive."
+        .Other { code } if code == std.os.EBUSY => "Another program is using this drive. Close it and try again."
+        _ => "The drive could not be opened. Plug it in again and retry."
+    }
+}

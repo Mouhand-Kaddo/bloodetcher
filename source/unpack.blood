@@ -1,0 +1,165 @@
+namespace source
+
+priv const RAW_CHUNK: u64 = 4_194_304
+priv const PACKED_CHUNK: u64 = 262_144
+priv const UNPACKED_CHUNK: u64 = 1_048_576
+priv const PIPE_CHUNK: u64 = 65_536
+priv const ZSTD_MAX_WINDOW: u64 = 134_217_728
+
+priv fn stream_raw(fd: std.os.Fd, size: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unreadable } {
+    let _ = stream_range(fd, 0, size, mut delivery, sink)?
+}
+
+/// Hands `len` bytes at `start` over as they are. Returns their CRC-32 when `delivery` is of a packed file.
+priv fn stream_range(fd: std.os.Fd, start: u64, len: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) -> u32 needs { std.sys.Fs } fails { Unreadable } {
+    let _ = hint_sequential(fd)
+    let buffer = std.bytes.Bytes.with_capacity(std.num.min(len, RAW_CHUNK))
+    let crc: u32 = 0
+    let done: u64 = 0
+    while done < len {
+        let got = read_into(fd, start + done, std.num.min(len - done, RAW_CHUNK), delivery.name, mut buffer)?
+        if got == 0 { fail changed(delivery.name) }
+        if delivery.packed { crc = std.hash.crc32_from(crc, buffer.view_of()) }
+        if !delivery.hand_over(buffer.view_of(), sink)? { break }
+        done += got
+    }
+    crc
+}
+
+/// Asks the kernel to read ahead. Answers whether it agreed; reading works either way.
+priv fn hint_sequential(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.advise_file(fd.borrow(), 0, 0, .Sequential)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn stream_gzip(fd: std.os.Fd, size: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unreadable } {
+    let inflater = Inflater.new()
+    if inflater.feed_range(fd, 0, size, mut delivery, sink)? { inflater.finish(mut delivery, sink)? }
+}
+
+struct Inflater {
+    decoder: std.compress.gzip.Decoder
+    unpacked: Vec<u8>
+}
+
+fn Inflater.new() -> Inflater {
+    Inflater {
+        decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+        unpacked: Vec.with_capacity<u8>(UNPACKED_CHUNK)
+    }
+}
+
+/// Answers false once the sink wants no more.
+fn Inflater.feed_range(mut inflater: Inflater, fd: std.os.Fd, start: u64, len: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let _ = hint_sequential(fd)
+    let packed = std.bytes.Bytes.with_capacity(PACKED_CHUNK)
+    let done: u64 = 0
+    while done < len {
+        let got = read_into(fd, start + done, std.num.min(len - done, PACKED_CHUNK), delivery.name, mut packed)?
+        if got == 0 { fail changed(delivery.name) }
+        if !inflater.feed(packed.view_of(), mut delivery, sink)? { return false }
+        done += got
+    }
+    true
+}
+
+/// Answers false once the sink wants no more.
+fn Inflater.feed(mut inflater: Inflater, packed: [u8], mut delivery: Delivery, sink: |[u8]| -> bool from {}) -> bool fails { Unreadable } {
+    let pending = packed
+    while true {
+        inflater.unpacked.clear()
+        let (_, produced) = inflater.decoder.push_bounded(pending, UNPACKED_CHUNK, mut inflater.unpacked) catch { _ => fail damaged(delivery.name) }
+        if produced == 0 { break }
+        if !delivery.hand_over(inflater.unpacked.view_of(), sink)? { return false }
+        pending = packed[..0]
+    }
+    true
+}
+
+fn Inflater.finish(mut inflater: Inflater, mut delivery: Delivery, sink: |[u8]| -> bool from {}) fails { Unreadable } {
+    while !inflater.decoder.is_finished() {
+        inflater.unpacked.clear()
+        let _ = inflater.decoder.finish_bounded(UNPACKED_CHUNK, mut inflater.unpacked) catch { _ => fail damaged(delivery.name) }
+        if !delivery.hand_over(inflater.unpacked.view_of(), sink)? { return }
+    }
+}
+
+priv fn stream_zstd(fd: std.os.Fd, size: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unreadable } {
+    let _ = hint_sequential(fd)
+    let decoder = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, ZSTD_MAX_WINDOW))
+    let packed = std.bytes.Bytes.with_capacity(PACKED_CHUNK)
+    let done: u64 = 0
+    while done < size {
+        let got = read_into(fd, done, std.num.min(size - done, PACKED_CHUNK), delivery.name, mut packed)?
+        if got == 0 { fail changed(delivery.name) }
+        let used: u64 = 0
+        while used < got {
+            used += decoder.step(packed.view_of()[used..]) catch { e => fail zstd_refusal(delivery.name, e) }
+            let ready = decoder.pending(0).len()
+            if ready == 0 { continue }
+            if !delivery.hand_over(decoder.pending(0), sink)? { return }
+            let _ = decoder.consume_pending(ready) catch { e => fail zstd_refusal(delivery.name, e) }
+        }
+        done += got
+    }
+    let leftover: Vec<u8> = []
+    let _ = decoder.finish_reuse(mut leftover) catch { e => fail zstd_refusal(delivery.name, e) }
+}
+
+priv fn zstd_refusal(name: str, error: std.compress.zstd.Error) -> Unreadable {
+    match error {
+        .WindowTooLarge => Unreadable { message: "$name needs too much memory to unpack here. Unpack it first with: zstd -d --long=31" }
+        .UnsupportedDict | .DictMismatch => Unreadable { message: "$name needs a separate dictionary file to unpack. Unpack it first, then pick the result." }
+        _ => damaged(name)
+    }
+}
+
+priv fn stream_helper(program: str, arguments: Vec<str>, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Process } fails { Unreadable } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
+    for argument in arguments { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(argument))) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_stdout_raw(std.sys.RawCommand.new(move argv), options) catch { e => fail helper_unavailable(program, delivery.name, e.kind) }
+    let relayed: Result<(), Unreadable> = try relay_helper_output(mut child, mut delivery, sink)
+    if relayed is .Err(failure) {
+        child.abort()
+        fail failure
+    }
+    if delivery.stopped {
+        child.abort()
+        return
+    }
+    let exit = child.close() catch { e => fail read_failed(delivery.name, e.kind) }
+    if !(exit is .Code(0)) { fail damaged(delivery.name) }
+}
+
+priv fn relay_helper_output(mut child: std.sys.ReadPipeChild, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Process } fails { Unreadable } {
+    let unpacked = std.bytes.Bytes.with_capacity(UNPACKED_CHUNK + PIPE_CHUNK)
+    let ended = false
+    while !ended {
+        unpacked.clear()
+        while !ended && unpacked.len() < UNPACKED_CHUNK {
+            let got = child.read_some(mut unpacked) catch { e => fail read_failed(delivery.name, e.kind) }
+            ended = got == 0
+        }
+        if !delivery.hand_over(unpacked.view_of(), sink)? { return }
+    }
+}
+
+/// Fails when `program` is not installed, so the user learns it before anything is written.
+priv fn require_helper(program: str, name: str) needs { std.sys.Process } fails { Unreadable } {
+    let probe = std.sys.command(program)
+    std.sys.arg(mut probe, "--help")
+    probe.stdout = .Null
+    probe.stderr = .Null
+    let _ = std.sys.Process.run_status(probe) catch { e => fail helper_unavailable(program, name, e.kind) }
+}
+
+priv fn helper_unavailable(program: str, name: str, kind: std.sys.IoKind) -> Unreadable {
+    let message = match kind {
+        .NotFound => "$program is needed to unpack $name. Install the $program package and try again."
+        _ => "$program could not be started to unpack $name: ${kind.message()}."
+    }
+    Unreadable { message }
+}

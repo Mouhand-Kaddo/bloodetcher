@@ -1,0 +1,14 @@
+/// How to start this program again as administrator.
+namespace engine
+
+priv const APPIMAGE_MOUNT: str = "/.mount_"
+
+/// The file to start for administrator rights, given the path of the running program.
+/// An AppImage runs from a mount that only its user can read, so root has to start the AppImage file, which then makes a mount of its own.
+/// Programs started from another AppImage inherit its variables, and are not inside its mount.
+pub fn path_for_root(own_path: str) -> str needs { std.sys.Env } {
+    let mount = std.sys.Env.var_non_empty("APPDIR") ?? ""
+    let file = std.sys.Env.var_non_empty("APPIMAGE") ?? ""
+    let is_in_mount = mount.contains(APPIMAGE_MOUNT) && own_path.starts_with("$mount/")
+    if is_in_mount && std.path.is_abs(file) { file } else { own_path.clone() }
+}

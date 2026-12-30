@@ -1,0 +1,225 @@
+namespace winstick
+
+priv const FAILED_AUDIT: str = "The install stick did not pass its final check. Write it again, or try another drive."
+priv const LAST_LONG_PIECE: u8 = 0x40
+priv const ORDER_BITS: u8 = 0x1f
+priv const DELETED_ENTRY: u8 = 0xe5
+
+/// What the boot sector on the drive says about its partition.
+@derive(Copy)
+priv struct Volume { cluster: u64, table_at: u64, data_at: u64, root: u64 }
+
+/// A file or folder found on the drive.
+priv struct Finding { path: str, is_folder: bool, first: u64, size: u64 }
+
+priv fn failed_audit() -> Unusable { Unusable { message: FAILED_AUDIT } }
+
+priv fn expect(is_right: bool) fails { Unusable } { if !is_right { fail failed_audit() } }
+
+priv fn fetch(read: (u64, u64) -> Option<Vec<u8>> from {}, at: u64, len: u64) -> Vec<u8> fails { Unusable } {
+    let .Some(bytes) = read(at, len) else { fail failed_audit() }
+    expect(bytes.len() == len)?
+    bytes
+}
+
+/// Reads a finished stick the way a computer would, from its partition table to the end of every file, and fails
+/// unless each file lies exactly where `stream` put it and every resource of a split WIM is there under its SHA-1.
+/// Together with a read-back of what `stream` handed over, this proves that every file equals the one in the image.
+/// `read` answers `len` bytes of the drive from `at`.
+pub fn Stick.audit(stick: Stick, capacity: u64, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
+    if stick.recipe.is_mbr { check_old_partition_table(stick, read)? } else { check_partition_table(stick, capacity, read)? }
+    if stick.annex is .Some(annex) { audit_annex(annex, read)? }
+    let start = PARTITION_AT
+    check_start(stick, start, read)?
+    let volume = read_volume(start, read)?
+    let links = fetch(read, volume.table_at, (FIRST_CLUSTER + stick.layout.used) * 4)?
+    let found = walk_volume(volume, links, read)?
+    let expected: Map<str, u64> = Map.new()
+    let paths = paths_of([Step { name: item.name.clone(), parent: item.parent } for item in stick.contents.items])
+    for i in 1..paths.len() { expected.insert(paths[i].clone(), i) }
+    expect(found.len() == expected.len())?
+    for finding in found {
+        let .Some(i) = expected.lookup(finding.path) else { fail failed_audit() }
+        let item = stick.contents.items[i]
+        let extent = stick.layout.extents[i]
+        expect(finding.is_folder == item.is_folder() && finding.size == item.size && finding.first == extent.first)?
+        expect(chain_len(links, finding.first)? == extent.count)?
+        expect(extent.count == 0 || cluster_at(volume, extent.first) == stick.layout.place_of(extent.first))?
+        if item.body is .Extra(bytes) && extent.count > 0 { expect(fetch(read, cluster_at(volume, extent.first), item.size)? == bytes)? }
+    }
+    for s in 0..stick.contents.splits.len() { audit_split(stick, s, volume, read)? }
+}
+
+/// Checks both copies of a GPT. The ids in it are random, so they are left out of the comparison.
+priv fn check_partition_table(stick: Stick, capacity: u64, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
+    let last = capacity / SECTOR - 1
+    let guard = fetch(read, 0, SECTOR)?
+    expect(u16_at(guard, 510) == 0xaa55 && guard[450] == 0xee)?
+    let main = read_table(1, last, read)?
+    expect(main == read_table(last, 1, read)?)?
+    let expected = partition_list(stick, [])
+    for at in [16u64, GPT_ENTRY + 16] { let _ = std.slice.copy_bytes(mut expected[at..at + 16], main[at..at + 16]) }
+    expect(main == expected)?
+    let places = stick.partition_places()
+    for i in 0..places.len() {
+        let first = std.bytes.load_u64_le(main, i * GPT_ENTRY + 32)
+        let end = std.bytes.load_u64_le(main, i * GPT_ENTRY + 40)
+        expect(end >= first && (first, end - first + 1) == places[i] && end < last)?
+    }
+}
+
+priv fn check_old_partition_table(stick: Stick, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
+    let sector = fetch(read, 0, SECTOR)?
+    expect(u16_at(sector, 510) == 0xaa55 && sector[ENTRIES_AT..510].to_vec() == old_partition_list(stick))?
+    expect(!stick.recipe.starts_bios || std.bytes.starts_with(sector, DISK_CODE))?
+    let places = stick.partition_places()
+    for i in 0..places.len() { expect((u32_at(sector, ENTRIES_AT + i * 16 + 8), u32_at(sector, ENTRIES_AT + i * 16 + 12)) == places[i])? }
+}
+
+/// Where each partition starts and how long it is, in sectors, in the order of the partition table. Taken from the plan
+/// of the files and not from the table that was written, so that a table that cannot hold these numbers is noticed.
+fn Stick.partition_places(stick: Stick) -> Vec<(u64, u64)> {
+    let places: Vec<(u64, u64)> = [(PARTITION_AT / SECTOR, stick.layout.sectors)]
+    if stick.annex is .Some(annex) { return [(annex.first_sector, annex.sectors), places[0]] }
+    places
+}
+
+/// Checks the name of the drive, and the program that an old BIOS runs to find Microsoft's loader.
+priv fn check_start(stick: Stick, start: u64, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
+    let sector = fetch(read, start, SECTOR)?
+    expect(std.bytes.starts_with(sector[71..], std.bytes.of_str(padded(stick.recipe.label))))?
+    if !stick.recipe.starts_bios { return }
+    let .Some(loader) = find_loader(stick.contents, stick.layout) else { fail failed_audit() }
+    expect(std.bytes.starts_with(sector[PARTITION_CODE_AT..], PARTITION_CODE))?
+    expect(u32_at(sector, LOADER_PLACE_AT) == loader.first && u16_at(sector, LOADER_PLACE_AT + 4) == loader.count)?
+}
+
+priv fn read_table(own: u64, other: u64, read: (u64, u64) -> Option<Vec<u8>> from {}) -> Vec<u8> fails { Unusable } {
+    let header = std.bytes.Bytes.from_vec(fetch(read, own * SECTOR, SECTOR)?)
+    let check = std.bytes.load_u32_le(header.view_of(), 16)
+    header.put_u32_le(16, 0)
+    expect(std.bytes.starts_with(header.view_of(), GPT_SIGNATURE) && check == std.hash.crc32(header.view_range(0, GPT_HEADER)))?
+    expect(std.bytes.load_u64_le(header.view_of(), 24) == own && std.bytes.load_u64_le(header.view_of(), 32) == other)?
+    let entries = fetch(read, std.bytes.load_u64_le(header.view_of(), 72) * SECTOR, GPT_ENTRIES * GPT_ENTRY)?
+    expect(std.bytes.load_u32_le(header.view_of(), 88) == std.hash.crc32(entries))?
+    entries
+}
+
+priv fn read_volume(start: u64, read: (u64, u64) -> Option<Vec<u8>> from {}) -> Volume fails { Unusable } {
+    let sector = fetch(read, start, SECTOR)?
+    expect(u16_at(sector, 510) == 0xaa55 && u16_at(sector, 11) == SECTOR && sector[13] != 0 && sector[16] == 2)?
+    let table_at = start + u16_at(sector, 14) * SECTOR
+    Volume { cluster: sector[13].to_u64() * SECTOR, table_at, data_at: table_at + 2 * u32_at(sector, 36) * SECTOR, root: u32_at(sector, 44) }
+}
+
+priv fn cluster_at(volume: Volume, cluster: u64) -> u64 { volume.data_at + (cluster - FIRST_CLUSTER) * volume.cluster }
+
+/// How many clusters follow each other from `first`. Fails when they are not in a row or never end.
+priv fn chain_len(links: [u8], first: u64) -> u64 fails { Unusable } {
+    if first == 0 { return 0 }
+    let cluster = first
+    loop {
+        expect(cluster >= FIRST_CLUSTER && (cluster + 1) * 4 <= links.len())?
+        let next = u32_at(links, cluster * 4)
+        if next == CHAIN_END.to_u64() { return cluster - first + 1 }
+        expect(next == cluster + 1)?
+        cluster = next
+    }
+}
+
+priv fn walk_volume(volume: Volume, links: [u8], read: (u64, u64) -> Option<Vec<u8>> from {}) -> Vec<Finding> fails { Unusable } {
+    let found: Vec<Finding> = []
+    read_listing(volume, links, volume.root, "", mut found, read)?
+    let next: u64 = 0
+    while next < found.len() {
+        if found[next].is_folder {
+            let path = "${found[next].path}/"
+            read_listing(volume, links, found[next].first, path, mut found, read)?
+        }
+        expect(found.len() <= MAX_ENTRIES)?
+        next += 1
+    }
+    found
+}
+
+priv fn read_listing(volume: Volume, links: [u8], first: u64, above: str, mut found: Vec<Finding>, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
+    let count = chain_len(links, first)?
+    expect(count > 0 && count * volume.cluster <= MAX_FOLDER_LISTING + volume.cluster)?
+    let listing = fetch(read, cluster_at(volume, first), count * volume.cluster)?
+    let long: Vec<u16> = []
+    let long_check: u8 = 0
+    for i in 0..listing.len() / DIRECTORY_ENTRY {
+        let entry = listing[i * DIRECTORY_ENTRY..(i + 1) * DIRECTORY_ENTRY]
+        if entry[0] == 0 { return }
+        let mark = entry[11]
+        if mark == LONG_NAME_MARK {
+            let order = (entry[0] & ORDER_BITS).to_u64()
+            if (entry[0] & LAST_LONG_PIECE) != 0 { long = Vec.filled(order * NAME_PIECE, 0u16) }
+            expect(order > 0 && order * NAME_PIECE <= long.len())?
+            for unit in 0..NAME_PIECE { long[(order - 1) * NAME_PIECE + unit] = std.bytes.load_u16_le(entry, name_unit_at(unit)) }
+            long_check = entry[13]
+            continue
+        }
+        let units = std.mem.take(mut long)
+        if mark == LABEL_MARK || entry[0] == '.' { continue }
+        expect(entry[0] != DELETED_ENTRY && (units.is_empty() || long_check == short_name_check(entry[..SHORT_LEN])))?
+        let .Some(name) = if units.is_empty() { short_text(entry) } else { long_text(units) } else { fail failed_audit() }
+        found.push(Finding { path: "$above$name", is_folder: mark == FOLDER_MARK, first: (u16_at(entry, 20) << 16) | u16_at(entry, 26), size: u32_at(entry, 28) })
+    }
+}
+
+priv fn long_text(units: [u16]) -> Option<str> {
+    let len = units.len()
+    for i in 0..units.len() {
+        if units[units.len() - 1 - i] == 0 { len = units.len() - 1 - i }
+    }
+    decode_units(units[..len])
+}
+
+priv fn short_text(entry: [u8]) -> Option<str> {
+    let base = std.text.from_utf8_lossy(entry[..8]).trim()
+    let extension = std.text.from_utf8_lossy(entry[8..SHORT_LEN]).trim()
+    .Some(spell(base, extension))
+}
+
+/// Compares the parts on the drive with the WIM they came from, resource by resource.
+priv fn audit_split(stick: Stick, index: u64, volume: Volume, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
+    let split = stick.contents.splits[index]
+    let missing: Map<str, Vec<u64>> = Map.new()
+    for i in 0..split.originals.len() {
+        let key = fingerprint(split.originals[i].entry)
+        let same = missing.remove(key) ?? []
+        same.push(i)
+        missing.insert(key, move same)
+    }
+    let in_image = Seeker { index: 0, passed: 0 }
+    for i in 0..stick.contents.items.len() {
+        let .Piece { split: owner, part } = stick.contents.items[i].body else { continue }
+        if owner != index { continue }
+        let written = split.parts[part]
+        let at = cluster_at(volume, stick.layout.extents[i].first)
+        let header = fetch(read, at, WIM_HEADER)?
+        expect(u16_at(header, WIM_HEAD_PART) == part + 1 && u16_at(header, WIM_HEAD_PARTS) == split.parts.len())?
+        let slot = Slot.read(header, WIM_HEAD_TABLE)
+        expect(slot.at <= written.len() && slot.len <= written.len() - slot.at)?
+        let table = fetch(read, at + slot.at, slot.len)?
+        let in_part = Seeker { index: 0, passed: 0 }
+        for e in 0..table.len() / WIM_RESOURCE {
+            let entry = table[e * WIM_RESOURCE..(e + 1) * WIM_RESOURCE]
+            let place = Slot.read(entry, 0)
+            let key = fingerprint(entry)
+            let .Some(same) = missing.remove(key) else { fail failed_audit() }
+            let original = split.originals[same[0]]
+            expect(place.at >= WIM_HEADER && u16_at(entry, 24) == part + 1)?
+            let here = in_part.find(written.content, place.at - WIM_HEADER, place.len)?
+            expect(here == in_image.find(split.image_runs, original.at, original.len)?)?
+            if same.len() > 1 { missing.insert(key, same[1..].to_vec()) }
+        }
+    }
+    expect(missing.is_empty())?
+}
+
+/// Everything about a resource except where it is stored: its sizes, its flags, its use count and its SHA-1.
+priv fn fingerprint(entry: [u8]) -> str {
+    "${std.enc.hex_str(entry[..8])}${std.enc.hex_str(entry[16..24])}${std.enc.hex_str(entry[26..])}"
+}

@@ -1,0 +1,242 @@
+/// Keeps track of every drive while the writer reports, and tells programs and pipes about it.
+namespace command
+
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+priv const LONGEST_REPORT: u64 = 1_048_576
+priv const LOST_CONTACT: str = "The writer stopped before this drive was finished."
+priv const STOPPED_HALFWAY: str = "Stopped before this drive was finished."
+
+/// How progress is shown: JSON lines, a full screen, or a line per change of stage.
+@derive(Copy, Eq, Show)
+priv enum Voice { Json, Live, Plain }
+
+pub struct Track {
+    path: str
+    name: str
+    stage: etch.Stage = .Waiting
+    bytes: u64 = 0
+    total: u64 = 0
+    speed: u64 = 0
+    message: str = ""
+    seconds: u64 = 0
+    history: History = History {}
+    fill: Fill = Fill {}
+    told_ns: Option<u64> = .None
+    told_stage: Option<etch.Stage> = .None
+}
+
+@derive(Copy)
+priv struct Ending { succeeded: u64, seconds: u64, is_cancelled: bool }
+
+pub struct Board {
+    task: etch.Task
+    voice: Voice
+    tracks: Vec<Track>
+    unread: std.bytes.Bytes
+    started_ns: Option<u64> = .None
+    job_failure: Option<str> = .None
+    digest: str = ""
+    ending: Option<Ending> = .None
+}
+
+@derive(std.Json)
+priv struct ProgressLine {
+    event: str
+    path: str
+    stage: str
+    bytes: u64
+    total: u64
+    bytes_per_second: u64
+}
+
+@derive(std.Json)
+priv struct DriveResult { path: str, name: str, outcome: str, message: str, blake3: str, seconds: u64 }
+
+priv fn new_board(task: etch.Task, drives: [etch.Drive], voice: Voice) -> Board {
+    Board { task, voice, tracks: [Track { path: d.path.clone(), name: drive_name(d) } for d in drives], unread: std.bytes.Bytes.new() }
+}
+
+priv fn stage_name(stage: etch.Stage) -> str {
+    match stage {
+        .Waiting => "waiting"
+        .Unpacking => "unpacking"
+        .Testing => "testing"
+        .Writing => "writing"
+        .Flushing => "flushing"
+        .Verifying => "verifying"
+        .Done => "done"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+    }
+}
+
+priv fn next_try_one(task: etch.Task) -> str {
+    match task {
+        .Write => "Do not use the drive; write it again."
+        .Format => "Do not use the drive; format it again."
+        .Save => next_try(.Save)
+    }
+}
+
+priv fn is_final(stage: etch.Stage) -> bool { stage is .Done | .Failed | .Cancelled }
+
+priv fn has_waited(since: Option<u64>, now_ns: u64, wait_ns: u64) -> bool {
+    if since is .Some(then) { now_ns >= then + wait_ns } else { true }
+}
+
+/// Whether the writer has reported anything, which means it got past the password.
+pub fn Board.has_heard(board: Board) -> bool { board.started_ns.is_some() }
+
+/// Takes in bytes from the writer, which may end in the middle of a line.
+pub fn Board.hear(mut board: Board, bytes: [u8], now_ns: u64) {
+    board.unread.push_bytes(bytes)
+    while true {
+        let end = board.unread.view_of().find_byte(0, board.unread.len(), '\n')
+        if end == board.unread.len() { break }
+        let line = board.unread.to_str_range(0, end) ?? ""
+        board.unread.consume(end + 1)
+        let event: Option<etch.Event> = (try std.json.decode<etch.Event>(line)).ok()
+        if move event is .Some(heard) { board.apply(heard, now_ns) }
+    }
+    if board.unread.len() > LONGEST_REPORT { board.unread.clear() }
+}
+
+pub fn Board.apply(mut board: Board, event: etch.Event, now_ns: u64) {
+    let started_ns = board.started_ns ?? now_ns
+    board.started_ns = .Some(started_ns)
+    let seconds = now_ns.saturating_sub(started_ns) / NS_PER_SECOND
+    match event {
+        .Progress { target, stage, bytes, total, bytes_per_second } => {
+            if target >= board.tracks.len() || is_final(board.tracks[target].stage) { return }
+            board.tracks[target].stage = stage
+            board.tracks[target].bytes = bytes
+            board.tracks[target].total = total
+            board.tracks[target].speed = bytes_per_second
+            board.tracks[target].seconds = seconds
+        }
+        .TargetFailed { target, message } => {
+            if target >= board.tracks.len() { return }
+            board.tracks[target].stage = .Failed
+            board.tracks[target].message = message.clone()
+            board.tracks[target].seconds = seconds
+        }
+        .JobFailed { message } => board.job_failure = .Some(message.clone())
+        .Finished { succeeded, digest, seconds: total_seconds, cancelled, .. } => {
+            board.digest = digest.clone()
+            board.ending = .Some(Ending { succeeded, seconds: total_seconds, is_cancelled: cancelled })
+        }
+    }
+}
+
+/// Decides how every drive ended once nothing more will be heard.
+pub fn Board.settle(mut board: Board, was_stopped: bool) {
+    let is_cancelled = if board.ending is .Some(ending) { ending.is_cancelled } else { was_stopped }
+    let open: u64 = 0
+    let done: u64 = 0
+    for track in board.tracks {
+        if !is_final(track.stage) { open += 1 }
+        if track.stage is .Done { done += 1 }
+    }
+    let all_succeeded = if board.ending is .Some(ending) { ending.succeeded == done + open } else { false }
+    let reason = (board.job_failure.clone()) ?? "$LOST_CONTACT ${next_try_one(board.task)}"
+    let has_reason = board.job_failure.is_some()
+    for track in mut board.tracks {
+        let gave_up_unexplained = track.stage is .Failed && track.message.is_empty() && !has_reason
+        if was_stopped && gave_up_unexplained { track.stage = .Cancelled }
+        if !is_final(track.stage) {
+            track.stage = if all_succeeded { .Done } else if is_cancelled { .Cancelled } else { .Failed }
+        }
+        if track.message.is_empty() {
+            if track.stage is .Cancelled { track.message = "$STOPPED_HALFWAY ${next_try_one(board.task)}" }
+            if track.stage is .Failed { track.message = reason.clone() }
+        }
+    }
+}
+
+pub fn Board.count(board: Board, stage: etch.Stage) -> u64 {
+    let found: u64 = 0
+    for track in board.tracks { if track.stage == stage { found += 1 } }
+    found
+}
+
+pub fn Board.tell(mut board: Board, now_ns: u64) needs { std.sys.Stdio } {
+    if !board.has_heard() { return }
+    match board.voice {
+        .Json => board.tell_json(now_ns)
+        .Live => {}
+        .Plain => board.tell_changes()
+    }
+}
+
+pub fn Board.tell_json(mut board: Board, now_ns: u64) needs { std.sys.Stdio } {
+    for track in mut board.tracks {
+        let is_news = track.told_stage != .Some(track.stage) || !is_final(track.stage)
+        if is_news && has_waited(track.told_ns, now_ns, NS_PER_SECOND) {
+            track.told_ns = .Some(now_ns)
+            track.told_stage = .Some(track.stage)
+            print_json(ProgressLine {
+                event: "progress", path: track.path.clone(), stage: stage_name(track.stage)
+                bytes: track.bytes, total: track.total, bytes_per_second: track.speed
+            })
+        }
+    }
+}
+
+pub fn Board.tell_changes(mut board: Board) needs { std.sys.Stdio } {
+    for track in mut board.tracks {
+        if track.told_stage != .Some(track.stage) {
+            track.told_stage = .Some(track.stage)
+            if !is_final(track.stage) { print("${track.label()}: ${stage_name(track.stage)}\n") }
+        }
+    }
+}
+
+pub fn Track.label(track: Track) -> str { "${shown(track.name)} (${shown_path(track.path)})" }
+
+/// Moves the bars a little closer to where the drives are and notes the speeds. Called for every picture.
+pub fn Board.advance(mut board: Board, now_ns: u64) {
+    for track in mut board.tracks {
+        if is_moving(track.stage) || track.stage is .Flushing {
+            track.history.note(if is_moving(track.stage) { track.speed } else { 0 }, pass_of(track.stage), now_ns)
+        }
+        let share = track.share()
+        let target: Fill = match track.stage {
+            .Waiting => Fill {}
+            .Unpacking | .Testing => Fill { early: share }
+            .Writing => Fill { written: share }
+            .Flushing => Fill { written: WHOLE, glow: pulse(now_ns) }
+            .Verifying => Fill { written: WHOLE, checked: share }
+            .Done => Fill { written: WHOLE, checked: if track.history.checked.count > 0 { WHOLE } else { 0 } }
+            .Failed | .Cancelled => Fill { is_settled: true, ..track.fill }
+        }
+        track.fill = Fill { early: nearer(track.fill.early, target.early), written: nearer(track.fill.written, target.written), checked: nearer(track.fill.checked, target.checked), ..target }
+    }
+}
+
+/// Whether the drive is still being prepared, before the first byte of the job itself.
+priv fn is_early(stage: etch.Stage) -> bool { stage is .Unpacking | .Testing }
+
+priv fn is_moving(stage: etch.Stage) -> bool { stage is .Unpacking | .Testing | .Writing | .Verifying }
+
+priv fn pass_of(stage: etch.Stage) -> Pass { if is_early(stage) { .Early } else if stage is .Verifying { .Check } else { .Work } }
+
+/// How far the current pass is, in ten-thousandths.
+pub fn Track.share(track: Track) -> u64 {
+    if track.total == 0 { return 0 }
+    (std.num.min(track.bytes, track.total).to_f64() * WHOLE.to_f64() / track.total.to_f64()).to_u64()
+}
+
+priv fn nearer(from: u64, to: u64) -> u64 { if to <= from { to } else { from + (to - from + 2) / 3 } }
+
+/// A slow rise and fall between 0 and 90.
+priv fn pulse(now_ns: u64) -> u8 {
+    let at = now_ns / 10_000_000 % 180
+    (if at < 90 { at } else { 180 - at }).to_u8()
+}
+
+pub fn Board.results(board: Board) -> Vec<DriveResult> {
+    [DriveResult {
+        path: track.path.clone(), name: track.name.clone(), outcome: stage_name(track.stage), message: track.message.clone()
+        blake3: if track.stage is .Done { board.digest.clone() } else { "" }, seconds: track.seconds
+    } for track in board.tracks]
+}

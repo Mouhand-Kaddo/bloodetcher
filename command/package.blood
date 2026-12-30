@@ -1,0 +1,14 @@
+Package {
+    name: "command"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "etch" }
+        Dep { name: "drives" }
+        Dep { name: "blank" }
+        Dep { name: "setupanswers" }
+        Dep { name: "source" }
+        Dep { name: "engine", allow_ffi: true }
+        Dep { name: "win", allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "windisc" }]
+}

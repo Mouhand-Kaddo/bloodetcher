@@ -1,0 +1,245 @@
+namespace engine
+
+priv const MAX_JOB_BYTES: u64 = 1_048_576
+priv const MAX_CONTROL_LINE: u64 = 64
+priv const LISTEN_NS: u64 = 50_000_000
+priv const CHAPERONE_STEP_NS: u64 = 40_000_000
+priv const CANCEL_GRACE_NS: u64 = 100_000_000
+
+/// A flag every thread can raise and read.
+pub linear struct Flag { priv cell: Shared<Atomic<bool>> }
+
+/// A lowered flag.
+pub fn Flag.new() -> Flag { Flag { cell: Shared.new_atomic<bool>(false) } }
+
+/// Another handle on the same flag.
+pub fn Flag.share(flag: Flag) -> Flag { Flag { cell: flag.cell.share() } }
+
+/// Raises the flag for good.
+pub fn Flag.raise(flag: Flag) { flag.cell.with { cell => cell.store(true, .Release) } }
+
+/// Whether any holder has raised the flag.
+pub fn Flag.is_raised(flag: Flag) -> bool { flag.cell.with { cell => cell.load(.Acquire) } }
+
+/// Gives up this handle.
+pub fn Flag.release(move flag: Flag) {
+    let Flag { cell } = move flag
+    Shared.release_atomic(move cell)
+}
+
+/// How a drive ended.
+@derive(Copy, Eq, Show)
+pub enum Ending { Succeeded, Failed, Cancelled }
+
+/// Which drives have ended, and how.
+pub struct Tally { priv endings: Map<u64, Ending> }
+
+/// How many drives ended this way.
+pub fn Tally.count(tally: Tally, wanted: Ending) -> u64 {
+    let found: u64 = 0
+    tally.endings.for_each { _, ending => if ending == wanted { found += 1 } }
+    found
+}
+
+/// What every thread of a job shares: where events go, whether to stop, and the running count.
+pub linear struct Desk {
+    priv events: std.sync.Sink<etch.Event>
+    priv stop: Flag
+    priv tally: Shared<Mutex<Tally>>
+}
+
+/// A desk that sends events to `events` and stops once `stop` is raised.
+pub fn Desk.new(move events: std.sync.Sink<etch.Event>, move stop: Flag) -> Desk {
+    Desk { events: move events, stop: move stop, tally: Shared.new_mutex(Tally { endings: Map.new() }) }
+}
+
+/// Another handle on the same desk.
+pub fn Desk.share(desk: Desk) -> Desk {
+    Desk { events: desk.events.share(), stop: desk.stop.share(), tally: desk.tally.share() }
+}
+
+/// Gives up this handle.
+pub fn Desk.release(move desk: Desk) {
+    let Desk { events, stop, tally } = move desk
+    std.sync.Sink.release(move events)
+    Flag.release(move stop)
+    Shared.release_mutex(move tally)
+}
+
+/// Sends one event.
+pub fn Desk.emit(desk: Desk, move event: etch.Event) {
+    let _unheard = desk.events.send(move event)
+}
+
+/// Whether the job was asked to stop.
+pub fn Desk.is_stopped(desk: Desk) -> bool { desk.stop.is_raised() }
+
+/// How the drives have fared so far.
+pub fn Desk.count(desk: Desk) -> Tally { desk.tally.with_mutex { mut tally => tally.clone() } }
+
+/// Whether it was already announced how a drive ended.
+pub fn Desk.has_ended(desk: Desk, target: u64) -> bool { desk.count().endings.contains(target) }
+
+/// Notes how a drive ended. The first ending stays, so a late success cannot undo a cancel.
+pub fn Desk.settle(desk: Desk, target: u64, ending: Ending) {
+    desk.tally.with_mutex { mut tally =>
+        if !tally.endings.contains(target) { tally.endings.insert(target, ending) }
+    }
+}
+
+/// Reports every drive that has not ended yet as cancelled.
+pub fn Desk.cancel_rest(desk: Desk, targets: u64) {
+    let tally = desk.count()
+    for target in 0..targets {
+        if tally.endings.contains(target) { continue }
+        desk.settle(target, .Cancelled)
+        desk.emit(.Progress { target, stage: .Cancelled, bytes: 0, total: 0, bytes_per_second: 0 })
+    }
+}
+
+/// Reports that one drive failed.
+pub fn Desk.fail_target(desk: Desk, target: u64, message: str) {
+    desk.settle(target, .Failed)
+    desk.emit(.TargetFailed { target, message: message.clone() })
+}
+
+/// Reports a drive that failed before it was written.
+pub fn Desk.turn_away(desk: Desk, target: u64, message: str) {
+    desk.emit(.Progress { target, stage: .Failed, bytes: 0, total: 0, bytes_per_second: 0 })
+    desk.fail_target(target, message)
+}
+
+/// Sends the last event of the job.
+pub fn Desk.finish(desk: Desk, digest: str, started_ns: u64) needs { std.sys.Clock } {
+    let tally = desk.count()
+    desk.emit(.Finished {
+        succeeded: tally.count(.Succeeded), failed: tally.count(.Failed), digest: digest.clone()
+        seconds: (std.sys.Clock.now() - started_ns) / NS_PER_SECOND
+        cancelled: tally.count(.Cancelled) > 0
+    })
+}
+
+/// What the watchdog needs to end a stuck job on time.
+pub linear struct Errand { desk: Desk, done: Flag, targets: u64, started_ns: u64 }
+
+/// Gives the errand up without starting it.
+pub fn Errand.dismiss(move errand: Errand) {
+    let Errand { desk, done, .. } = move errand
+    desk.release()
+    done.release()
+}
+
+priv fn chaperone(move errand: Errand) needs { std.sys.Clock } {
+    let Errand { desk, done, targets, started_ns } = move errand
+    while !done.is_raised() && !desk.is_stopped() { nap(CHAPERONE_STEP_NS) }
+    let deadline = std.sys.Clock.now() + CANCEL_GRACE_NS
+    while !done.is_raised() && std.sys.Clock.now() < deadline { nap(CHAPERONE_STEP_NS / 4) }
+    if !done.is_raised() {
+        desk.cancel_rest(targets)
+        desk.finish("", started_ns)
+    }
+    desk.release()
+    done.release()
+}
+
+priv fn nap(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+
+/// The only writer of standard output.
+pub linear struct Announcer { events: std.sync.Channel<etch.Event>, stop: Flag }
+
+/// Stops the job when nothing can be announced.
+pub fn Announcer.dismiss(move announcer: Announcer) {
+    let Announcer { events, stop } = move announcer
+    std.sync.Channel.release(move events)
+    stop.raise()
+    stop.release()
+}
+
+priv fn announce(move announcer: Announcer) needs { std.sys.Stdio } {
+    let Announcer { events, stop } = move announcer
+    let is_over = false
+    while (try events.recv()).ok() is .Some(event) {
+        if is_over { continue }
+        is_over = event is .Finished { .. }
+        let line = std.json.encode(event)
+        line.push("\n")
+        try { std.sys.Stdio.write_out(line)? } catch {
+            std.sys.IoError { .. } => {
+                stop.raise()
+                is_over = true
+            }
+        }
+    }
+    std.sync.Channel.release(move events)
+    stop.release()
+}
+
+/// The only reader of standard input.
+pub linear struct Listener { heard: std.bytes.Bytes, stop: Flag, over: Flag }
+
+/// Stops the job when nobody can cancel it.
+pub fn Listener.dismiss(move listener: Listener) {
+    let Listener { stop, over, .. } = move listener
+    stop.raise()
+    stop.release()
+    over.release()
+}
+
+priv fn listen(move listener: Listener) needs { std.sys.Stdio, std.sys.Poll, win.Win32 } {
+    let Listener { heard, stop, over } = move listener
+    try { listen_until_over(mut heard, stop, over)? } catch { std.sys.IoError { .. } => stop.raise() }
+    stop.release()
+    over.release()
+}
+
+priv fn listen_until_over(mut heard: std.bytes.Bytes, stop: Flag, over: Flag) needs { std.sys.Stdio, std.sys.Poll, win.Win32 } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    let is_pollable = (try std.sys.Poll.register(mut poller, 0, std.sys.WAKE_TOKEN, std.sys.Interest.of(.Readable))).is_ok()
+    let ready: Vec<std.sys.PollEvent> = []
+    while !over.is_raised() {
+        if asks_to_cancel(mut heard) {
+            stop.raise()
+            return
+        }
+        if !win.is_input_ready(LISTEN_NS) { continue }
+        if is_pollable && std.sys.Poll.wait(mut poller, mut ready, .Some(LISTEN_NS))? == 0 { continue }
+        if std.sys.Stdio.read_in(mut heard)? == 0 {
+            stop.raise()
+            return
+        }
+    }
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _closed = try std.sys.Poll.close(mut poller)
+}
+
+priv fn asks_to_cancel(mut heard: std.bytes.Bytes) -> bool {
+    loop {
+        let end = heard.view_of().find_byte(0, heard.len(), '\n')
+        if end == heard.len() { break }
+        let is_cancel = (heard.to_str_range(0, end) ?? "").trim() == etch.CANCEL_LINE
+        heard.consume(end + 1)
+        if is_cancel { return true }
+    }
+    if heard.len() > MAX_CONTROL_LINE { heard.clear() }
+    false
+}
+
+priv fn read_job(mut heard: std.bytes.Bytes) -> etch.Job needs { std.sys.Stdio } fails { Refused } {
+    let searched: u64 = 0
+    loop {
+        let end = heard.view_of().find_byte(searched, heard.len(), '\n')
+        if end < heard.len() {
+            if end > MAX_JOB_BYTES { fail Refused { message: UNREADABLE_JOB } }
+            let line = heard.to_str_range(0, end) catch { std.Malformed { .. } => fail Refused { message: UNREADABLE_JOB } }
+            heard.consume(end + 1)
+            return std.json.decode<etch.Job>(line) catch { std.json.Bad { .. } => fail Refused { message: UNREADABLE_JOB } }
+        }
+        searched = heard.len()
+        if searched > MAX_JOB_BYTES { fail Refused { message: UNREADABLE_JOB } }
+        let got = std.sys.Stdio.read_in(mut heard) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { fail Refused { message: UNREADABLE_JOB } }
+    }
+}

@@ -1,0 +1,273 @@
+<#
+.SYNOPSIS
+Tests writing to whole disks on virtual disks that this script makes and removes. Needs PowerShell 7 in an administrator terminal.
+#>
+param([string]$Program = "$PSScriptRoot/../dist/windows/bloodetcher.com")
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$Program = (Resolve-Path $Program).Path
+$folder = Join-Path ([IO.Path]::GetTempPath()) "bloodetcher-disks-$PID"
+$failures = [Collections.Generic.List[string]]::new()
+$MiB = 1MB
+$clock = [Diagnostics.Stopwatch]::StartNew()
+
+function Assert-That([bool]$isTrue, [string]$what) {
+    $time = '{0,5:n1}s' -f $clock.Elapsed.TotalSeconds
+    if ($isTrue) { Write-Host "ok   $time  $what" } else { Write-Host "FAIL $time  $what"; $failures.Add($what) }
+}
+
+function New-TestDisk([string]$name, [int]$megabytes) {
+    $file = Join-Path $folder "$name.vhdx"
+    $script = Join-Path $folder 'create.txt'
+    Set-Content $script "create vdisk file=`"$file`" maximum=$megabytes type=expandable"
+    diskpart /s $script | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "diskpart could not create $file" }
+    Connect-TestDisk $file
+}
+
+function Assert-Own([int]$number, [string]$file) {
+    $disk = Get-Disk -Number $number
+    if ($disk.BusType -ne 'File Backed Virtual' -or $disk.Location -ne $file) { throw "Disk $number is not $file" }
+}
+
+function Connect-TestDisk([string]$file, [switch]$ReadOnly) {
+    $access = if ($ReadOnly) { 'ReadOnly' } else { 'ReadWrite' }
+    Mount-DiskImage -ImagePath $file -NoDriveLetter -Access $access | Out-Null
+    $number = (Get-DiskImage -ImagePath $file).Number
+    Assert-Own $number $file
+    [pscustomobject]@{ File = $file; Number = $number; Path = "\\.\PhysicalDrive$number"; Size = (Get-Disk -Number $number).Size }
+}
+
+function Add-TestVolume($disk) {
+    Assert-Own $disk.Number $disk.File
+    Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+    $partition = New-Partition -DiskNumber $disk.Number -UseMaximumSize
+    $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'BLOODTEST' | Out-Null
+    $mount = Join-Path $folder "mount$($disk.Number)"
+    New-Item -ItemType Directory $mount | Out-Null
+    $partition | Add-PartitionAccessPath -AccessPath $mount
+    $mount
+}
+
+function Read-Disk($disk, [int]$count) {
+    $handle = [IO.File]::OpenHandle($disk.Path, 'Open', 'Read', 'ReadWrite')
+    $stream = [IO.FileStream]::new($handle, 'Read', 0)
+    try {
+        $bytes = [byte[]]::new([Math]::Ceiling($count / 4096) * 4096)
+        $stream.ReadExactly($bytes, 0, $bytes.Length)
+        , [byte[]][ArraySegment[byte]]::new($bytes, 0, $count).ToArray()
+    } finally { $stream.Dispose() }
+}
+
+function Get-Digest([byte[]]$bytes) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
+
+function Invoke-Write([string]$image, $disks) {
+    foreach ($disk in $disks) { Assert-Own $disk.Number $disk.File }
+    $words = @($image) + @($disks | ForEach-Object { '--to', $_.Path }) + @('--allow-unusual', '--no-eject', '--json')
+    $asked = & $Program write @words | Select-Object -Last 1 | ConvertFrom-Json
+    if ($asked.error.code -ne 'plan_needed') { return [pscustomobject]@{ Exit = 99; Last = $asked } }
+    $lines = @(& $Program write @words --plan $asked.plan.id)
+    [pscustomobject]@{ Exit = $LASTEXITCODE; Last = $lines[-1] | ConvertFrom-Json }
+}
+
+function Start-Writer([string]$image, $disk, [long]$speed) {
+    Assert-Own $disk.Number $disk.File
+    $listed = (& $Program drives --all --json | ConvertFrom-Json).drives | Where-Object path -EQ $disk.Path
+    $job = @{
+        image = $image; verify = $true; eject = $false; practice_dir = ''; max_bytes_per_second = $speed
+        targets = @(@{ path = $disk.Path; serial = $listed.serial; size = $disk.Size })
+    } | ConvertTo-Json -Compress -Depth 4
+    $start = [Diagnostics.ProcessStartInfo]::new($Program, '--writer')
+    $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
+    $writer = [Diagnostics.Process]::Start($start)
+    $writer.StandardInput.WriteLine($job)
+    $writer.StandardInput.Flush()
+    $heard = ''
+    do { $line = $writer.StandardOutput.ReadLine(); $heard += "$line`n" } while ($null -ne $line -and $line -notmatch '"bytes":[1-9]')
+    if ($null -eq $line) { Write-Host $heard }
+    $writer
+}
+
+function Invoke-Task([string[]]$words) {
+    $sure = if ($words[0] -eq 'save') { @() } else { @('--allow-unusual') }
+    $all = $words + $sure + @('--no-eject', '--json')
+    $asked = & $Program @all | Select-Object -Last 1 | ConvertFrom-Json
+    if ($asked.error.code -ne 'plan_needed') { return [pscustomobject]@{ Exit = 99; Last = $asked; Said = '' } }
+    $lines = @(& $Program @all --plan $asked.plan.id)
+    [pscustomobject]@{ Exit = $LASTEXITCODE; Last = $lines[-1] | ConvertFrom-Json; Said = $lines -join "`n" }
+}
+
+function Get-Problem($result) {
+    Set-StrictMode -Off
+    "exit $($result.Exit) $($result.Last.error.message) $($result.Last.drives.message)"
+}
+
+function Test-Format($disk, [string]$kind, [string[]]$options, [string]$label) {
+    Assert-Own $disk.Number $disk.File
+    $result = Invoke-Task (@('format', '--to', $disk.Path, '--file-system', $kind, '--name', $label) + $options)
+    Update-Disk -Number $disk.Number
+    $partition = Get-Partition -DiskNumber $disk.Number | Where-Object Size -GT 4MB
+    $volume = $partition | Get-Volume
+    $isMade = $result.Exit -eq 0 -and $volume.FileSystem -eq $kind -and $volume.FileSystemLabel -eq $label
+    Assert-That $isMade "Windows sees $kind called $label ($options): $($volume.FileSystem), $($volume.FileSystemLabel), $(Get-Problem $result)"
+    if (-not $isMade) { return }
+    $report = chkdsk $volume.Path.TrimEnd('\') | Out-String
+    Assert-That ($LASTEXITCODE -eq 0) "Windows finds no errors on $kind"
+    if ($LASTEXITCODE -ne 0) { Write-Host $report }
+    $mount = Join-Path $folder "format-$([Guid]::NewGuid())"
+    New-Item -ItemType Directory $mount | Out-Null
+    $partition | Add-PartitionAccessPath -AccessPath $mount
+    $bytes = [byte[]]::new(3MB)
+    [Random]::new(9).NextBytes($bytes)
+    [IO.File]::WriteAllBytes("$mount\kept.bin", $bytes)
+    Assert-That ((Get-Digest ([IO.File]::ReadAllBytes("$mount\kept.bin"))) -eq (Get-Digest $bytes)) "$kind keeps a file"
+    $partition | Remove-PartitionAccessPath -AccessPath $mount
+}
+
+function Start-Save([string]$file, $disk, [int]$caller) {
+    Assert-Own $disk.Number $disk.File
+    $listed = (& $Program drives --all --json | ConvertFrom-Json).drives | Where-Object path -EQ $disk.Path
+    $job = @{
+        task = 'Save'; image = $file; verify = $true; eject = $false; practice_dir = ''; max_bytes_per_second = 0
+        targets = @(@{ path = $disk.Path; serial = $listed.serial; size = $disk.Size })
+    } | ConvertTo-Json -Compress -Depth 4
+    $start = [Diagnostics.ProcessStartInfo]::new($Program, '--writer')
+    $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
+    $start.Environment['BLOODETCHER_CALLER'] = $caller
+    $writer = [Diagnostics.Process]::Start($start)
+    $writer.StandardInput.WriteLine($job)
+    $writer.StandardInput.Flush()
+    $heard = [Collections.Generic.List[string]]::new()
+    do { $line = $writer.StandardOutput.ReadLine(); if ($line) { $heard.Add($line) } } while ($line -and $line -notmatch '^\{"Finished"')
+    $writer.StandardInput.Close()
+    $writer.WaitForExit()
+    $heard -join "`n"
+}
+
+New-Item -ItemType Directory $folder | Out-Null
+try {
+    $bytes = [byte[]]::new(40 * $MiB + 700)
+    [Random]::new(5).NextBytes($bytes)
+    $image = Join-Path $folder 'os.img'
+    $little = Join-Path $folder 'little.img'
+    [IO.File]::WriteAllBytes($image, $bytes)
+    [IO.File]::WriteAllBytes($little, $bytes[0..999])
+
+    $first = New-TestDisk 'first' 96
+    $second = New-TestDisk 'second' 128
+    $mount = Add-TestVolume $first
+    $null = Add-TestVolume $second
+    $old = Join-Path $mount 'old.txt'
+    Set-Content $old 'old'
+
+    $listed = (& $Program drives --all --json | ConvertFrom-Json).drives | Where-Object path -EQ $first.Path
+    Assert-That ($listed.needs_allow_unusual -and $listed.writable -and $listed.mounts.Count -ge 1) 'a virtual disk needs an extra yes and shows its mount'
+    & $Program write $image --to $first.Path --plan x --json | Out-Null
+    Assert-That ($LASTEXITCODE -ne 0 -and (Test-Path $old)) 'nothing is written without the extra yes'
+
+    $busy = [IO.File]::Open($old, 'Open', 'Read', 'None')
+    try { $result = Invoke-Write $image @($first, $second) } finally { $busy.Dispose() }
+    $outcomes = @($result.Last.drives | ForEach-Object outcome) -join ', '
+    Assert-That ($outcomes -eq 'failed, done') "a volume in use fails alone ($outcomes): $($result.Last.drives[0].message)"
+    Assert-That (Test-Path $old) 'the drive in use keeps its files'
+
+    $result = Invoke-Write $image @($first, $second)
+    Assert-That ($result.Exit -eq 0) "two disks are written at once, one of them mounted: exit $($result.Exit)"
+    foreach ($disk in $first, $second) { Assert-That ((Get-Digest (Read-Disk $disk $bytes.Length)) -eq (Get-Digest $bytes)) "disk $($disk.Number) holds the image" }
+
+    $words = @('write', $image, '--to', $first.Path, '--allow-unusual', '--json')
+    $stale = (& $Program @words | Select-Object -Last 1 | ConvertFrom-Json).plan.id
+    Dismount-DiskImage -ImagePath $first.File | Out-Null
+    $first = Connect-TestDisk $first.File
+    $words[3] = $first.Path
+    $answer = & $Program @words --plan $stale | Select-Object -Last 1 | ConvertFrom-Json
+    Assert-That (-not $answer.ok -and $answer.error.code -eq 'plan_changed') "a disk that was plugged in again needs a new plan: $($answer.error.code)"
+
+    foreach ($how in 'cancelling', 'a lost connection') {
+        $writer = Start-Writer $image $first (4 * $MiB)
+        $waited = [Diagnostics.Stopwatch]::StartNew()
+        if ($how -eq 'cancelling') { $writer.StandardInput.WriteLine('cancel'); $writer.StandardInput.Flush() } else { $writer.StandardInput.Close() }
+        $rest = $writer.StandardOutput.ReadToEnd()
+        $isOver = $writer.WaitForExit(5000)
+        Assert-That ($isOver -and $rest -match '"cancelled":true' -and $waited.ElapsedMilliseconds -lt 3000) "$how stops the writer after $($waited.ElapsedMilliseconds) ms"
+        if (-not $isOver) { $writer.Kill() }
+        Assert-That ((Get-Digest (Read-Disk $first $MiB)) -eq (Get-Digest ([byte[]]::new($MiB)))) "$how leaves nothing to start from"
+    }
+
+    $writer = Start-Writer $image $first (8 * $MiB)
+    $attempts = @{
+        'change' = { [IO.File]::Open($image, 'Open', 'Write', 'ReadWrite, Delete').Dispose() }
+        'rename' = { [IO.File]::Move($image, "$image.moved") }
+        'delete' = { [IO.File]::Delete($image) }
+    }
+    foreach ($what in $attempts.Keys) {
+        $isRefused = $false
+        try { & $attempts[$what] } catch { $isRefused = $true }
+        Assert-That ($isRefused -and -not $writer.HasExited) "nobody can $what the image while it is written"
+    }
+    $writer.StandardInput.Close()
+    $writer.WaitForExit()
+
+    $tiny = New-TestDisk 'tiny' 16
+    $result = Invoke-Write $image @($tiny)
+    Assert-That ($result.Exit -ne 0) "a disk that is too small is refused: $($result.Last.error.code)"
+    Dismount-DiskImage -ImagePath $tiny.File | Out-Null
+    $tiny = Connect-TestDisk $tiny.File -ReadOnly
+    $result = Invoke-Write $little @($tiny)
+    Assert-That ($result.Exit -ne 0) "a write-protected disk is refused: $($result.Last.error.code)"
+    Dismount-DiskImage -ImagePath $tiny.File | Out-Null
+    $tiny = Connect-TestDisk $tiny.File
+    $result = Invoke-Write $little @($tiny)
+    $head = Read-Disk $tiny 4096
+    $padding = @($head[1000..1023] | Where-Object { $_ -ne 0 }).Count
+    Assert-That ($result.Exit -eq 0 -and (Get-Digest $head[0..999]) -eq (Get-Digest $bytes[0..999]) -and $padding -eq 0) 'an image that ends inside a sector is filled up with zeros'
+
+    $blank = New-TestDisk 'blank' 600
+    Test-Format $blank 'FAT32' @() 'BONES'
+    Test-Format $blank 'exFAT' @('--table', 'gpt') 'Bones'
+    Test-Format $blank 'NTFS' @('--cluster-size', '8K') 'Größe 骨 stick'
+    Test-Format $blank 'NTFS' @('--table', 'gpt', '--full-format', '--test', '1') 'Tested'
+    Test-Format $blank 'UDF' @() 'Bones'
+    foreach ($kind in 'ext4', 'refs') {
+        $before = Get-Digest (Read-Disk $blank 4MB)
+        $result = Invoke-Task @('format', '--to', $blank.Path, '--file-system', $kind)
+        Assert-That ($result.Exit -ne 0 -and (Get-Digest (Read-Disk $blank 4MB)) -eq $before) "$kind is refused and the disk stays as it was: $($result.Last.error.message)"
+    }
+    $result = Invoke-Task @('write', $image, '--to', $first.Path, '--test', '2')
+    Assert-That ($result.Exit -eq 0 -and $result.Said -match '"stage":"testing"') "a disk is tested twice and then written: $(Get-Problem $result)"
+    Assert-That ((Get-Digest (Read-Disk $first $bytes.Length)) -eq (Get-Digest $bytes)) 'the tested disk holds the image'
+
+    $whole = Get-Digest (Read-Disk $first $first.Size)
+    $raw = Join-Path $folder 'copy.img'
+    $result = Invoke-Task @('save', $raw, '--from', $first.Path)
+    Assert-That ($result.Exit -eq 0 -and (Get-FileHash $raw).Hash -eq $whole) "a disk is saved byte for byte: $(Get-Problem $result)"
+    Assert-That (-not ((Get-Item $raw -Force).Attributes -band 'Hidden')) 'the new file is not hidden'
+    $result = Invoke-Task @('save', $raw, '--from', $first.Path)
+    Assert-That ($result.Last.error.code -eq 'file_refused' -and (Get-FileHash $raw).Hash -eq $whole) "a file that is there is kept: $($result.Last.error.message)"
+    foreach ($ending in 'gz', 'xz', 'zst') {
+        $packed = Join-Path $folder "copy.img.$ending"
+        $result = Invoke-Task @('save', $packed, '--from', $first.Path)
+        $back = Invoke-Write $packed @($second)
+        Assert-That ($result.Exit -eq 0 -and $back.Exit -eq 0 -and (Get-Digest (Read-Disk $second $first.Size)) -eq $whole) "a disk saved as $ending comes back the same: $(Get-Problem $result)"
+    }
+    $virtual = Join-Path $folder 'copy.vhd'
+    $result = Invoke-Task @('save', $virtual, '--from', $first.Path)
+    $opened = Mount-DiskImage -ImagePath $virtual -NoDriveLetter -Access ReadOnly -PassThru -ErrorAction SilentlyContinue | Get-DiskImage
+    $isSame = $opened -and (Get-Digest (Read-Disk ([pscustomobject]@{ Path = "\\.\PhysicalDrive$($opened.Number)" }) $first.Size)) -eq $whole
+    Assert-That ($result.Exit -eq 0 -and $isSame) "Windows opens the disk saved as VHD: $(Get-Problem $result)"
+    Dismount-DiskImage -ImagePath $virtual -ErrorAction SilentlyContinue | Out-Null
+
+    $explorer = (Get-Process explorer | Select-Object -First 1).Id
+    $own = Join-Path $folder 'own.img'
+    $said = Start-Save $own $first $explorer
+    Assert-That ($said -match '"succeeded":1' -and (Get-FileHash $own).Hash -eq $whole) "a disk is saved with the rights of the program that asked: $(($said -split "`n")[-1])"
+    $foreign = Join-Path $env:windir 'bloodetcher-test.img'
+    $said = Start-Save $foreign $first $explorer
+    Assert-That ($said -match 'cannot save in this folder' -and -not (Test-Path $foreign)) "nothing is saved where only administrators may write: $(($said -split "`n")[-2])"
+    Assert-That (@(Get-ChildItem $folder -Force -Filter '.bloodetcher-*').Count -eq 0) 'no unfinished file is left'
+} finally {
+    Get-ChildItem $folder -Include *.vhdx, *.vhd -Recurse -Depth 0 | ForEach-Object { Dismount-DiskImage -ImagePath $_.FullName -ErrorAction SilentlyContinue | Out-Null }
+    Remove-Item $folder -Recurse -Force
+}
+if ($failures.Count -gt 0) { Write-Host "$($failures.Count) failed"; exit 1 }
+Write-Host 'All disk tests passed'

@@ -1,0 +1,24 @@
+{
+    "version": "@VERSION@",
+    "description": "Write OS images to USB sticks and SD cards. Writing erases the whole drive.",
+    "homepage": "https://github.com/Mouhand-Kaddo/bloodetcher",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Mouhand-Kaddo/bloodetcher/releases/download/v@VERSION@/BloodEtcher-@VERSION@-windows-x64.zip",
+            "hash": "@ZIP_SHA256@",
+            "extract_dir": "BloodEtcher-@VERSION@-windows-x64"
+        }
+    },
+    "bin": "bloodetcher.com",
+    "shortcuts": [["bloodetcher.exe", "BloodEtcher"]],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Mouhand-Kaddo/bloodetcher/releases/download/v$version/BloodEtcher-$version-windows-x64.zip",
+                "extract_dir": "BloodEtcher-$version-windows-x64"
+            }
+        }
+    }
+}

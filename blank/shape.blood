@@ -1,0 +1,120 @@
+namespace blank
+
+priv const PARTITION_AT: u64 = MEBIBYTE
+priv const LONGEST_SHOWN_NAME: u64 = 32
+priv const SHORT_LABEL: u64 = 11
+priv const NOT_IN_NAMES: str = "\"*/:<>?\\|"
+priv const ALSO_NOT_IN_FAT32: str = "+,.;=[]"
+priv const ONLY_WINDOWS: str = if std.os.windows() { "Windows cannot make ReFS drives here. Pick NTFS or exFAT instead." } else { "Only Windows can make ReFS drives. Pick NTFS or exFAT instead." }
+priv const ONLY_LINUX: str = "Windows cannot make ext4 drives. Pick NTFS or exFAT instead."
+priv const TOO_LARGE_FOR_MBR: str = "An MBR drive can use 2 TB at most, and this one is larger. Set the partition table to GPT or automatic."
+priv const HIDDEN_SIGNS: str = "The drive name has hidden characters in it. Type the name again."
+
+/// The wish does not go with this drive. `message` is shown to the user as it is.
+@derive(Eq, Show)
+pub struct Unfit { pub message: str }
+
+/// An empty drive, planned to the last byte.
+@derive(Eq, Show)
+pub struct Shape {
+    pub capacity: u64
+    pub sector: u64
+    pub is_gpt: bool
+    pub file_system: etch.FileSystem
+    pub cluster: u64
+    /// The name kept by the file system itself.
+    pub label: str
+    /// The name for Windows, which may be longer.
+    pub shown_name: str
+    pub is_branded: bool
+}
+
+/// Refuses what no drive can have, before any drive is looked at.
+pub fn check_wishes(layout: etch.Layout) fails { Unfit } {
+    if layout.file_system is .ReFs { fail Unfit { message: ONLY_WINDOWS } }
+    if layout.file_system is .Ext4 && std.os.target() is .Windows { fail Unfit { message: ONLY_LINUX } }
+    if !(layout.file_system is .Automatic) { let _label = check_label(layout, layout.file_system)? }
+}
+
+/// Settles everything left to automatic for a drive of `capacity` bytes, and refuses what cannot work on it.
+pub fn shape_for(layout: etch.Layout, capacity: u64, sector: u64) -> Shape fails { Unfit } {
+    check_wishes(layout)?
+    let file_system = if layout.file_system is .Automatic { automatic_file_system(capacity, sector) } else { layout.file_system }
+    if !fits(file_system, capacity, sector) { fail Unfit { message: size_problem(file_system, capacity) } }
+    let sizes = cluster_sizes(file_system, capacity, sector)
+    if layout.cluster_bytes != 0 && !sizes.contains(layout.cluster_bytes) { fail Unfit { message: cluster_problem(file_system, sizes) } }
+    let can_be_mbr = fits_mbr(capacity, sector)
+    if layout.table is .Mbr && !can_be_mbr { fail Unfit { message: TOO_LARGE_FOR_MBR } }
+    Shape {
+        capacity, sector, file_system
+        is_gpt: layout.table is .Gpt || !can_be_mbr
+        cluster: if layout.cluster_bytes != 0 { layout.cluster_bytes } else { automatic_cluster(file_system, capacity, sector) }
+        label: check_label(layout, file_system)?
+        shown_name: layout.label.trim().clone()
+        is_branded: layout.branded && !(file_system is .Udf | .Ext4)
+    }
+}
+
+/// Where the partition starts and how long it is, in bytes.
+pub fn Shape.partition(shape: Shape) -> (u64, u64) { (PARTITION_AT, partition_len(shape.capacity)) }
+
+/// What people call a file system.
+pub fn name_of(file_system: etch.FileSystem) -> str {
+    match file_system {
+        .Automatic => "Automatic"
+        .Fat32 => "FAT32"
+        .ExFat => "exFAT"
+        .Ntfs => "NTFS"
+        .Udf => "UDF"
+        .Ext4 => "ext4"
+        .ReFs => "ReFS"
+    }
+}
+
+priv fn size_problem(file_system: etch.FileSystem, capacity: u64) -> str {
+    if capacity < 16 * MEBIBYTE { return "This drive is too small to format. Pick one with at least 16 MB." }
+    let name = name_of(file_system)
+    if capacity > TEBIBYTE { "This drive is too large for $name. Pick exFAT or NTFS instead." } else { "This drive is too small for $name. Pick exFAT instead." }
+}
+
+priv fn cluster_problem(file_system: etch.FileSystem, sizes: [u64]) -> str {
+    let name = name_of(file_system)
+    if sizes.is_empty() { return "$name has no cluster size to choose. Set it back to automatic." }
+    "$name on this drive takes clusters of ${std.text.join([in_units(size) for size in sizes], ", ")}. Pick one of these or automatic."
+}
+
+priv fn in_units(bytes: u64) -> str {
+    if bytes < KIBIBYTE { "$bytes bytes" } else if bytes < MEBIBYTE { "${bytes / KIBIBYTE} KB" } else { "${bytes / MEBIBYTE} MB" }
+}
+
+/// The part of the name the file system itself can keep. FAT32 and exFAT keep eleven characters, and Windows reads the rest from the drive.
+priv fn check_label(layout: etch.Layout, file_system: etch.FileSystem) -> str fails { Unfit } {
+    let wish = layout.label.trim()
+    if drives.readable(wish) != wish { fail Unfit { message: HIDDEN_SIGNS } }
+    let has_short_label = file_system is .Fat32 | .ExFat
+    let limit = match file_system {
+        .Fat32 | .ExFat => if layout.branded { LONGEST_SHOWN_NAME } else { SHORT_LABEL }
+        .Ntfs | .Automatic | .ReFs => LONGEST_SHOWN_NAME
+        .Udf => 30
+        .Ext4 => 16
+    }
+    let len = if file_system is .Ext4 { wish.len() } else { winstick.to_units(wish).len() }
+    let is_plain = !(file_system is .Fat32) || std.bytes.of_str(wish).all { byte => byte < 0x80 && !ALSO_NOT_IN_FAT32.contains(std.text.from_scalar(byte.to_u32())) }
+    let is_allowed = std.bytes.of_str(wish).all { byte => byte >= 0x80 || !NOT_IN_NAMES.contains(std.text.from_scalar(byte.to_u32())) }
+    if len > limit || !is_plain || !is_allowed { fail Unfit { message: label_problem(file_system, limit) } }
+    let kept = ""
+    for c in wish.chars() {
+        if has_short_label && winstick.to_units(kept).len() + (if c < 0x10000 { 1 } else { 2 }) > SHORT_LABEL { break }
+        kept.push_char(c)
+    }
+    if file_system is .Fat32 { std.text.ascii_upper_str(kept.trim()) } else { kept.trim().clone() }
+}
+
+priv fn label_problem(file_system: etch.FileSystem, limit: u64) -> str {
+    let name = name_of(file_system)
+    match file_system {
+        .Fat32 => "A $name drive name can have up to $limit characters: English letters, digits, spaces and ! # $$ % & ' ( ) - @ ^ _ ` { } ~. Change the name and try again."
+        .Ext4 => "An $name drive name can have up to $limit letters, or fewer when they are not English ones, but none of $NOT_IN_NAMES. Change the name and try again."
+        _ => "The name of a drive with $name can have up to $limit characters, but none of $NOT_IN_NAMES. Change the name and try again."
+    }
+}

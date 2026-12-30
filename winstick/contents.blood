@@ -1,0 +1,128 @@
+namespace winstick
+
+priv const ODD_DISC: str = "This Windows ISO is laid out in a way BloodEtcher cannot read. Download the original ISO from Microsoft instead."
+priv const INSTALL_FOLDERS: [str; 3] = ["sources", "x64/sources", "x86/sources"]
+priv const INSTALL_FILES: [str; 3] = ["install.wim", "install.esd", "install.swm"]
+priv const STARTERS: [str; 3] = ["efi/boot/bootx64.efi", "efi/boot/bootaa64.efi", "efi/boot/bootia32.efi"]
+priv const MAX_CONTENTS: u64 = 128 * 1024 * MEBIBYTE
+priv const TOO_BIG_A_FILE: str = "This Windows image has a file of more than 4 GB that an install stick cannot hold. Download the ISO from Microsoft instead."
+priv const NO_STARTER: str = "This Windows image has nothing that starts a computer. Download the ISO from Microsoft instead."
+priv const ODD_NAME: str = "This Windows image has a file name that an install stick cannot hold. Download the ISO from Microsoft instead."
+
+priv enum Body { Folder, Copied(Vec<Run>), Piece { split: u64, part: u64 }, Extra(Vec<u8>) }
+
+/// A file or folder as it will be on the stick. The root folder comes first and is its own parent.
+struct Item { name: str, parent: u64, size: u64, stamp: Stamp, naming: Naming, body: Body }
+
+fn Item.is_folder(item: Item) -> bool { item.body is .Folder }
+
+/// Everything a Windows install stick holds, with files FAT32 cannot store already divided.
+pub struct Contents { priv items: Vec<Item>, priv splits: Vec<Split>, pub name: str = "" }
+
+/// Recognises a Windows install image by what is inside it. Answers nothing for any other image.
+/// Files too big for FAT32 are divided, unless `divides` is false because they go to NTFS.
+pub fn recognise(fd: std.os.Fd, size: u64, divides: bool = true) -> Option<Contents> needs { std.sys.Fs } fails { Unusable } {
+    recognise_within(fd, size, if divides { Limits {} } else { Limits { whole: MAX_CONTENTS } })?
+}
+
+priv fn recognise_within(fd: std.os.Fd, size: u64, limits: Limits) -> Option<Contents> needs { std.sys.Fs } fails { Unusable } {
+    let .Some(nodes) = list_if_readable(fd, size)? else { return .None }
+    let paths = [std.text.ascii_lower_str(path) for path in paths_of([Step { name: node.name.clone(), parent: node.parent } for node in nodes])]
+    let is_windows = INSTALL_FOLDERS.any { folder =>
+        paths.contains("$folder/boot.wim") && INSTALL_FILES.any { file => paths.contains("$folder/$file") }
+    }
+    if !is_windows { return .None }
+    let contents = gather(fd, nodes, limits)?
+    contents.name = disc_name(fd, size)
+    if !contents.can_start_uefi() && !contents.can_start_bios() { fail Unusable { message: NO_STARTER } }
+    .Some(move contents)
+}
+
+priv fn list_any_disc(fd: std.os.Fd, size: u64) -> Option<Vec<Node>> needs { std.sys.Fs } fails { Unusable } {
+    let problem = match try list_disc(fd, size) {
+        .Ok(.Some(nodes)) => return .Some(nodes)
+        .Ok(.None) => if find_volume(fd, size)? is .Some(_) { Option.Some(Unusable { message: ODD_DISC }) } else { Option<Unusable>.None }
+        .Err(unusable) => Option.Some(unusable)
+    }
+    if list_rebuilt(fd, size)? is .Some(nodes) { return .Some(nodes) }
+    if problem is .Some(unusable) { fail unusable }
+    .None
+}
+
+/// A damaged disc only matters when it is a Windows one, so other images stay as they were.
+priv fn list_if_readable(fd: std.os.Fd, size: u64) -> Option<Vec<Node>> needs { std.sys.Fs } fails { Unusable } {
+    match try list_any_disc(fd, size) {
+        .Ok(found) => found
+        .Err(problem) => if mentions_windows(fd, size) { fail problem } else { .None }
+    }
+}
+
+priv fn mentions_windows(fd: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } {
+    let head = std.sys.Fs.read_exact_at(fd, 0, std.num.min(size, DISC_HEAD)) catch { std.sys.IoError { .. } => return false }
+    names_windows_files(head) || contains(head, std.bytes.of_str("MICROSOFT CORPORATION"))
+}
+
+/// One name on a path, and where its folder is in the same list.
+priv struct Step { name: str, parent: u64 }
+
+priv fn paths_of(steps: [Step]) -> Vec<str> {
+    let paths: Vec<str> = []
+    for step in steps {
+        paths.push(if step.parent == 0 { step.name.clone() } else { "${paths[step.parent]}/${step.name}" })
+    }
+    paths
+}
+
+priv fn gather(fd: std.os.Fd, nodes: [Node], limits: Limits) -> Contents needs { std.sys.Fs } fails { Unusable } {
+    let items: Vec<Item> = []
+    let splits: Vec<Split> = []
+    let moved: Vec<u64> = []
+    for node in nodes {
+        moved.push(items.len())
+        let parent = moved[node.parent]
+        let plain = Item { name: node.name.clone(), parent, size: node.size, stamp: node.stamp, naming: Naming { short: [], long: [] }, body: .Folder }
+        if node.is_folder {
+            items.push(Item { size: 0, ..plain })
+        } else if node.size <= limits.whole {
+            items.push(Item { body: .Copied(node.runs.clone()), ..plain })
+        } else {
+            let .Some(stem) = divisible_stem(node.name) else { fail Unusable { message: TOO_BIG_A_FILE } }
+            let split = split_wim(fd, node.runs, node.size, limits)?
+            for i in 0..split.parts.len() {
+                let number = if i == 0 { "" } else { "${i + 1}" }
+                items.push(Item { name: "$stem$number.swm", size: split.parts[i].len(), body: .Piece { split: splits.len(), part: i }, ..plain.clone() })
+            }
+            splits.push(move split)
+        }
+    }
+    name_items(mut items)?
+    let contents = Contents { items: move items, splits: move splits, name: "" }
+    let total: u64 = 0
+    for item in contents.items { total += item.size }
+    if total > MAX_CONTENTS || folder_sizes(contents).any({ len => len > MAX_FOLDER_LISTING }) { fail damaged() }
+    contents
+}
+
+priv fn divisible_stem(name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "install.wim" || lower == "install.esd" { .Some("install") } else { .None }
+}
+
+priv fn name_items(mut items: Vec<Item>) fails { Unusable } {
+    let short_names: Map<u64, ShortNames> = Map.new()
+    for i in 1..items.len() {
+        let names = short_names.remove(items[i].parent) ?? ShortNames {}
+        names.reserve(items[i].name)
+        short_names.insert(items[i].parent, move names)
+    }
+    let real_names: Set<str> = Set.new()
+    for i in 1..items.len() {
+        let parent = items[i].parent
+        if !real_names.insert("$parent/${std.text.ascii_lower_str(items[i].name)}") { fail Unusable { message: ODD_NAME } }
+        let names = short_names.remove(parent) ?? ShortNames {}
+        let naming = name_for(items[i].name, mut names)
+        short_names.insert(parent, move names)
+        let .Some(found) = move naming else { fail Unusable { message: ODD_NAME } }
+        items[i].naming = move found
+    }
+}

@@ -1,0 +1,33 @@
+namespace etch
+
+test "events survive the trip between the two processes" {
+    let sent = Event.Progress { target: 2, stage: .Verifying, bytes: 10, total: 20, bytes_per_second: 5 }
+    assert std.json.decode<Event>(std.json.encode(sent))? == sent
+    let failed = Event.TargetFailed { target: 0, message: "bad \"sector\"\n\u{202e}" }
+    let line = std.json.encode(failed)
+    assert !line.contains("\n")
+    assert std.json.decode<Event>(line)? == failed
+}
+
+test "a job survives the trip between the two processes" {
+    let job = Job {
+        image: "/tmp/a b.img", verify: true, eject: true, practice_dir: "", max_bytes_per_second: 0
+        targets: [Target { path: "/dev/sdz", serial: "X", size: 9 }]
+    }
+    assert std.json.decode<Job>(std.json.encode(job))? == job
+}
+
+test "a job from before the options existed keeps their defaults" {
+    let line = "{\"image\":\"/a\",\"targets\":[],\"verify\":true,\"eject\":true,\"practice_dir\":\"\",\"max_bytes_per_second\":0}"
+    let job = std.json.decode<Job>(line)?
+    assert job.task == .Write && job.layout == Layout {} && job.setup.is_untouched()
+}
+
+test "chosen options survive the trip between the two processes" {
+    let job = Job {
+        image: "/w.iso", targets: [], verify: true, eject: false, practice_dir: "", max_bytes_per_second: 0, surface_passes: 2
+        layout: Layout { windows_use: .Portable, table: .Mbr, firmware: .UefiAndBios, file_system: .Ntfs, cluster_bytes: 4096, label: "WIN", ..Layout {} }
+        setup: SetupAnswers { skips_requirements: true, account_name: "Sam", ..SetupAnswers {} }
+    }
+    assert std.json.decode<Job>(std.json.encode(job))? == job && !job.setup.is_untouched()
+}

@@ -1,0 +1,27 @@
+# Maintainer: Mouhand-Kaddo <https://github.com/Mouhand-Kaddo>
+pkgname=bloodetcher-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Write OS images to USB sticks and SD cards'
+arch=('x86_64')
+url='https://github.com/Mouhand-Kaddo/bloodetcher'
+license=('MIT')
+depends=('glibc' 'libgcc' 'wayland' 'libxkbcommon' 'libxcb' 'harfbuzz' 'fontconfig' 'freetype2' 'util-linux' 'coreutils' 'polkit' 'udisks2' 'ttf-font')
+optdepends=('vulkan-driver: the window'
+            'zenity: file picker'
+            'kdialog: file picker on KDE'
+            'xz: xz images'
+            'bzip2: bzip2 images'
+            'e2fsprogs: format as ext4'
+            'ntfs-3g: format as NTFS')
+provides=('bloodetcher')
+conflicts=('bloodetcher')
+options=('!strip')
+source=("$url/releases/download/v$pkgver/bloodetcher-$pkgver-linux-x86_64.tar.gz")
+sha256sums=('@TARBALL_SHA256@')
+
+package() {
+  install -d "$pkgdir/usr"
+  cp -r --no-preserve=ownership "bloodetcher-$pkgver-linux-x86_64/." "$pkgdir/usr/"
+  mv "$pkgdir/usr/share/licenses/bloodetcher" "$pkgdir/usr/share/licenses/$pkgname"
+}

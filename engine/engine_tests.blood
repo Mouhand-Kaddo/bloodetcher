@@ -1,0 +1,703 @@
+namespace engine
+
+priv const DRIVE_BYTES: u64 = 13 * MEBIBYTE
+priv const FAILING_DRIVE_BYTES: u64 = 14 * MEBIBYTE
+priv const FLIPPED_AT: u64 = 5 * MEBIBYTE + 123
+
+priv layer FlipsOneByteOnFlush: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if how is .Stable { let _ = std.sys.Fs.write_at(fd, FLIPPED_AT, b"\x00\x01\x02")? }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv layer FailsOneDriveMidway: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at >= 2 * MEBIBYTE && std.sys.Fs.size(fd)? == FAILING_DRIVE_BYTES {
+            fail std.sys.io_of(std.os.EIO, "")
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv layer StallsOnFlush: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if how is .Stable { nap(NS_PER_SECOND) }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv struct Witnessed { events: Vec<etch.Event>, cancel_ns: u64 }
+
+priv linear struct Witness { events: std.sync.Channel<etch.Event>, stop: Flag, cancel_at: Option<etch.Stage> }
+
+priv fn reaches(event: etch.Event, wanted: Option<etch.Stage>) -> bool {
+    match event {
+        .Progress { stage, bytes, .. } => bytes > 0 && wanted == .Some(stage)
+        _ => false
+    }
+}
+
+priv fn witness(move watcher: Witness) -> Witnessed needs { std.sys.Clock } {
+    let Witness { events, stop, cancel_at } = move watcher
+    let seen: Vec<etch.Event> = []
+    let asked_ns: u64 = 0
+    let cancel_ns: u64 = 0
+    while (try events.recv()).ok() is .Some(event) {
+        if asked_ns == 0 && reaches(event, cancel_at) {
+            asked_ns = std.sys.Clock.now()
+            stop.raise()
+        }
+        let is_last = event is .Finished { .. }
+        seen.push(move event)
+        if is_last {
+            if asked_ns > 0 { cancel_ns = std.sys.Clock.now() - asked_ns }
+            break
+        }
+    }
+    std.sync.Channel.release(move events)
+    stop.release()
+    Witnessed { events: move seen, cancel_ns }
+}
+
+priv struct Outcome { witnessed: Witnessed, digest: Option<str> }
+
+priv fn pattern(len: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(len)
+    let state: u64 = 88172645463325252
+    for i in 0..len {
+        if i % 8 == 0 {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+        }
+        bytes.push((state >> ((i % 8) * 8)).to_u8())
+    }
+    bytes
+}
+
+priv fn make_drives(dir: str, sizes: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..sizes.len() {
+        let fd = std.sys.Fs.open("$dir/stick$i.drive", .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, sizes[i])?
+    }
+}
+
+priv fn job_for(dir: str, count: u64) -> etch.Job needs { std.sys.Fs } fails { std.sys.IoError } {
+    let targets: Vec<etch.Target> = []
+    for i in 0..count {
+        let path = native("$dir/stick$i.drive")
+        targets.push(etch.Target { size: std.sys.Fs.lstat(path)?.len, serial: "stick$i.drive", path })
+    }
+    etch.Job { image: "$dir/image.img", targets, verify: true, eject: true, practice_dir: dir.clone(), max_bytes_per_second: 0 }
+}
+
+priv fn open_all(job: etch.Job) -> Vec<Opened> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened: Vec<Opened> = Vec.new_linear()
+    for i in 0..job.targets.len() {
+        let target = job.targets[i]
+        let drive = etch.Drive {
+            path: target.path.clone(), model: "", vendor: "", serial: target.serial.clone(), transport: "practice"
+            size: target.size, removable: true, read_only: false, system: false, practice: true, mounts: []
+        }
+        let fd = std.sys.Fs.open(target.path, .ReadWriteNoFollow) catch { e => {
+            Vec.drain_with(move opened) { move one => close_opened(move one) }
+            fail e
+        } }
+        opened.push_linear(Opened { index: i, drive, fd: move fd, is_direct: false })
+    }
+    opened
+}
+
+priv fn close_opened(move opened: Opened) needs { std.sys.Fs } {
+    let Opened { fd, .. } = move opened
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn watch(move events: std.sync.Channel<etch.Event>, stop: Flag, cancel_at: Option<etch.Stage>) -> std.sys.Thread<Witnessed>
+    needs { std.sys.Threads, std.sys.Clock } fails { std.sys.IoError }
+{
+    match std.sys.Thread.spawn(Witness { events: move events, stop: stop.share(), cancel_at }, { move own => witness(move own) }) {
+        .Ok(thread) => thread
+        .Err(refusal) => {
+            let std.sys.Thread.SpawnError { arg, error } = move refusal
+            let Witness { events: unheard, stop: unused, .. } = move arg
+            std.sync.Channel.release(move unheard)
+            unused.release()
+            fail error
+        }
+    }
+}
+
+priv fn pour_through(job: etch.Job, image: [u8], total: u64, cancel_at: Option<etch.Stage>) -> Outcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+{
+    let opened = open_all(job)?
+    let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+    let stop = Flag.new()
+    let desk = Desk.new(events.sink(), stop.share())
+    let watching = watch(move events, stop, cancel_at) catch { e => {
+        Vec.drain_with(move opened) { move one => close_opened(move one) }
+        desk.release()
+        stop.release()
+        fail e
+    } }
+    let stick = Shared.new(Option<winstick.Stick>.None)
+    let pipeline = Pipeline.start(move opened, job, total, stick, desk)
+    Shared.release(move stick)
+    let at: u64 = 0
+    while at < image.len() {
+        let end = std.num.min(at + 700_001, image.len())
+        if !pipeline.pour(image[at..end]) { break }
+        at = end
+    }
+    let digest = pipeline.finish(at >= image.len())
+    desk.finish(digest ?? "", std.sys.Clock.now())
+    desk.release()
+    stop.release()
+    Outcome { witnessed: std.sys.Thread.join(move watching), digest }
+}
+
+priv fn run_job(job: etch.Job, cancel_at: Option<etch.Stage>) -> (bool, Witnessed)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+{
+    let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+    let stop = Flag.new()
+    let desk = Desk.new(events.sink(), stop.share())
+    let watching = watch(move events, stop, cancel_at) catch { e => {
+        desk.release()
+        stop.release()
+        fail e
+    } }
+    let is_success = run(job, desk)
+    desk.release()
+    stop.release()
+    (is_success, std.sys.Thread.join(move watching))
+}
+
+priv fn outcome(witnessed: Witnessed) -> (u64, u64, bool) {
+    for event in witnessed.events {
+        if event is .Finished { succeeded, failed, cancelled, .. } { return (succeeded, failed, cancelled) }
+    }
+    (99, 99, false)
+}
+
+priv fn failure_of(witnessed: Witnessed, wanted: u64) -> str {
+    for event in witnessed.events {
+        if event is .TargetFailed { target, message } && target == wanted { return message.clone() }
+    }
+    ""
+}
+
+priv fn refusal_of(witnessed: Witnessed) -> str {
+    for event in witnessed.events {
+        if event is .JobFailed { message } { return message.clone() }
+    }
+    ""
+}
+
+priv fn last_stage(witnessed: Witnessed, wanted: u64) -> etch.Stage {
+    let last = etch.Stage.Waiting
+    for event in witnessed.events {
+        if event is .Progress { target, stage, .. } && target == wanted { last = stage }
+    }
+    last
+}
+
+priv fn holds_image(path: str, image: [u8], size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stored = std.sys.Fs.read(path)?
+    stored.len() == size && stored.view_of()[0..image.len()] == image && stored.view_of()[image.len()..].all { byte => byte == 0 }
+}
+
+priv fn copies_to(count: u64, image_bytes: u64, total: u64) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+{
+    let dir = std.test.TempDir.with_prefix("etch")?
+    defer std.test.TempDir.close_quiet(move dir)
+    make_drives(dir.path(), Vec.filled(count, DRIVE_BYTES))?
+    let image = pattern(image_bytes)
+    let result = pour_through(job_for(dir.path(), count)?, image, total, .None)?
+    let is_good = outcome(result.witnessed) == (count, 0, false) && result.digest == .Some(std.enc.hex_str(std.hash.blake3(image)))
+    for i in 0..count {
+        if !holds_image("${dir.path()}/stick$i.drive", image, DRIVE_BYTES)? { is_good = false }
+        if !(last_stage(result.witnessed, i) is .Done) { is_good = false }
+    }
+    is_good
+}
+
+test "one, four and eight drives end up identical to the image" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        for count in [1u64, 4, 8] { assert copies_to(count, 9 * MEBIBYTE + 77, 9 * MEBIBYTE + 77)? }
+    }
+}
+
+test "sizes around the chunk edges and an unknown total" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        for size in [0u64, 1, CHUNK_BYTES - 1, CHUNK_BYTES, CHUNK_BYTES + 1, DRIVE_BYTES] {
+            assert copies_to(2, size, size)?
+            assert copies_to(2, size, 0)?
+        }
+    }
+}
+
+test "a drive that is too small fails alone" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES, 5 * MEBIBYTE, DRIVE_BYTES])?
+        let image = pattern(9 * MEBIBYTE)
+        let result = pour_through(job_for(dir.path(), 3)?, image, 0, .None)?
+        assert outcome(result.witnessed) == (2, 1, false)
+        assert failure_of(result.witnessed, 1) == TOO_BIG
+        assert holds_image("${dir.path()}/stick0.drive", image, DRIVE_BYTES)?
+        assert holds_image("${dir.path()}/stick2.drive", image, DRIVE_BYTES)?
+        assert std.sys.Fs.lstat("${dir.path()}/stick1.drive")?.len == 5 * MEBIBYTE
+    }
+}
+
+test "a drive that breaks midway does not stop the others" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [60 * MEBIBYTE, FAILING_DRIVE_BYTES])?
+        let image = pattern(50 * MEBIBYTE)
+        provide { FailsOneDriveMidway } {
+            let result = pour_through(job_for(dir.path(), 2)?, image, 0, .None)?
+            assert outcome(result.witnessed) == (1, 1, false)
+            assert failure_of(result.witnessed, 1).contains("at 2 MB") && failure_of(result.witnessed, 1).contains("Do not use this drive")
+            assert std.sys.Fs.read("${dir.path()}/stick1.drive")?[..MEBIBYTE].all({ byte => byte == 0 })
+            assert holds_image("${dir.path()}/stick0.drive", image, 60 * MEBIBYTE)?
+        }
+    }
+}
+
+test "damage between writing and verifying is found at the right place" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
+        provide { FlipsOneByteOnFlush } {
+            let result = pour_through(job_for(dir.path(), 2)?, pattern(9 * MEBIBYTE), 0, .None)?
+            assert outcome(result.witnessed) == (0, 2, false)
+            assert failure_of(result.witnessed, 0).contains("does not match the image at 5 MB")
+            assert failure_of(result.witnessed, 1).contains("does not match the image at 5 MB")
+            assert !failure_of(result.witnessed, 0).contains("Do not use")
+            for i in 0..2u64 { assert is_blank_at_both_ends(std.sys.Fs.read("${dir.path()}/stick$i.drive")?) }
+        }
+    }
+}
+
+test "cancelling while writing or verifying ends quickly" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
+        for stage in [etch.Stage.Writing, etch.Stage.Verifying] {
+            let job = job_for(dir.path(), 2)?
+            job.max_bytes_per_second = 20 * MEBIBYTE
+            for i in 0..2u64 { dirty("${dir.path()}/stick$i.drive", DRIVE_BYTES)? }
+            let result = pour_through(job, pattern(6 * MEBIBYTE), 6 * MEBIBYTE, .Some(stage))?
+            let (succeeded, _, cancelled) = outcome(result.witnessed)
+            assert succeeded == 0 && cancelled
+            assert last_stage(result.witnessed, 0) is .Cancelled
+            assert result.witnessed.cancel_ns < 250_000_000
+            for i in 0..2u64 { assert is_blank_at_both_ends(std.sys.Fs.read("${dir.path()}/stick$i.drive")?) }
+        }
+    }
+}
+
+test "a drive that nothing was written to stays as it was" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES])?
+        let path = "${dir.path()}/stick0.drive"
+        dirty(path, DRIVE_BYTES)?
+        let before = std.sys.Fs.read(path)?
+        let job = job_for(dir.path(), 1)?
+        let opened = open_all(job)?
+        let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+        let desk = Desk.new(events.sink(), Flag.new())
+        let stick = Shared.new(Option<winstick.Stick>.None)
+        let _ = Pipeline.start(move opened, job, MEBIBYTE, stick, desk).finish(false)
+        Shared.release(move stick)
+        let failed = desk.count().count(.Failed)
+        desk.release()
+        std.sync.Channel.release(move events)
+        assert failed == 1 && std.sys.Fs.read(path)? == before
+    }
+}
+
+test "cancelling is answered on time while a drive is stuck" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES])?
+        std.sys.Fs.write("${dir.path()}/image.img", pattern(MEBIBYTE))?
+        provide { StallsOnFlush } {
+            let (is_success, witnessed) = run_job(job_for(dir.path(), 1)?, .Some(.Flushing))?
+            let (succeeded, _, cancelled) = outcome(witnessed)
+            assert !is_success && succeeded == 0 && cancelled
+            assert last_stage(witnessed, 0) is .Cancelled
+            assert witnessed.cancel_ns > 0 && witnessed.cancel_ns < 300_000_000
+        }
+    }
+}
+
+test "a whole practice job runs from the image file" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES, 2 * MEBIBYTE, DRIVE_BYTES])?
+        let image = pattern(5 * MEBIBYTE + 512)
+        std.sys.Fs.write("${dir.path()}/image.img", image)?
+        let (is_success, witnessed) = run_job(job_for(dir.path(), 3)?, .None)?
+        assert !is_success
+        assert outcome(witnessed) == (2, 1, false)
+        assert failure_of(witnessed, 1) == TOO_BIG
+        assert holds_image("${dir.path()}/stick0.drive", image, DRIVE_BYTES)?
+        assert holds_image("${dir.path()}/stick2.drive", image, DRIVE_BYTES)?
+    }
+}
+
+test "a write-protected practice drive fails alone" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
+        std.sys.Fs.write("${dir.path()}/image.img", pattern(MEBIBYTE))?
+        let _ = std.sys.Process.run(protect("${dir.path()}/stick1.drive"))?
+        let (_, witnessed) = run_job(job_for(dir.path(), 2)?, .None)?
+        assert outcome(witnessed) == (1, 1, false)
+        assert failure_of(witnessed, 1).contains("cannot be written")
+    }
+}
+
+priv fn protect(path: str) -> std.sys.Command {
+    let is_windows = std.os.target() is .Windows
+    let command = std.sys.command(if is_windows { "attrib" } else { "chmod" })
+    command.args = [if is_windows { "+R" } else { "400" }, native(path)]
+    command
+}
+
+priv fn native(path: str) -> str { std.path.normalize_in(std.path.host_flavor(), path) }
+
+/// Answers false where this account may not make links.
+priv fn link_to(target: str, link: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    let is_windows = std.os.target() is .Windows
+    let command = std.sys.command(if is_windows { "cmd" } else { "ln" })
+    command.args = if is_windows { ["/d", "/c", "mklink", native(link), native(target)] } else { ["-s", target.clone(), link.clone()] }
+    let is_made = std.sys.Process.run_status(command)?.status == std.sys.Exit.Code { code: 0 }
+    assert is_made || is_windows
+    is_made
+}
+
+test "drives outside the practice folder, links and repeats are refused" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let outside = std.test.TempDir.with_prefix("etch-outside")?
+        defer std.test.TempDir.close_quiet(move outside)
+        make_drives(dir.path(), [DRIVE_BYTES])?
+        make_drives(outside.path(), [DRIVE_BYTES])?
+        std.sys.Fs.write("${dir.path()}/image.img", pattern(MEBIBYTE))?
+        let _is_made = link_to("${outside.path()}/stick0.drive", "${dir.path()}/stick1.drive")?
+
+        let job = job_for(dir.path(), 1)?
+        let honest = job.targets[0].clone()
+        job.targets = [
+            etch.Target { path: "${outside.path()}/stick0.drive", ..honest.clone() }
+            etch.Target { path: "${dir.path()}/../${std.path.file_name_in(std.path.host_flavor(), outside.path())?}/stick0.drive", ..honest.clone() }
+            etch.Target { path: "${dir.path()}/stick1.drive", serial: "stick1.drive", size: DRIVE_BYTES }
+        ]
+        let (_, witnessed) = run_job(job, .None)?
+        assert outcome(witnessed) == (0, 3, false)
+        assert std.sys.Fs.read("${outside.path()}/stick0.drive")?.all { byte => byte == 0 }
+
+        job.targets = [honest.clone(), honest.clone()]
+        let (_, repeated) = run_job(job, .None)?
+        assert refusal_of(repeated).contains("picked twice")
+        job.targets = []
+        let (_, empty) = run_job(job, .None)?
+        assert refusal_of(empty).contains("No drive was picked")
+        job.targets = [etch.Target { path: "$i", ..honest.clone() } for i in 0..33]
+        let (_, crowded) = run_job(job, .None)?
+        assert refusal_of(crowded).contains("Too many drives")
+        assert outcome(crowded) == (0, 33, false)
+    }
+}
+
+test "the opened file itself must be the listed regular file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [MEBIBYTE])?
+        let _is_made = link_to("${dir.path()}/stick0.drive", "${dir.path()}/link.drive")?
+        let listed = drives.list_practice(dir.path())?
+        assert listed.len() == 1
+        assert opens(listed[0])
+        assert !opens(etch.Drive { size: 7, ..listed[0].clone() })
+        assert !opens(etch.Drive { path: "${dir.path()}/link.drive", ..listed[0].clone() })
+        assert !opens(etch.Drive { path: if std.os.target() is .Windows { "NUL" } else { "/dev/null" }, ..listed[0].clone() })
+    }
+}
+
+priv fn opens(drive: etch.Drive) -> bool needs { std.sys.Fs } {
+    match open_practice(drive) {
+        .Ok(handle) => {
+            let Handle { fd, .. } = move handle
+            std.sys.Fs.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+test "only a complete and bounded request line is accepted" {
+    provide { std.sys.Stdio.Capture } {
+        let heard = std.bytes.Bytes.new()
+        for bad in ["not json\n", "\n", "{\"image\":\n", "{\"image\":\"/a\"}", "\u{0}\n"] {
+            std.sys.Stdio.Capture.feed_text(bad)
+            assert (try read_job(mut heard)) == .Err(Refused { message: UNREADABLE_JOB })
+            heard.clear()
+        }
+        std.sys.Stdio.Capture.feed(Vec.filled<u8>(MAX_JOB_BYTES * 2, 'a'))
+        assert (try read_job(mut heard)).is_err()
+    }
+}
+
+test "text after the request is kept for the cancel check" {
+    provide { std.sys.Stdio.Capture } {
+        let job = etch.Job { image: "/a", targets: [], verify: true, eject: false, practice_dir: "", max_bytes_per_second: 0 }
+        std.sys.Stdio.Capture.feed_text("${std.json.encode(job)}\nnoise\ncancel\n")
+        let heard = std.bytes.Bytes.new()
+        assert read_job(mut heard)? == job
+        assert asks_to_cancel(mut heard)
+        heard.push_str("cance")
+        assert !asks_to_cancel(mut heard)
+        heard.push_str("l\n")
+        assert asks_to_cancel(mut heard)
+        heard.push_bytes(Vec.filled<u8>(9000, 'x'))
+        assert !asks_to_cancel(mut heard) && heard.is_empty()
+    }
+}
+
+test "the last sector is filled up but never past the end of the drive" {
+    let stick = etch.Drive {
+        path: "/dev/x", model: "", vendor: "", serial: "", transport: "usb", size: 8704
+        removable: true, read_only: false, system: false, practice: false, mounts: []
+    }
+    assert stored_len(stick, 0, 8192) == 8192
+    assert stored_len(stick, 0, 4097) == 8192
+    assert stored_len(stick, 8192, 1) == 512
+    assert stored_len(etch.Drive { practice: true, ..stick }, 0, 4097) == 4097
+}
+
+test "a short last chunk carries nothing over from the chunk before" {
+    let buffer = Buffer.new()
+    buffer.fill(0, Vec.filled<u8>(CHUNK_BYTES, 9))
+    buffer.fill(0, b"end")
+    buffer.pad(3)
+    assert buffer.view_to(3) == b"end"
+    assert buffer.view_to(SECTOR_BYTES)[3..].all { byte => byte == 0 }
+}
+
+test "the quickest transfer size is kept" {
+    let tuner = Tuner {}
+    for took in [40u64, 30, 10, 20, 41, 31, 11, 21] { tuner.learn(CHUNK_BYTES, took) }
+    assert tuner.stride() == 262_144
+    tuner.learn(CHUNK_BYTES, 1)
+    assert tuner.stride() == 262_144
+}
+
+test "cancelling before anything starts reports every drive as cancelled" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES, MEBIBYTE])?
+        std.sys.Fs.write("${dir.path()}/image.img", pattern(2 * MEBIBYTE))?
+        for image in ["image.img", "missing.img"] {
+            let job = etch.Job { image: "${dir.path()}/$image", ..job_for(dir.path(), 3)? }
+            let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+            let stop = Flag.new()
+            stop.raise()
+            let desk = Desk.new(events.sink(), move stop)
+            let is_success = run(job, desk)
+            desk.release()
+            let witnessed = Witnessed { events: std.sync.Channel.into_vec(move events), cancel_ns: 0 }
+            let (succeeded, _, cancelled) = outcome(witnessed)
+            assert !is_success && succeeded == 0 && cancelled
+            assert last_stage(witnessed, 0) is .Cancelled
+            assert last_stage(witnessed, 1) is .Cancelled
+            assert refusal_of(witnessed) == ""
+        }
+        assert std.sys.Fs.read("${dir.path()}/stick0.drive")?.all { byte => byte == 0 }
+    }
+}
+
+test "a late success does not undo a cancel" {
+    let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+    let desk = Desk.new(events.sink(), Flag.new())
+    desk.cancel_rest(2)
+    desk.settle(1, .Succeeded)
+    let tally = desk.count()
+    desk.release()
+    std.sync.Channel.release(move events)
+    assert tally.count(.Cancelled) == 2 && tally.count(.Succeeded) == 0
+}
+
+test "a stop while a verified drive is ejected does not call the job cancelled" {
+    let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+    let stop = Flag.new()
+    stop.raise()
+    let desk = Desk.new(events.sink(), move stop)
+    desk.settle(0, .Succeeded)
+    desk.cancel_rest(1)
+    provide { std.sys.Host } { desk.finish("", std.sys.Clock.now()) }
+    desk.release()
+    let witnessed = Witnessed { events: std.sync.Channel.into_vec(move events), cancel_ns: 0 }
+    assert outcome(witnessed) == (1, 0, false)
+}
+
+test "an image that is not the one that was picked is refused before any drive is touched" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES])?
+        let path = "${dir.path()}/image.img"
+        std.sys.Fs.write(path, pattern(MEBIBYTE))?
+        let picked = source.inspect(path)?
+        let job = etch.Job { image_size: picked.packed_size, image_modified_ns: picked.modified_ns, ..job_for(dir.path(), 1)? }
+        for stale in [etch.Job { image_size: 7, ..job.clone() }, etch.Job { image_modified_ns: 7, ..job.clone() }] {
+            let (_, witnessed) = run_job(stale, .None)?
+            assert refusal_of(witnessed) == IMAGE_CHANGED && outcome(witnessed) == (0, 1, false)
+        }
+        assert std.sys.Fs.read("${dir.path()}/stick0.drive")?.all { byte => byte == 0 }
+        let (is_success, _) = run_job(job, .None)?
+        assert is_success
+    }
+}
+
+priv layer RewritesImageOnFirstWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at == 0 {
+            let stick = std.sys.Fs.read_link("/proc/self/fd/${fd.borrow().raw_fd()}")?
+            let image = std.sys.Fs.open(stick.replace("stick0.drive", "image.img"), .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move image)
+            let _ = std.sys.Fs.write_at(image, 9 * MEBIBYTE, b"changed")?
+        }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+@target(os: "linux")
+test "an image that changes while it is written never ends in success" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES])?
+        let path = "${dir.path()}/image.img"
+        std.sys.Fs.write(path, pattern(10 * MEBIBYTE))?
+        let job = etch.Job { max_bytes_per_second: 20 * MEBIBYTE, ..job_for(dir.path(), 1)? }
+        provide { RewritesImageOnFirstWrite } {
+            let (is_success, witnessed) = run_job(job, .None)?
+            assert !is_success && outcome(witnessed) == (0, 1, false)
+            assert refusal_of(witnessed) == IMAGE_CHANGED
+        }
+    }
+}
+
+test "a checksum is checked against the file as downloaded" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
+        let image = pattern(2 * MEBIBYTE)
+        std.sys.Fs.write("${dir.path()}/image.img", image)?
+        let digest = std.enc.hex_str(std.crypto.sha256(image))
+        let long_digest = std.enc.hex_str(std.crypto.sha512(image))
+        for checksum in ["sha256:$digest", "sha512:$long_digest"] {
+            if std.os.target() is .Windows { continue }
+            let (is_success, _) = run_job(etch.Job { checksum: checksum.clone(), ..job_for(dir.path(), 2)? }, .None)?
+            assert is_success
+        }
+        let (_, wrong) = run_job(etch.Job { checksum: "sha256:${"0".repeat(64)}", ..job_for(dir.path(), 2)? }, .None)?
+        assert refusal_of(wrong) == (if std.os.target() is .Windows { NO_CHECKSUM_TOOL } else { WRONG_CHECKSUM }) && outcome(wrong) == (0, 2, false)
+        for checksum in ["md5:00", "sha256:", "sha512:$digest", digest] {
+            let (_, unusable) = run_job(etch.Job { checksum: checksum.clone(), ..job_for(dir.path(), 2)? }, .None)?
+            assert refusal_of(unusable) == BAD_CHECKSUM
+        }
+    }
+}
+
+test "stopping before the checksum is known never confirms the image" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES])?
+        std.sys.Fs.write("${dir.path()}/image.img", pattern(MEBIBYTE))?
+        let held = hold_image(etch.Job { checksum: "sha256:${"0".repeat(64)}", ..job_for(dir.path(), 1)? }, .None, { _ => .Ok(.None) })?
+        let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+        let stop = Flag.new()
+        stop.raise()
+        let desk = Desk.new(events.sink(), move stop)
+        let confirmed: Result<(), Refused> = try held.confirm(desk)
+        held.release()
+        desk.release()
+        std.sync.Channel.release(move events)
+        assert confirmed.is_err()
+    }
+}
+
+@target(os: "linux")
+test "a packed image that the xz and bzip2 tools unpack is read through the held file" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [DRIVE_BYTES])?
+        let image = pattern(MEBIBYTE)
+        std.sys.Fs.write("${dir.path()}/plain.img", image)?
+        for (tool, flags) in [("xz", "-0kT1"), ("bzip2", "-1k")] {
+            let command = std.sys.command(tool)
+            command.args = [flags.clone(), "${dir.path()}/plain.img"]
+            let _ = std.sys.Process.run(command)?
+        }
+        for packed in ["plain.img.xz", "plain.img.bz2"] {
+            let (is_success, _) = run_job(etch.Job { image: "${dir.path()}/$packed", ..job_for(dir.path(), 1)? }, .None)?
+            assert is_success && std.sys.Fs.read("${dir.path()}/stick0.drive")?[0..image.len()] == image[..]
+        }
+    }
+}
+
+@target(os: "linux")
+test "only a file held by BloodEtcher itself, with administrator rights, skips the question who can read it" {
+    provide { std.sys.Host } {
+        let own = std.sys.Fs.read("/proc/self/status")?
+        let parent = status_field(own, "PPid:") ?? ""
+        assert !parent.is_empty() && status_field(own, "Nothing:").is_none()
+        for path in ["/etc/hostname", "/proc/1/fd/3", "/proc/$parent/fd/0", "/proc/$parent/fd/../fd/0"] { assert !is_held_by_own_front(path) }
+    }
+}
+
+test "an option the writer does not carry out is refused, not ignored" {
+    let plain = etch.Job { image: "/a", targets: [], verify: true, eject: true, practice_dir: "", max_bytes_per_second: 0 }
+    for task in [etch.Task.Write, .Format, .Save] { check_options(etch.Job { task, ..plain.clone() })? }
+    check_options(etch.Job { task: .Format, layout: etch.Layout { file_system: .Ntfs, table: .Gpt, label: "x", branded: false, full_format: true, cluster_bytes: 4_096 }, ..plain.clone() })?
+    for task in [etch.Task.Write, .Format] { check_options(etch.Job { task, surface_passes: etch.MAX_SURFACE_PASSES, ..plain.clone() })? }
+    let odd = [
+        etch.Job { task: .Format, layout: etch.Layout { persistence_bytes: 1 }, ..plain.clone() }
+        etch.Job { task: .Save, surface_passes: 1, ..plain.clone() }
+        etch.Job { task: .Format, checksum: "sha256:0", ..plain.clone() }
+        etch.Job { task: .Save, layout: etch.Layout { label: "x" }, ..plain.clone() }
+        etch.Job { surface_passes: etch.MAX_SURFACE_PASSES + 1, ..plain.clone() }
+        etch.Job { task: .Format, setup: etch.SetupAnswers { account_name: "Sam", ..etch.SetupAnswers {} }, ..plain.clone() }
+        etch.Job { task: .Save, setup: etch.SetupAnswers { skips_extras: true, ..etch.SetupAnswers {} }, ..plain.clone() }
+        etch.Job { setup: etch.SetupAnswers { account_name: "Sam/", ..etch.SetupAnswers {} }, ..plain }
+    ]
+    for job in odd { assert (try check_options(job)).is_err() }
+}

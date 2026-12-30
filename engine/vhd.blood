@@ -1,0 +1,55 @@
+namespace engine
+
+priv const VHD_FOOTER: u64 = 512
+priv const LARGEST_VHD: u64 = 2040 * 1024 * MEBIBYTE
+priv const YEAR_2000: u64 = 946_684_800
+/// The creator name that Windows writes. Other programs take the size from the rounded geometry for names they do not know, which would cut off the end of the drive.
+priv const SIZE_IS_EXACT: [u8; 4] = b"win "
+priv const MOST_CYLINDERS: u64 = 65_535
+priv const TOO_LARGE_FOR_VHD: str = "VHD files hold at most 2 TB, and this drive is larger. End the name in .img or .img.zst instead."
+
+/// The last sector of a fixed VHD, as the Virtual Hard Disk Image Format Specification lays it out.
+priv fn vhd_footer(capacity: u64, unix_seconds: u64, id: [u8]) -> Vec<u8> {
+    let (cylinders, heads, sectors) = vhd_geometry(capacity / 512)
+    let footer = std.bytes.Bytes.from_vec(b"conectix")
+    footer.push_u32_be(2)
+    footer.push_u32_be(0x0001_0000)
+    footer.push_u64_be(std.u64.MAX)
+    footer.push_u32_be(unix_seconds.saturating_sub(YEAR_2000).to_u32())
+    footer.push_bytes(SIZE_IS_EXACT)
+    footer.push_u32_be(0x0001_0000)
+    footer.push_bytes(b"Wi2k")
+    footer.push_u64_be(capacity)
+    footer.push_u64_be(capacity)
+    footer.push_u16_be(cylinders.to_u16())
+    footer.push_byte(heads.to_u8())
+    footer.push_byte(sectors.to_u8())
+    footer.push_u32_be(2)
+    let sum: u32 = 0
+    for byte in footer.view_of() { sum += byte.to_u32() }
+    for byte in id[..16] { sum += byte.to_u32() }
+    footer.push_u32_be(std.u32.MAX - sum)
+    footer.push_bytes(id[..16])
+    footer.resize(VHD_FOOTER, 0)
+    footer.into_vec()
+}
+
+/// Cylinders, heads and sectors per track, worked out as the specification's appendix does.
+priv fn vhd_geometry(total: u64) -> (u64, u64, u64) {
+    let sectors = std.num.min(total, MOST_CYLINDERS * 16 * 255)
+    if sectors >= MOST_CYLINDERS * 16 * 63 { return (sectors / 255 / 16, 16, 255) }
+    let per_track: u64 = 17
+    let tracks = sectors / per_track
+    let heads = std.num.max((tracks + 1023) / 1024, 4)
+    if tracks >= heads * 1024 || heads > 16 {
+        per_track = 31
+        heads = 16
+        tracks = sectors / per_track
+    }
+    if tracks >= heads * 1024 {
+        per_track = 63
+        heads = 16
+        tracks = sectors / per_track
+    }
+    (tracks / heads, heads, per_track)
+}

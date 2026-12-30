@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+exec boat run --no-env --push . --timeout 1200 -- bash -lc \
+  'tools/setup-ubuntu && sudo -n apt-get install -y -qq parted dmsetup >/dev/null && tools/setup && tools/build && sudo -n python3 tools/block_devices.py dist/bin/bloodetcher'

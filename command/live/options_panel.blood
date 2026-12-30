@@ -1,0 +1,191 @@
+/// Every option on one screen, changed in place. The rules and words come from the settings the window uses too.
+namespace command
+
+priv struct OptionsPanel {
+    wishes: Wishes
+    subject: Subject
+    own: Region
+    at: u64 = 0
+    /// The values to pick from while one option is open, and the place in them.
+    values: Vec<Setting> = []
+    value_at: u64 = 0
+    typing: Option<Topic> = .None
+    typed: str = ""
+    message: str = ""
+    /// Whether the option at hand is explained, which the person asks for with "?".
+    is_explained: bool = false
+}
+
+priv fn topics_of(panel: OptionsPanel) -> Vec<Topic> { panel.subject.topics(panel.wishes) }
+
+priv fn apply(mut panel: OptionsPanel, setting: Setting) {
+    panel.message = why_not(setting, panel.wishes, panel.subject)
+    if !panel.message.is_empty() { return }
+    panel.wishes.set(setting)
+    panel.wishes = panel.wishes.only_for(panel.subject)
+    panel.values = []
+    panel.typing = .None
+    panel.at = std.num.min(panel.at, topics_of(panel).len().saturating_sub(1))
+}
+
+priv fn open_topic(mut panel: OptionsPanel) {
+    let topics = topics_of(panel)
+    if topics.is_empty() { return }
+    let topic = topics[panel.at]
+    let now = panel.wishes.get(topic)
+    if topic is .Name | .Account {
+        panel.typed = if now is .Name(name) | .Account(name) { name.clone() } else { "" }
+        panel.typing = .Some(topic)
+        return
+    }
+    let values = topic.values(panel.wishes, panel.subject)
+    if values.is_empty() {
+        apply(mut panel, flipped(panel.wishes, topic, panel.own))
+        return
+    }
+    panel.value_at = values.find_index({ value => value == now }) ?? 0
+    panel.values = values
+}
+
+/// The option the other way round, for the ones that are only on or off.
+pub fn flipped(wishes: Wishes, topic: Topic, own: Region) -> Setting {
+    match wishes.get(topic) {
+        .LongName(on) => .LongName(!on)
+        .FullFormat(on) => .FullFormat(!on)
+        .Requirements(on) => .Requirements(!on)
+        .OnlineAccount(on) => .OnlineAccount(!on)
+        .Data(on) => .Data(!on)
+        .Encryption(on) => .Encryption(!on)
+        .Extras(on) => .Extras(!on)
+        .ThisRegion(set) => .ThisRegion(if set.is_known() { Region {} } else { own.clone() })
+        other => other
+    }
+}
+
+priv fn moved(at: u64, count: u64, press: Press) -> u64 {
+    let last = count.saturating_sub(1)
+    match press {
+        .Up => at.saturating_sub(1)
+        .Down => std.num.min(at + 1, last)
+        .Home | .PageUp => 0
+        .End | .PageDown => last
+        _ => at
+    }
+}
+
+impl Panel for OptionsPanel {
+    fn press(mut panel: OptionsPanel, press: Press) -> Option<Move> {
+        if press is .Idle | .Backdrop { .. } { return .None }
+        panel.message = ""
+        let was_explained = panel.is_explained
+        panel.is_explained = false
+        if panel.typing is .Some(topic) {
+            match press {
+                .Escape => panel.typing = .None
+                .Enter => {
+                    let name: str = panel.typed.trim().clone()
+                    apply(mut panel, if topic is .Name { .Name(name) } else { .Account(name) })
+                }
+                _ => { let _changed = edit_text(mut panel.typed, press) }
+            }
+            return .None
+        }
+        if press == (Press.Char { c: 0x3f }) {
+            panel.is_explained = !was_explained
+            return .None
+        }
+        let is_pick = press is .Enter | .Right || press == (Press.Char { c: 0x20 })
+        if !panel.values.is_empty() {
+            panel.value_at = moved(panel.value_at, panel.values.len(), press)
+            if press is .Escape | .Left { panel.values = [] } else if is_pick {
+                let setting = panel.values[panel.value_at].clone()
+                apply(mut panel, setting)
+            }
+            return .None
+        }
+        panel.at = moved(panel.at, topics_of(panel).len(), press)
+        if is_pick { open_topic(mut panel) }
+        if press is .Escape | .Left || press == (Press.Char { c: 0x71 }) {
+            panel.message = panel.wishes.problem(panel.subject)
+            if panel.message.is_empty() { return .Some(.Next) }
+        }
+        .None
+    }
+
+    fn lines(panel: OptionsPanel, columns: u64, rows: u64, _look: Look) -> Vec<Line> {
+        let topics = topics_of(panel)
+        let topic = topics[panel.at]
+        let is_open = !panel.values.is_empty()
+        let title = if is_open || panel.typing.is_some() { topic.title() } else { "Options" }
+        let lines = panel_head(panel.subject.task, .Review, title, "", columns, rows)
+        let room_across = columns - 2 * margin_for(columns)
+        if panel.typing.is_some() {
+            for line in field_lines(panel.typed, "Leave empty for automatic", columns, rows >= 14) { lines.push(line.clone()) }
+        }
+        let foot: Vec<Line> = []
+        let hint = topic.hint(panel.subject.task)
+        let about: str = if panel.is_explained { hint.clone() } else if !panel.message.is_empty() { panel.message.clone() } else if is_open { why_not(panel.values[panel.value_at], panel.wishes, panel.subject) } else { "" }
+        let about_rows = wrap(tame(about), room_across)
+        about_rows.truncate(if rows >= 20 { 4 } else { 1 })
+        for text in about_rows {
+            let line = indented(columns)
+            line.add_foreign(text, room_across, if panel.is_explained { TEXT } else { CAUTION })
+            foot.push(line)
+        }
+        if rows >= 16 { foot.push(Line {}) }
+        let keys: Vec<Pair> = if panel.typing.is_some() {
+            [Pair { keys: "enter", what: "keep" }, Pair { keys: "esc", what: "cancel" }]
+        } else {
+            [Pair { keys: "enter", what: if is_open { "choose" } else { "change" } }, Pair { keys: "esc", what: if is_open { "cancel" } else { "done" } }]
+        }
+        if panel.typing.is_none() && !hint.is_empty() { keys.push(Pair { keys: "?", what: "explain" }) }
+        foot.push(keys_line(columns, keys))
+        let room = std.num.max(rows.saturating_sub(lines.len() + foot.len() + 1), 1)
+        if panel.typing.is_none() { if is_open { panel.add_values(mut lines, columns, room) } else { panel.add_topics(mut lines, topics, columns, room) } }
+        panel_page(move lines, foot, rows)
+    }
+}
+
+priv fn OptionsPanel.add_topics(panel: OptionsPanel, mut lines: Vec<Line>, topics: [Topic], columns: u64, room: u64) {
+    let changed = [setting.topic() for setting in panel.wishes.changed()]
+    let is_airy = topics.len() * 2 <= room
+    let first = if is_airy { 0 } else { first_shown(panel.at, topics.len(), room) }
+    let end = columns - margin_for(columns)
+    let title_cells = std.num.min(columns * 11 / 20, 44)
+    for i in first..std.num.min(first + room, topics.len()) {
+        let is_changed = changed.contains(topics[i])
+        let line = option_start(i == panel.at, columns)
+        line.add(if is_changed { "● " } else { "  " }, ACCENT)
+        line.add(clip(topics[i].title(), title_cells - line.width - 1), if i == panel.at { STRONG } else { TEXT })
+        line.to(title_cells)
+        let time: str = if topics[i] is .Test { test_time(panel.wishes, panel.subject) } else { "" }
+        let value = panel.wishes.get(topics[i]).choice(panel.wishes, panel.subject)
+        line.add_foreign(if time.is_empty() { value } else { "$value, $time" }, end - line.width - 1, if is_changed { STRONG } else { QUIET })
+        if i == panel.at { line.raise(end) }
+        lines.push(line)
+        if is_airy { lines.push(Line {}) }
+    }
+}
+
+priv fn OptionsPanel.add_values(panel: OptionsPanel, mut lines: Vec<Line>, columns: u64, room: u64) {
+    let first = first_shown(panel.value_at, panel.values.len(), room)
+    let end = columns - margin_for(columns)
+    for i in first..std.num.min(first + room, panel.values.len()) {
+        let value = panel.values[i]
+        let is_open = why_not(value, panel.wishes, panel.subject).is_empty()
+        let line = option_start(i == panel.value_at, columns)
+        let is_now = panel.wishes.get(value.topic()) == value
+        if !is_open { line.add("× ", QUIET) } else if is_now { line.add("● ", ACCENT) } else { line.add("○ ", QUIET) }
+        line.add_foreign(value.choice(panel.wishes, panel.subject), end - line.width - 1, if !is_open { QUIET } else if i == panel.value_at { STRONG } else { TEXT })
+        if i == panel.value_at { line.raise(end) }
+        lines.push(line)
+    }
+}
+
+priv fn option_start(is_current: bool, columns: u64) -> Line {
+    let line = Line {}
+    line.to(margin_for(columns) - 1)
+    line.add(if is_current { "┃" } else { " " }, ACCENT)
+    line.add(" ", TEXT)
+    line
+}

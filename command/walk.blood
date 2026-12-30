@@ -1,0 +1,184 @@
+/// Walks a person at a terminal through a task: image, drives, a last look, and one clear yes.
+namespace command
+
+priv const HASH_PICTURE_NS: u64 = 60_000_000
+
+/// Asks for whatever `request` leaves open. The answer carries the id of the plan the person agreed to.
+priv fn walk_through(mut screen: Screen, watcher: std.sys.SignalWatcher, request: Request) -> Request
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    let ready = request.clone()
+    let task = ready.task()
+    let image: Option<etch.Image> = .None
+    let steps = steps_of(task)
+    let has_operand = !ready.operand.is_empty()
+    let ticked: Vec<str> = []
+    let at: u64 = 0
+    while !(steps[at] is .Work) {
+        let answer: Move = match steps[at] {
+            .Image => {
+                image = choose_image(mut screen, watcher, mut ready, has_operand)?
+                if image.is_some() { offer_checksum(mut screen, watcher, mut ready)? } else { .Leave }
+            }
+            .Drives => choose_drives(mut screen, watcher, mut ready, image, mut ticked)?
+            .File => if has_operand { .Next } else { choose_file(mut screen, watcher, mut ready)? }
+            .Review | .Work => review(mut screen, watcher, mut ready, image)?
+        }
+        match answer {
+            .Leave => fail walked_away()
+            .Back => {
+                if at == 0 { fail walked_away() }
+                at -= 1
+                if steps[at] is .File && has_operand { at -= 1 }
+                if steps[at] is .Image && has_operand { fail walked_away() }
+            }
+            .Next | .Options | .Checksum => at += 1
+        }
+    }
+    ready
+}
+
+/// Shows the list until an image can be read, or only reads the one that was named. `.None` means the person left.
+priv fn choose_image(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: Request, is_named: bool) -> Option<etch.Image>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    if is_named { return .Some(read_image(request.operand)?) }
+    let panel = image_panel()
+    while true {
+        if !(run_panel(mut screen, watcher, mut panel, { mut p, is_due => if !is_due { offer_images(mut p) } })? is .Next) { return .None }
+        let read = try read_image(panel.chosen)
+        match read {
+            .Ok(image) => {
+                if request.operand != panel.chosen {
+                    request.checksum = .None
+                    request.checksum_file = .None
+                }
+                request.operand = panel.chosen.clone()
+                return .Some(image)
+            }
+            .Err(why) => panel.message = why.message
+        }
+    }
+    .None
+}
+
+priv fn offer_checksum(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: Request) -> Move
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    if request.checksum.is_none() && request.checksum_file.is_none() {
+        let .Some(path) = checksum_beside(request.operand) else { return .Next }
+        let panel = OfferPanel { file: base_name(path) }
+        let answer = run_panel(mut screen, watcher, mut panel, { mut _p, _ => () })?
+        if !(answer is .Checksum) { return answer }
+        request.checksum_file = .Some(path)
+    }
+    compare(mut screen, watcher, request)?
+    .Next
+}
+
+/// Reads the image to the end and refuses it when it does not match the checksum the request names.
+priv fn compare(mut screen: Screen, watcher: std.sys.SignalWatcher, request: Request)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    let image = read_image(request.operand)?
+    let .Some(known) = wanted_checksum(request, image)? else { return }
+    let drawn_ns: Option<u64> = .None
+    let is_unwanted = false
+    let matched = check_image_with(image.path, known) { at, size =>
+        let now_ns = std.sys.Clock.now()
+        if has_waited(drawn_ns, now_ns, HASH_PICTURE_NS) {
+            drawn_ns = .Some(now_ns)
+            screen.measure()
+            screen.show(hashing_lines(image.name, at, size, screen.columns, screen.rows, screen.look))
+            for press in screen.presses(0) { if press is .Interrupt { is_unwanted = true } }
+        }
+        if is_asked_to_stop(watcher) { is_unwanted = true }
+        !is_unwanted
+    }
+    if is_unwanted { fail walked_away() }
+    if matched is .Err(why) { fail why.clone() }
+}
+
+priv fn choose_drives(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: Request, image: Option<etch.Image>, mut ticked: Vec<str>) -> Move
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    let task = request.task()
+    let practice = request.practice.clone()
+    let panel = DrivesPanel { task, image: image.clone(), rows: drive_rows(task, image, practice)?, ticked: ticked.clone() }
+    renew(mut panel, drive_rows(task, image, practice)?)
+    let answer = run_panel(mut screen, watcher, mut panel, { mut p, is_due =>
+        if is_due && (try drive_rows(task, image, practice)) is .Ok(rows) { renew(mut p, rows.clone()) }
+    })?
+    ticked = panel.ticked.clone()
+    request.to = picked(panel)
+    answer
+}
+
+priv fn choose_file(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: Request) -> Move
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    let panel = EntryPanel {
+        task: .Save, step: .File, title: "Name the new file", hint: if std.os.target() is .Windows { r#"Such as stick.img or ~\Backups\stick.img"# } else { "Such as stick.img or ~/Backups/stick.img" }, typed: request.operand.clone()
+        help: "It gets as large as the drive."
+    }
+    while true {
+        let answer = run_panel(mut screen, watcher, mut panel, { mut _p, _ => () })?
+        if !(answer is .Next) { return answer }
+        match new_path(typed_path(panel.typed)) {
+            .Ok(path) => {
+                request.operand = path
+                return .Next
+            }
+            .Err(problem) => panel.message = problem
+        }
+    }
+    .Leave
+}
+
+priv fn review(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: Request, image: Option<etch.Image>) -> Move
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    let is_named = request.allow_unusual
+    while true {
+        let plan = make_plan(request)?
+        let subject = Subject.about(plan.task, image, plan.drives)
+        let panel = review_panel(plan, is_named, !subject.topics(request.wishes).is_empty())
+        let answer = run_panel(mut screen, watcher, mut panel, { mut _p, _ => () })?
+        is_named = is_named || panel.unnamed.is_empty()
+        match answer {
+            .Next => {
+                request.allow_unusual = true
+                request.plan = .Some(plan.id.clone())
+                return .Next
+            }
+            .Options => {
+                let options = OptionsPanel { wishes: request.wishes.clone(), subject, own: this_region() }
+                let _done = run_panel(mut screen, watcher, mut options, { mut _p, _ => () })?
+                request.wishes = options.wishes.clone()
+            }
+            .Checksum => ask_checksum(mut screen, watcher, mut request)?
+            .Back | .Leave => return answer
+        }
+    }
+    .Leave
+}
+
+priv fn ask_checksum(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: Request)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    let panel = EntryPanel {
+        task: .Write, step: .Review, title: "Paste the checksum", hint: "SHA-256 or SHA-512"
+        help: "The page you downloaded the image from usually shows it. The image is compared before anything is erased."
+    }
+    while run_panel(mut screen, watcher, mut panel, { mut _p, _ => () })? is .Next {
+        let typed: str = panel.typed.trim().clone()
+        if parse_checksum(typed).is_none() {
+            panel.message = "This is not a SHA-256 or SHA-512 checksum. They have 64 or 128 characters, 0 to 9 and a to f."
+            continue
+        }
+        request.checksum = .Some(typed)
+        request.checksum_file = .None
+        compare(mut screen, watcher, request)?
+        return
+    }
+}

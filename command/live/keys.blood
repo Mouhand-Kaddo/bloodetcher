@@ -1,0 +1,210 @@
+/// Turns the bytes a terminal sends into key presses, pastes and answers.
+namespace command
+
+priv const ESCAPE: u8 = 27
+priv const PASTE_START: str = "\u{1b}[200~"
+priv const PASTE_END: str = "\u{1b}[201~"
+priv const LONGEST_PASTE: u64 = 65_536
+priv const LIGHT_FROM: u64 = 128
+
+@derive(Eq, Show)
+priv enum Press {
+    Char { c: u32 }
+    Enter
+    Escape
+    Up
+    Down
+    Left
+    Right
+    PageUp
+    PageDown
+    Home
+    End
+    Tab
+    Backspace
+    ClearWord
+    ClearLine
+    Refresh
+    Interrupt
+    Paste { text: str }
+    /// The terminal said how bright its background is.
+    Backdrop { is_light: bool }
+    /// Nobody pressed anything for a moment.
+    Idle
+    Other
+}
+
+/// What the terminal sent and nobody has taken yet.
+pub struct Unread {
+    bytes: std.bytes.Bytes
+    /// A paste grew too long. Everything up to its end marker is thrown away.
+    is_dropping: bool = false
+}
+
+/// Whether a paste has begun and its end has not come yet. Until then nothing is a key, however long it takes.
+pub fn Unread.is_pasting(unread: Unread) -> bool {
+    if unread.is_dropping { return true }
+    let bytes = unread.bytes.view_of()
+    let shared = std.num.min(bytes.len(), PASTE_START.len())
+    shared >= 2 && bytes[0..shared] == std.bytes.of_str(PASTE_START)[0..shared]
+}
+
+/// Forgets the keys pressed so far, but not that a paste is still coming in.
+pub fn Unread.forget(mut unread: Unread) {
+    let _forgotten = take_presses(mut unread, false)
+    if !unread.is_pasting() { unread.bytes.clear() }
+}
+
+/// Takes the complete presses out of `unread`. `is_settled` says that nothing more is on its way,
+/// so a lone escape is the key and not the start of something longer.
+priv fn take_presses(mut unread: Unread, is_settled: bool) -> Vec<Press> {
+    let presses: Vec<Press> = []
+    while unread.is_dropping || unread.bytes.len() > 0 {
+        if unread.is_dropping {
+            let .Some(at) = find_bytes(unread.bytes.view_of(), 0, PASTE_END) else {
+                unread.bytes.consume(unread.bytes.len().saturating_sub(PASTE_END.len() - 1))
+                break
+            }
+            unread.bytes.consume(at + PASTE_END.len())
+            unread.is_dropping = false
+            presses.push(.Other)
+            continue
+        }
+        let (press, used) = next_press(unread.bytes.view_of())
+        if used == 0 {
+            if unread.is_pasting() {
+                if unread.bytes.len() <= LONGEST_PASTE { break }
+                unread.is_dropping = true
+                continue
+            }
+            if !is_settled { break }
+            if unread.bytes.view_of()[0] == ESCAPE && unread.bytes.len() == 1 { presses.push(.Escape) } else { presses.push(.Other) }
+            unread.bytes.clear()
+            break
+        }
+        unread.bytes.consume(used)
+        presses.push(press)
+    }
+    presses
+}
+
+/// The first press in `bytes` and its length, or a length of 0 when its end is still missing.
+priv fn next_press(bytes: [u8]) -> (Press, u64) {
+    let first = bytes[0]
+    if first != ESCAPE { return typed_press(bytes) }
+    if bytes.len() == 1 { return (.Other, 0) }
+    match bytes[1] {
+        '[' => {
+            if starts_with(bytes, PASTE_START) { return pasted(bytes) }
+            let end: u64 = 2
+            while end < bytes.len() && bytes[end] >= 0x20 && bytes[end] < 0x40 { end += 1 }
+            if end == bytes.len() { return if end > 64 { (.Other, end) } else { (.Other, 0) } }
+            if bytes[end] < 0x20 || bytes[end] > 0x7e { return (.Other, end) }
+            (sequence_press(bytes[2..end], bytes[end]), end + 1)
+        }
+        'O' => if bytes.len() < 3 { (.Other, 0) } else { (sequence_press([], bytes[2]), 3) }
+        ']' => answer_press(bytes)
+        ESCAPE => (.Escape, 1)
+        _ => (.Other, 2)
+    }
+}
+
+priv fn starts_with(bytes: [u8], lead: str) -> bool {
+    bytes.len() >= lead.len() && bytes[0..lead.len()] == std.bytes.of_str(lead).view_of()
+}
+
+priv fn typed_press(bytes: [u8]) -> (Press, u64) {
+    let first = bytes[0]
+    if first >= 0x80 {
+        let length: u64 = if first >= 0xf0 { 4 } else if first >= 0xe0 { 3 } else { 2 }
+        if bytes.len() < length { return (.Other, 0) }
+        let text = std.text.from_utf8_slice(bytes[0..length]) ?? ""
+        if text.is_empty() { return (.Other, 1) }
+        return (.Char { c: std.text.decode_char(text, 0).c }, length)
+    }
+    let press: Press = match first {
+        3 | 4 => .Interrupt
+        8 | 0x7f => .Backspace
+        9 => .Tab
+        '\r' | '\n' => .Enter
+        18 => .Refresh
+        21 => .ClearLine
+        23 => .ClearWord
+        _ => if first < 0x20 { .Other } else { .Char { c: first.to_u32() } }
+    }
+    (press, 1)
+}
+
+priv fn sequence_press(details: [u8], last: u8) -> Press {
+    match last {
+        'A' => .Up
+        'B' => .Down
+        'C' => .Right
+        'D' => .Left
+        'H' => .Home
+        'F' => .End
+        '~' => {
+            let number = std.text.from_utf8_slice(details) ?? ""
+            match number {
+                "5" => .PageUp
+                "6" => .PageDown
+                "1" | "7" => .Home
+                "4" | "8" => .End
+                _ => .Other
+            }
+        }
+        _ => .Other
+    }
+}
+
+priv fn pasted(bytes: [u8]) -> (Press, u64) {
+    let text_starts = PASTE_START.len()
+    let end = find_bytes(bytes, text_starts, PASTE_END)
+    if end is .Some(at) {
+        let text = std.text.from_utf8_slice(bytes[text_starts..at]) ?? ""
+        return (.Paste { text }, at + PASTE_END.len())
+    }
+    (.Other, 0)
+}
+
+priv fn find_bytes(bytes: [u8], from: u64, wanted: str) -> Option<u64> {
+    let lead = std.bytes.of_str(wanted)
+    let at = from
+    while at + lead.len() <= bytes.len() {
+        if bytes[at..at + lead.len()] == lead.view_of() { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// Reads an answer such as `ESC ] 11 ; rgb:1414/1111/0f0f ESC \`.
+priv fn answer_press(bytes: [u8]) -> (Press, u64) {
+    let end: u64 = 2
+    while end < bytes.len() && bytes[end] != 7 && bytes[end] != ESCAPE { end += 1 }
+    if end == bytes.len() || (bytes[end] == ESCAPE && end + 1 == bytes.len()) { return if end > 256 { (.Other, end) } else { (.Other, 0) } }
+    let used: u64 = if bytes[end] == ESCAPE { end + 2 } else { end + 1 }
+    let text = std.text.from_utf8_slice(bytes[2..end]) ?? ""
+    if brightness_in(text) is .Some(bright) { return (.Backdrop { is_light: bright >= LIGHT_FROM }, used) }
+    (.Other, used)
+}
+
+priv fn brightness_in(answer: str) -> Option<u64> {
+    if !answer.starts_with("11;rgb:") { return .None }
+    let parts = answer[7..answer.len()].clone().split("/")
+    if parts.len() != 3 { return .None }
+    let total: u64 = 0
+    for part in parts {
+        if part.len() < 2 { return .None }
+        let high = hex_value(part.byte(0)) ?? (return .None)
+        let low = hex_value(part.byte(1)) ?? (return .None)
+        total += high * 16 + low
+    }
+    .Some(total / 3)
+}
+
+priv fn hex_value(digit: u8) -> Option<u64> {
+    if digit >= '0' && digit <= '9' { return .Some((digit - '0').to_u64()) }
+    if digit >= 'a' && digit <= 'f' { return .Some((digit - 'a').to_u64() + 10) }
+    if digit >= 'A' && digit <= 'F' { return .Some((digit - 'A').to_u64() + 10) }
+    .None
+}

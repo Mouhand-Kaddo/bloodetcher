@@ -1,0 +1,134 @@
+namespace drives
+
+priv const LAPTOP: str = r#"{"blockdevices": [
+  {"path":"/dev/zram0","size":16416505856,"type":"disk","tran":null,"rm":false,"ro":false,"hotplug":false,"model":null,"vendor":null,"serial":null,"mountpoints":["[SWAP]"],"fstype":"swap","uuid":"z"},
+  {"path":"/dev/loop0","size":4096,"type":"loop","tran":null,"rm":false,"ro":true,"hotplug":false,"model":null,"vendor":null,"serial":null,"mountpoints":["/snap/x"],"fstype":"squashfs","uuid":null},
+  {"path":"/dev/sr0","size":1073741312,"type":"rom","tran":"sata","rm":true,"ro":false,"hotplug":true,"model":"DVD","vendor":"HL","serial":"D","mountpoints":[null],"fstype":null,"uuid":null},
+  {"path":"/dev/nvme0n1","size":512110190592,"type":"disk","tran":"nvme","rm":false,"ro":false,"hotplug":false,"model":"TEAM TM8FP6512G","vendor":null,"serial":"NV1","mountpoints":[],"fstype":null,"uuid":null,"future":{"a":[1]},"children":[
+    {"path":"/dev/nvme0n1p1","size":2147483648,"type":"part","tran":"nvme","rm":false,"ro":false,"hotplug":false,"model":null,"vendor":null,"serial":null,"mountpoints":["/boot"],"fstype":"vfat","uuid":"b"},
+    {"path":"/dev/nvme0n1p2","size":509960257536,"type":"part","tran":"nvme","rm":false,"ro":false,"hotplug":false,"model":null,"vendor":null,"serial":null,"mountpoints":[null],"fstype":"crypto_LUKS","uuid":"c","children":[
+      {"path":"/dev/mapper/root","size":509943480320,"type":"crypt","tran":null,"rm":false,"ro":false,"hotplug":false,"model":null,"vendor":null,"serial":null,"mountpoints":["/home","/var/log","/"],"fstype":"btrfs","uuid":"d"}]}]},
+  {"path":"/dev/sda","size":30752636928,"type":"disk","tran":"usb","rm":true,"ro":false,"hotplug":true,"model":"Ultra Fit","vendor":"SanDisk ","serial":"4C53","mountpoints":[null],"fstype":null,"uuid":null,"children":[
+    {"path":"/dev/sda1","size":1000,"type":"part","mountpoints":["/run/media/me/ARCH"],"fstype":"iso9660"},
+    {"path":"/dev/sda2","size":1000,"type":"part","mountpoints":[null,"/run/media/me/EFI"],"fstype":"vfat"}]},
+  {"path":"/dev/mmcblk1","size":31914983424,"type":"disk","tran":null,"rm":false,"ro":false,"hotplug":true,"model":null,"vendor":null,"serial":"0x1234","mountpoints":[null],"fstype":null,"uuid":null},
+  {"path":"/dev/sdb","size":0,"type":"disk","tran":"usb","rm":true,"ro":false,"hotplug":true,"model":"Card Reader","vendor":"Generic","serial":"R","mountpoints":[null],"fstype":null,"uuid":null},
+  {"path":"/dev/nbd0","size":0,"type":"disk","tran":null,"rm":false,"ro":false,"hotplug":false,"model":null,"vendor":null,"serial":null,"mountpoints":[null],"fstype":null,"uuid":null}
+]}"#
+
+priv fn only(devices: str) -> etch.Drive fails { Unavailable, std.NotFound } {
+    let found = parse_lsblk("{\"blockdevices\":[$devices]}")?
+    if found.len() != 1 { fail std.NotFound {} }
+    found[0].clone()
+}
+
+priv fn disk_with(children: str) -> str {
+    "{\"path\":\"/dev/sdq\",\"size\":9,\"type\":\"disk\",\"tran\":\"usb\",\"children\":[$children]}"
+}
+
+priv fn part_at(mount: str) -> str {
+    "{\"path\":\"/dev/sdq1\",\"type\":\"part\",\"mountpoints\":[\"$mount\"]}"
+}
+
+test "a laptop lists its whole disks and only its own disk is the system" {
+    let found = parse_lsblk(LAPTOP)?
+    assert [drive.path.clone() for drive in found] == ["/dev/nvme0n1", "/dev/sda", "/dev/mmcblk1", "/dev/sdb"]
+    assert [drive.system for drive in found] == [true, false, false, false]
+    assert [drive.removable for drive in found] == [false, true, true, true]
+    assert found[0].mounts == ["/boot", "/home", "/var/log", "/"]
+    assert found[1].mounts == ["/run/media/me/ARCH", "/run/media/me/EFI"]
+    assert found[1].vendor == "SanDisk"
+    assert found[2].transport == "mmc"
+    assert found[2].serial == "0x1234"
+    assert concerns(found[3], .None) == [.NoMedia]
+}
+
+test "an internal disk on a hot-plug port is not removable" {
+    let windows = "{\"path\":\"/dev/sdb\",\"size\":120034123776,\"type\":\"disk\",\"tran\":\"BUS\",\"rm\":true,\"hotplug\":true,\"model\":\"SSD\",\"serial\":\"W\",\"disk-seq\":9,\"mountpoints\":[null],\"children\":[{\"path\":\"/dev/sdb1\",\"type\":\"part\",\"fstype\":\"ntfs\",\"mountpoints\":[null]}]}"
+    for bus in ["sata", "ata", "nvme", "sas"] {
+        let drive = only(windows.replace("BUS", bus))?
+        assert !drive.removable && !drive.system && drive.sequence == 9
+        assert concerns(drive, .None) == [.NotRemovable]
+    }
+    for bus in ["usb", "mmc", ""] { assert only(windows.replace("BUS", bus))?.removable }
+}
+
+test "a usb disk that hosts the running system is the system" {
+    assert only(disk_with(part_at("/")))?.system
+    assert only(disk_with(part_at("/")))?.removable
+}
+
+test "only the usual places for removable drives are safe mounts" {
+    for mount in ["/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/home", "/home/me/usb", "/srv", "/mediafiles", "/mnt2", "/run/mediax", "/run/archiso/bootmnt", "[SWAP]"] {
+        assert only(disk_with(part_at(mount)))?.system
+    }
+    for mount in ["/mnt", "/mnt/a", "/media/me/A", "/run/media/me/A B"] {
+        assert !only(disk_with(part_at(mount)))?.system
+    }
+}
+
+test "swap marks the system without being listed as a folder" {
+    assert only(disk_with(part_at("[SWAP]")))?.mounts.is_empty()
+}
+
+test "a system deep inside encryption, raid and lvm is found" {
+    let volume = "{\"path\":\"/dev/mapper/vg-root\",\"type\":\"lvm\",\"mountpoints\":[null,\"/\"]}"
+    let raid = "{\"path\":\"/dev/md0\",\"type\":\"raid1\",\"children\":[{\"path\":\"/dev/mapper/c\",\"type\":\"crypt\",\"children\":[$volume]}]}"
+    let first = disk_with(raid)
+    let second = first.replace("sdq", "sdr")
+    let found = parse_lsblk("{\"blockdevices\":[$first,$second]}")?
+    assert [drive.system for drive in found] == [true, true]
+}
+
+test "every member of a btrfs volume shares its mounts" {
+    let first = "{\"path\":\"/dev/sdx\",\"size\":9,\"type\":\"disk\",\"fstype\":\"btrfs\",\"uuid\":\"u\",\"mountpoints\":[\"/\"]}"
+    let second = "{\"path\":\"/dev/sdy\",\"size\":9,\"type\":\"disk\",\"fstype\":\"btrfs\",\"uuid\":\"u\",\"mountpoints\":[null]}"
+    let other = "{\"path\":\"/dev/sdz\",\"size\":9,\"type\":\"disk\",\"fstype\":\"btrfs\",\"uuid\":\"v\",\"mountpoints\":[null]}"
+    let found = parse_lsblk("{\"blockdevices\":[$other,$second,$first]}") ?? []
+    assert [drive.system for drive in found if drive.size > 0] == [false, true, true]
+}
+
+test "a zfs member is refused because its mounts are not listed" {
+    assert only(disk_with("{\"path\":\"/dev/sdq1\",\"type\":\"part\",\"fstype\":\"zfs_member\"}"))?.system
+}
+
+test "soldered storage is not removable and its boot areas are hidden" {
+    let disk = "{\"path\":\"/dev/mmcblk0\",\"size\":9,\"type\":\"disk\",\"hotplug\":true}"
+    let boot = "{\"path\":\"/dev/mmcblk0boot0\",\"size\":9,\"type\":\"disk\"}"
+    let rpmb = "{\"path\":\"/dev/mmcblk0rpmb\",\"size\":9,\"type\":\"disk\"}"
+    assert !only("$disk,$boot,$rpmb")?.removable
+    assert only(disk)?.removable
+}
+
+test "a listing that lost its nesting is refused" {
+    let flat = "{\"path\":\"/dev/sdq\",\"size\":9,\"type\":\"disk\"},${part_at("/")}"
+    assert (try parse_lsblk("{\"blockdevices\":[$flat]}")).is_err()
+}
+
+test "text that is not a listing is refused" {
+    for text in ["", "{}", "[]", "lsblk: unknown column", "{\"blockdevices\":[{\"size\":-1}]}"] {
+        assert (try parse_lsblk(text)).is_err()
+    }
+}
+
+test "a disk with nothing but nulls is skipped" {
+    assert parse_lsblk("{\"blockdevices\":[{\"path\":null,\"size\":null,\"type\":null,\"mountpoints\":null,\"children\":null}]}")?.is_empty()
+}
+
+test "hostile names lose their disguise and keep their letters" {
+    let long = std.text.repeat("A", 5000)
+    assert readable(long) == long
+    assert readable(" a\n\t\u{0}\u{7f}\u{9b}b ") == "ab"
+    assert readable("\u{202e}gpj\u{2066}.\u{200f}exe\u{200b}\u{feff}") == "gpj.exe"
+    assert readable("\"<b>'عربي' 🚀") == "\"<b>'عربي' 🚀"
+    let named = "{\"path\":\"/dev/sdq\",\"size\":9,\"type\":\"disk\",\"model\":\"\\u202eko\\\"\\u001b[2J\",\"vendor\":\"\\u2067x\"}"
+    let drive = only(named)?
+    assert drive.model == "ko\"[2J"
+    assert drive.vendor == "x"
+}
+
+test "a drive lists the names of its file systems, or their kinds" {
+    let text = r#"{"blockdevices":[{"path":"/dev/sdb","size":8000000,"type":"disk","tran":"usb","rm":true,"ro":false,"hotplug":true,"model":"Stick","mountpoints":[null],
+        "children":[{"path":"/dev/sdb1","type":"part","fstype":"vfat","label":"HOLIDAY\u001b[2J"},{"path":"/dev/sdb2","type":"part","fstype":"ext4","label":null},{"path":"/dev/sdb3","type":"part"}]}]}"#
+    assert parse_lsblk(text)?[0].volumes == ["HOLIDAY[2J", "ext4"]
+}

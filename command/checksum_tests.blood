@@ -1,0 +1,50 @@
+namespace command
+
+priv const DIGITS_SHA256: str = "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
+priv const DIGITS_SHA512: str = "bb96c2fc40d2d54617d6f276febe571f623a8dadf0b734855299b0e107fda32cf6b69f2da32b36445d73690b93cbd0f7bfc20e0f7f28553d2a4428f23b716e90"
+
+priv fn zeros(count: u64) -> str {
+    let text = ""
+    for _ in 0..count { text.push("0") }
+    text
+}
+
+priv fn code_of(text: str, name: str) -> str {
+    try { find_checksum(text, name)?.hex } catch { why => why.code.clone() }
+}
+
+test "a checksum is told apart by its length or its prefix" {
+    assert parse_checksum(DIGITS_SHA256) == .Some(Checksum { algorithm: .Sha256, hex: DIGITS_SHA256.clone() })
+    assert parse_checksum("SHA256:${std.text.ascii_upper_str(DIGITS_SHA256)}") == parse_checksum(DIGITS_SHA256)
+    assert parse_checksum("sha512:$DIGITS_SHA512") == .Some(Checksum { algorithm: .Sha512, hex: DIGITS_SHA512.clone() })
+    for wrong in ["", "sha256:", "sha512:$DIGITS_SHA256", "sha256:sha256:$DIGITS_SHA256", "md5:$DIGITS_SHA256", zeros(63), zeros(65), "${zeros(63)}g", "é", "${zeros(32)} ${zeros(31)}"] {
+        assert parse_checksum(wrong).is_none()
+    }
+}
+
+test "checksum files are matched by file name" {
+    let sums = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n${zeros(64)}  other.iso\r\n$DIGITS_SHA256 *./sub/os.img\r\n"
+    assert code_of(sums, "os.img") == DIGITS_SHA256 && code_of(sums, "other.iso") == zeros(64)
+    assert code_of(sums, "s.img") == "checksum_unreadable"
+    assert code_of("SHA256 (my os (1).img) = $DIGITS_SHA256\n", "my os (1).img") == DIGITS_SHA256
+    assert code_of("$DIGITS_SHA256\n", "anything.iso") == DIGITS_SHA256
+    assert code_of("$DIGITS_SHA256\n${zeros(64)}\n", "anything.iso") == "checksum_unreadable"
+    assert code_of("$DIGITS_SHA256  a.iso\n${zeros(64)}  b/a.iso\n", "a.iso") == "checksum_unreadable"
+    assert code_of("", "a.iso") == "checksum_unreadable" && code_of("\u{0}\u{1b}(((\n", "a.iso") == "checksum_unreadable"
+}
+
+test "inspect lists every checksum and still compares the one it was given" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { chunks: [] }
+        let shown = play(["inspect", "IMAGE", "--checksums"], script, false)?
+        assert shown.exit == EXIT_OK
+        for line in ["MD5      781e5e245d69b566979b86e28d23f2c7\n", "SHA-1    87acec17cd9dcd20a716cc2cf67417b71c8a7016\n", "SHA-256  $DIGITS_SHA256\n", "SHA-512  $DIGITS_SHA512\n"] {
+            assert shown.out.contains(line)
+        }
+        let json = play(["inspect", "IMAGE", "--checksums", "--json", "--checksum", DIGITS_SHA512], script, false)?
+        assert json.exit == EXIT_OK && json.out.contains("\"checksums\":{\"md5\":\"781e5e245d69b566979b86e28d23f2c7\"") && json.out.contains("\"matches\":true")
+        assert !play(["inspect", "IMAGE", "--json"], script, false)?.out.contains("\"checksums\"")
+        assert play(["inspect", "IMAGE", "--checksums", "--checksum", zeros(64)], script, false)?.exit == EXIT_UNSAFE
+        assert play(["plan", "IMAGE", "--checksums"], script, false)?.exit == EXIT_USAGE
+    }
+}

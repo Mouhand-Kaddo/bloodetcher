@@ -1,0 +1,58 @@
+/// The keyboard and screen of a person at a terminal.
+namespace command
+
+priv const DEFAULT_COLUMNS: u64 = 80
+priv const DEFAULT_ROWS: u64 = 24
+priv const NARROWEST: u64 = 40
+priv const SHORTEST: u64 = 4
+
+/// The terminal is a service so that tests can type on it.
+priv service Terminal {
+    /// Columns and rows of the window.
+    fn size() -> (u64, u64)
+    /// Switches to reading single keys, and answers how to switch back.
+    fn enter_keys() -> std.sys.TtyMode fails { std.sys.IoError }
+    fn leave_keys(mode: std.sys.TtyMode)
+    /// Adds pressed keys to `into`. Answers how many bytes came, 0 at the end of input, or `.None` when nobody typed.
+    fn read_keys(mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64> fails { std.sys.IoError }
+}
+
+priv layer LiveTerminal: Terminal needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll, win.Win32 } {
+    fn size() -> (u64, u64) {
+        let screen = std.os.from_raw(1)
+        let size: Option<std.sys.Winsize> = (try std.sys.Tty.winsize(screen)).ok()
+        let _still_open = std.os.into_raw(move screen)
+        let (columns, rows): (u64, u64) = if size is .Some(found) { (found.cols.to_u64(), found.rows.to_u64()) } else { (0, 0) }
+        let wide: u64 = if columns == 0 { DEFAULT_COLUMNS } else { std.num.max(columns, NARROWEST) }
+        let high: u64 = if rows == 0 { DEFAULT_ROWS } else { std.num.max(rows, SHORTEST) }
+        (wide, high)
+    }
+    fn enter_keys() -> std.sys.TtyMode fails { std.sys.IoError } {
+        let keyboard = std.os.from_raw(0)
+        let entered = try std.sys.Tty.raw_mode(keyboard)
+        let _still_open = std.os.into_raw(move keyboard)
+        entered?
+    }
+    fn leave_keys(mode: std.sys.TtyMode) {
+        let keyboard = std.os.from_raw(0)
+        let _hung_up = try std.sys.Tty.restore(keyboard, mode)
+        let _still_open = std.os.into_raw(move keyboard)
+    }
+    fn read_keys(mut into: std.bytes.Bytes, wait_ns: u64) -> Option<u64> fails { std.sys.IoError } {
+        if !is_key_waiting(wait_ns)? { return .None }
+        .Some(std.sys.Stdio.read_in(mut into)?)
+    }
+}
+
+priv fn is_key_waiting(wait_ns: u64) -> bool needs { std.sys.Poll, win.Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return win.is_input_ready(wait_ns) }
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register(mut poller, 0, std.sys.WAKE_TOKEN, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poller, mut ready, .Some(wait_ns))? > 0
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    let _already_closed = try std.sys.Poll.close(mut poller)
+}

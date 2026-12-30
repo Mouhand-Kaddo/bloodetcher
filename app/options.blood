@@ -1,0 +1,233 @@
+/// The wide half of the window when it shows options or checksums instead of drives.
+namespace app
+
+priv const CARD_PAD: f32 = 14.0
+priv const TICK_PAD: f32 = 6.0
+priv const WIDEST: f32 = 760.0
+priv const LABEL_W: f32 = 178.0
+priv const NARROW_LABEL_W: f32 = 150.0
+priv const TWO_COLUMNS_FROM: f32 = 520.0
+priv const ROW_H: f32 = 32.0
+
+/// What every option row needs to know.
+priv struct Sheet { wishes: command.Wishes, subject: command.Subject, inner: f32, shown: str }
+
+/// The heading of the wide half, with a way back to the drives.
+priv fn side_head(mut v: ui.View<Msg>, title: str, pad: f32, can_reset: bool) {
+    let p = palette()
+    v.row("head", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 8.0, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        words(mut v, "title", title, LEAD, p.text)
+        v.describe_heading()
+        v.space()
+        if can_reset { button(mut v, "reset", "Reset", ButtonSpec { push: .Quiet, h: 32.0 }, .ResetOptions) }
+        button(mut v, "done", "Done", ButtonSpec { h: 32.0 }, .Show(.Drives))
+    }
+}
+
+priv fn is_setup(topic: command.Topic) -> bool {
+    topic is .Requirements | .OnlineAccount | .Account | .ThisRegion | .Data | .Encryption | .Extras
+}
+
+priv fn options_side(s: State, pad: f32, room: f32, is_covering: bool, mut v: ui.View<Msg>) {
+    let wishes = s.wishes()
+    let subject = s.subject()
+    let topics = [topic for topic in subject.topics(wishes) if !(topic is .ThisRegion) || s.own_region.is_known()]
+    let width = std.num.min(room - pad * 2.0, WIDEST)
+    let is_portable = wishes.layout.windows_use is .Portable
+    let sheet = Sheet { inner: width - CARD_PAD * 2.0, shown: if s.tip is .Some(tip) { tip.key.clone() } else { "" }, subject, wishes: wishes.clone() }
+    let first = [topic for topic in topics if !is_setup(topic) && !topic.is_advanced(s.task)]
+    let setup = [topic for topic in topics if is_setup(topic)]
+    let advanced = [topic for topic in topics if topic.is_advanced(s.task)]
+    side_head(mut v, "Options", pad, is_covering && !wishes.changed().is_empty())
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets { left: pad, top: 2.0, right: pad, bottom: 14.0 } }) { mut v =>
+        option_card(s, "first", first, sheet, width, mut v)
+        if !setup.is_empty() {
+            v.row("setup-title", ui.Box { pad: ui.Insets { top: 6.0 } }) { mut v =>
+                words(mut v, "words", if is_portable { "Windows" } else { "Windows Setup" }, STRONG, palette().quiet)
+                v.describe_heading()
+            }
+            option_card(s, "setup", setup, sheet, width, mut v)
+        }
+        if !advanced.is_empty() {
+            let is_open = s.is_advanced_open()
+            fold_line(mut v, is_open)
+            if is_open { option_card(s, "advanced", advanced, sheet, width, mut v) }
+        }
+    }
+}
+
+/// The line that folds and unfolds the rarely needed options.
+priv fn fold_line(mut v: ui.View<Msg>, is_open: bool) {
+    let p = palette()
+    let style = v.style(ui.Style { focus_for: v.scope_id().child("fold"), radius: 6.0, hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.line), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("fold", ui.Box { w: .Hug, h: .Fixed { pt: ROW_H }, align: .Center, gap: 8.0, style }) { mut v =>
+        v.on_click(.ToggleAdvanced)
+        v.describe_label("Advanced options")
+        v.describe_switch(is_open)
+        v.canvas("arrow", ui.Size { w: 12.0, h: 12.0 }) { mut c, _ =>
+            let st = ui.canvas.StrokeStyle { width: 1.5, ink: p.quiet, caps: ui.CAP_ROUND }
+            let (tip, start, end) = if is_open { (ui.canvas.Pt.new(6.0, 8.0), ui.canvas.Pt.new(2.0, 4.0), ui.canvas.Pt.new(10.0, 4.0)) } else { (ui.canvas.Pt.new(8.0, 6.0), ui.canvas.Pt.new(4.0, 2.0), ui.canvas.Pt.new(4.0, 10.0)) }
+            c.line(start, tip, st)
+            c.line(tip, end, st)
+        }
+        words(mut v, "label", "Advanced", STRONG, p.quiet)
+    }
+}
+
+priv fn option_card(s: State, key: str, topics: [command.Topic], sheet: Sheet, width: f32, mut v: ui.View<Msg>) {
+    let p = palette()
+    let style = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.line), bg: .Some(p.row), pad: ui.Insets.xy(CARD_PAD - TICK_PAD, CARD_PAD) })
+    let ticks = [topic for topic in topics if !(topic is .Name | .Account) && topic.values(sheet.wishes, sheet.subject).is_empty()]
+    v.col(key, ui.Box { w: .Fixed { pt: width }, gap: 10.0, style }) { mut v =>
+        for i in 0..topics.len() {
+            if ticks.contains(topics[i]) { continue }
+            v.col_at("option", i, ui.Box { pad: ui.Insets.xy(TICK_PAD, 0.0) }) { mut v =>
+                if topics[i] is .Name | .Account { text_option(topics[i], sheet, mut v) } else { choice_option(topics[i], sheet, mut v) }
+            }
+        }
+        if !ticks.is_empty() { tick_options(s, ticks, sheet, mut v) }
+    }
+}
+
+priv fn option_label(topic: command.Topic, sheet: Sheet, mut v: ui.View<Msg>) {
+    let hint = topic.hint(sheet.subject.task)
+    words(mut v, "title", topic.title(), CHIP, palette().text)
+    if !hint.is_empty() { info_icon(mut v, topic.title(), hint, sheet.shown) }
+}
+
+/// A label with its control beside it, or above it when `wide` does not fit.
+priv fn option_line(topic: command.Topic, sheet: Sheet, wide: f32, mut v: ui.View<Msg>, control: |mut ui.View<Msg>, f32| -> ()) {
+    let label_w = if sheet.inner >= TWO_COLUMNS_FROM { LABEL_W } else { NARROW_LABEL_W }
+    let has_room = label_w + wide <= sheet.inner
+    if has_room {
+        v.row("line", ui.Box { align: .Center }) { mut v =>
+            v.row("label", ui.Box { w: .Fixed { pt: label_w }, h: .Fixed { pt: ROW_H }, align: .Center, gap: 8.0 }) { mut v => option_label(topic, sheet, mut v) }
+            control(mut v, sheet.inner - label_w)
+        }
+    } else {
+        v.col("line", ui.Box { gap: 4.0 }) { mut v =>
+            v.row("label", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, gap: 8.0 }) { mut v => option_label(topic, sheet, mut v) }
+            control(mut v, sheet.inner)
+        }
+    }
+}
+
+priv fn choice_option(topic: command.Topic, sheet: Sheet, mut v: ui.View<Msg>) {
+    let p = palette()
+    let current = sheet.wishes.get(topic)
+    let choices: Vec<Chip> = [Chip {
+        label: value.choice(sheet.wishes, sheet.subject), on: value == current, send: .SetOption(value.clone())
+        why_not: if value == current { "" } else { command.why_not(value, sheet.wishes, sheet.subject) }
+    } for value in topic.values(sheet.wishes, sheet.subject)]
+    let beside = if topic is .Test { command.test_time(sheet.wishes, sheet.subject) } else { "" }
+    let wide = chips_width(mut v, choices) + (if beside.is_empty() { 0.0 } else { v.measure_text(beside, BODY) + 14.0 })
+    option_line(topic, sheet, wide, mut v) { mut v, room =>
+        v.row("control", ui.Box { w: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            chips(mut v, "choices", topic.title(), choices, room, sheet.shown)
+            if !beside.is_empty() { words(mut v, "beside", beside, BODY, p.quiet) }
+        }
+    }
+}
+
+priv fn text_option(topic: command.Topic, sheet: Sheet, mut v: ui.View<Msg>) {
+    let is_name = topic is .Name
+    let value = if is_name { sheet.wishes.layout.label.clone() } else { sheet.wishes.setup.account_name.clone() }
+    let is_wrong = !command.why_not(sheet.wishes.get(topic), sheet.wishes, sheet.subject).is_empty()
+    option_line(topic, sheet, 240.0, mut v) { mut v, room =>
+        v.col("control", ui.Box { w: .Fixed { pt: std.num.min(room, 280.0) }, gap: 4.0 }) { mut v =>
+            line_field(mut v, "text", topic.title(), value, if is_name { "Automatic" } else { "None" }, is_wrong) { move t => .SetOption(if is_name { .Name(move t) } else { .Account(move t) }) }
+            if needs_order(value) {
+                let shown = fitted(mut v, plain(value), BODY, std.num.min(room, 280.0), .Middle)
+                words(mut v, "shown", shown, BODY, palette().text)
+            }
+        }
+    }
+}
+
+priv fn tick_options(s: State, topics: [command.Topic], sheet: Sheet, mut v: ui.View<Msg>) {
+    let across: u64 = if sheet.inner >= TWO_COLUMNS_FROM { 2 } else { 1 }
+    let wide = (sheet.inner + TICK_PAD * 2.0) / across.to_f32()
+    v.col("ticks", ui.Box { gap: 2.0 }) { mut v =>
+        for line in 0..(topics.len() + across - 1) / across {
+            v.row_at("pair", line, ui.Box { align: .Center }) { mut v =>
+                for i in line * across..std.num.min((line + 1) * across, topics.len()) {
+                    v.row_at("tick", i, ui.Box { w: .Fixed { pt: wide }, align: .Center, gap: 2.0 }) { mut v => tick_option(s, topics[i], sheet, mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn tick_option(s: State, topic: command.Topic, sheet: Sheet, mut v: ui.View<Msg>) {
+    let setting = sheet.wishes.get(topic)
+    let is_on = setting is .LongName(true) | .FullFormat(true) | .Requirements(true) | .OnlineAccount(true) | .Data(true) | .Encryption(true) | .Extras(true)
+        || (setting is .ThisRegion(own) && own.is_known())
+    tick_row_in(mut v, "box", topic.title(), is_on, .Hug, .SetOption(command.flipped(sheet.wishes, topic, s.own_region)))
+    let hint = topic.hint(sheet.subject.task)
+    if !hint.is_empty() { info_icon(mut v, topic.title(), hint, sheet.shown) }
+}
+
+priv fn checksums_side(s: State, pad: f32, room: f32, mut v: ui.View<Msg>) {
+    let p = palette()
+    let width = std.num.min(room - pad * 2.0, WIDEST)
+    let inner = width - CARD_PAD * 2.0
+    side_head(mut v, "Checksums", pad, false)
+    v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 14.0, pad: ui.Insets { left: pad, top: 4.0, right: pad, bottom: 24.0 } }) { mut v =>
+        let style = v.style(ui.Style { radius: 10.0, border_w: 1.0, border: .Some(p.line), bg: .Some(p.row), pad: ui.Insets.all(CARD_PAD) })
+        v.col("compare", ui.Box { w: .Fixed { pt: width }, gap: 8.0, style }) { mut v =>
+            let verdict = checksum_verdict(s)
+            line_field(mut v, "pasted", "Checksum to compare", s.pasted_checksum, "Paste the checksum from the download page", verdict.is_wrong) { move t => .ChecksumPasted(move t) }
+            if !verdict.text.is_empty() {
+                let said = wrapped(mut v, verdict.text, STRONG, inner - 26.0, 3, .End)
+                v.row("verdict", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if verdict.is_right { tick_mark(mut v, "right", 18.0, p.text) }
+                    if verdict.is_wrong { cross_mark(mut v, "wrong", 18.0, p.caution) }
+                    lines_of(mut v, "said", said, STRONG, if verdict.is_wrong { p.caution } else if verdict.is_right { p.text } else { p.quiet }, 0.0)
+                    v.describe_live_polite()
+                    if !verdict.is_wrong && s.checksums.is_none() && s.checksums_bytes > 0 && s.image is .Some(img) {
+                        words(mut v, "share", "${percent(s.checksums_bytes, img.packed_size)}%", STRONG, p.quiet)
+                    }
+                }
+            }
+        }
+        if s.checksums is .Some(all) {
+            let known: [(str, str); 4] = [("MD5", all.md5.clone()), ("SHA-1", all.sha1.clone()), ("SHA-256", all.sha256.clone()), ("SHA-512", all.sha512.clone())]
+            for i in 0..known.len() { checksum_row(s, known[i].0, known[i].1, i, width, mut v) }
+        }
+    }
+}
+
+priv struct ChecksumVerdict { text: str, is_right: bool = false, is_wrong: bool = false }
+
+priv fn checksum_verdict(s: State) -> ChecksumVerdict {
+    if !s.checksums_error.is_empty() { return ChecksumVerdict { text: s.checksums_error.clone(), is_wrong: true } }
+    match s.comparison() {
+        .Malformed => ChecksumVerdict { text: "This is not a whole checksum.", is_wrong: true }
+        .Differs => ChecksumVerdict { text: "No match. Download the image again.", is_wrong: true }
+        .Matches(printed) => ChecksumVerdict { text: "${printed.kind} matches", is_right: true }
+        .Unreadable(why) => ChecksumVerdict { text: why, is_wrong: true }
+        .Reading => ChecksumVerdict { text: "Reading the image" }
+        .NotAsked => ChecksumVerdict { text: if s.checksums.is_none() { "Reading the image" } else { "" } }
+    }
+}
+
+priv fn checksum_row(s: State, name: str, value: str, ix: u64, width: f32, mut v: ui.View<Msg>) {
+    let p = palette()
+    let is_match = s.comparison() is .Matches(printed) && printed.kind == name
+    let style = v.style(ui.Style { radius: 10.0, border_w: if is_match { 1.5 } else { 1.0 }, border: .Some(if is_match { p.text } else { p.line }), bg: .Some(p.row), pad: ui.Insets.xy(CARD_PAD, 12.0) })
+    let value_lines = wrapped(mut v, value, CODE, width - CARD_PAD * 2.0 - 98.0, 8, .End)
+    v.row_at("sum", ix, ui.Box { w: .Fixed { pt: width }, gap: 14.0, align: .Center, style }) { mut v =>
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            words(mut v, "name", name, STRONG, p.text)
+            lines_of(mut v, "value", value_lines, CODE, p.quiet, 0.0)
+        }
+        button(mut v, "copy$name", if s.copied_name == name { "Copied" } else { "Copy" }, ButtonSpec { h: 32.0, w: .Fixed { pt: 84.0 } }, .CopyChecksum { name: name.clone(), value: value.clone() })
+    }
+}
+
+/// The changed options, and a checksum that matched, in the question before erasing, one line each.
+priv fn changed_lines(s: State, inner: f32, mut v: ui.View<Msg>) -> Vec<Vec<str>> {
+    let lines = [wrapped(mut v, plain(setting.words()), BODY, inner - 16.0, 2, .Middle) for setting in s.wishes().changed()]
+    if s.task is .Write && s.comparison() is .Matches(printed) { lines.push(["${printed.kind} checksum matches"]) }
+    lines
+}

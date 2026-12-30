@@ -1,0 +1,363 @@
+namespace app
+
+pub struct Palette {
+    pub ground: ui.Color
+    pub panel: ui.Color
+    pub row: ui.Color
+    pub row_hover: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub quiet: ui.Color
+    pub red: ui.Color
+    pub red_hover: ui.Color
+    pub vein: ui.Color
+    pub vein_edge: ui.Color
+    pub proof: ui.Color
+    pub settled: ui.Color
+    pub caution: ui.Color
+    pub veil: ui.Color
+}
+
+pub fn palette() -> Palette {
+    Palette {
+        ground: ui.Color.from_rgb(0x120e0c, 1.0)
+        panel: ui.Color.from_rgb(0x1a1512, 1.0)
+        row: ui.Color.from_rgb(0x211b17, 1.0)
+        row_hover: ui.Color.from_rgb(0x2a231e, 1.0)
+        line: ui.Color.from_rgb(0x3a3029, 1.0)
+        text: ui.Color.from_rgb(0xf0e8dc, 1.0)
+        quiet: ui.Color.from_rgb(0xb0a394, 1.0)
+        red: ui.Color.from_rgb(0xbf2026, 1.0)
+        red_hover: ui.Color.from_rgb(0xcf2a30, 1.0)
+        vein: ui.Color.from_rgb(0x8a1a1f, 1.0)
+        vein_edge: ui.Color.from_rgb(0xe5484d, 1.0)
+        proof: ui.Color.from_rgb(0xb23a3c, 1.0)
+        settled: ui.Color.from_rgb(0x3a1a19, 1.0)
+        caution: ui.Color.from_rgb(0xe0ac62, 1.0)
+        veil: ui.Color.from_rgb(0x080504, 0.78)
+    }
+}
+
+pub const TITLE: ui.Font = ui.Font.sized(21.0, ui.FACE_SEMIBOLD)
+pub const FIGURE: ui.Font = ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+pub const LEAD: ui.Font = ui.Font.sized(16.0, ui.FACE_MEDIUM)
+pub const NAME: ui.Font = ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+pub const BODY: ui.Font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+pub const STRONG: ui.Font = ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+pub const CHIP: ui.Font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+pub const CODE: ui.Font = ui.Font.sized(11.5, ui.FACE_MONO)
+
+pub const RADIUS: f32 = 8.0
+
+pub const EAST_ASIAN: u8 = ui.FACE_USER
+pub const EAST_ASIAN_BOLD: u8 = ui.FACE_USER + 1
+pub const EAST_ASIAN_FAMILY: str = if std.os.windows() { "Microsoft YaHei UI" } else { "Noto Sans CJK SC" }
+
+pub const ARABIC: u8 = ui.FACE_USER + 2
+pub const ARABIC_BOLD: u8 = ui.FACE_USER + 3
+pub const HEBREW: u8 = ui.FACE_USER + 4
+pub const HEBREW_BOLD: u8 = ui.FACE_USER + 5
+pub const ARABIC_FAMILIES: [str; 4] = ["Noto Sans Arabic", "Noto Naskh Arabic", "DejaVu Sans", "Segoe UI"]
+pub const HEBREW_FAMILIES: [str; 3] = ["Noto Sans Hebrew", "DejaVu Sans", "Segoe UI"]
+
+/// `font`, switched to a face that has the letters of `text`.
+pub fn font_for(text: str, font: ui.Font) -> ui.Font {
+    if is_east_asian(text) { switched(font, EAST_ASIAN, EAST_ASIAN_BOLD) } else { font }
+}
+
+priv fn switched(font: ui.Font, plain_face: u8, bold_face: u8) -> ui.Font {
+    let heavy = font.face == ui.FACE_SEMIBOLD || font.face == ui.FACE_BOLD
+    ui.Font.sized(font.effective_pt(), if heavy { bold_face } else { plain_face })
+}
+
+pub fn strand_font(s: Strand, font: ui.Font) -> ui.Font {
+    match s.script {
+        .Arabic | .ArabicDigits => switched(font, ARABIC, ARABIC_BOLD)
+        .Hebrew => switched(font, HEBREW, HEBREW_BOLD)
+        .Neutral | .Other => font_for(s.text, font)
+    }
+}
+
+/// A whole, even line height for `font`, so centred text always lands on whole pixels.
+pub fn line_height(font: ui.Font) -> f32 {
+    let tall = font.face >= ui.FACE_USER || font.face == ui.FACE_MONO
+    std.f32.ceil(font.effective_pt() * (if tall { 1.46 } else { 1.3 }) / 2.0) * 2.0
+}
+
+pub fn words(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, ink: ui.Color) {
+    words_from(mut v, key, text, starts_rtl(text), font, ink)
+}
+
+/// `words` for one line of a longer text whose base direction is already known.
+priv fn words_from(mut v: ui.View<Msg>, key: str, text: str, base_rtl: bool, font: ui.Font, ink: ui.Color) {
+    if needs_order(text) {
+        let room = if has_vowel_marks(text) { std.f32.ceil(font.effective_pt() * 0.3) } else { 0.0 }
+        let tall = line_height(ui.Font.sized(font.effective_pt(), ARABIC)) + 2.0 * room
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: tall }, align: .Baseline }) { mut v =>
+            strand_nodes(mut v, strands(text, base_rtl), font, ink, if room > 0.0 { tall } else { 0.0 })
+        }
+        return
+    }
+    let drawn = font_for(text, font)
+    let style = v.style(ui.Style { font: drawn, color: .Some(ink), pad: ui.Insets { top: 1.0 } })
+    v.text_box(key, text, .Hug, .Fixed { pt: line_height(drawn) }, style)
+}
+
+priv fn strand_nodes(mut v: ui.View<Msg>, pieces: Vec<Strand>, font: ui.Font, ink: ui.Color, pitch: f32) {
+    for i in 0..pieces.len() {
+        let face = ui.Font { line_height: pitch, trim_line_height: pitch == 0.0, ..strand_font(pieces[i], font) }
+        let drawn = drawn_text(pieces[i])
+        let wide = v.measure_text(drawn, face).ceil()
+        let style = v.style(ui.Style { font: face, color: .Some(ink) })
+        v.text_box("strand-$i", drawn, .Fixed { pt: wide }, .Hug, style)
+    }
+}
+
+priv fn width_of(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f32 {
+    if !needs_order(text) { return v.measure_text(text, font_for(text, font)) }
+    let wide: f32 = 0.0
+    for piece in strands(text, starts_rtl(text)) { wide += v.measure_text(drawn_text(piece), strand_font(piece, font)) }
+    wide
+}
+
+/// `words` with room above and below, so a control that centres them never trims a descender.
+pub fn control_words(mut v: ui.View<Msg>, text: str, font: ui.Font, ink: ui.Color) {
+    let style = v.style(ui.Style { font: font_for(text, font), color: .Some(ink), pad: ui.Insets.xy(0.0, 2.0) })
+    v.text("label", text, style)
+}
+
+/// Cells of `text` that fit in `width` points, judged by its own average glyph width.
+priv fn cells_within(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    let cells = text.str_width()
+    let wide = width_of(mut v, text, font)
+    if !(wide > 0.0) || cells == 0 { return cells }
+    if width <= 0.0 { return 0 }
+    (width / wide * cells.to_f32()).to_u64()
+}
+
+/// `text` on one line of at most `width` points.
+pub fn fitted(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, cut: Cut) -> str {
+    let shown = text.clone()
+    for _ in 0..4 {
+        if width_of(mut v, shown, font) <= width { return shown }
+        let room = cells_within(mut v, shown, font, width)
+        shown = shorten(text, if room > 1 { room - 1 } else { 1 }, cut)
+    }
+    shown
+}
+
+/// `text` broken into at most `max_lines` lines of `width` points; a longer text loses its `cut`.
+pub fn wrapped(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, max_lines: u64, cut: Cut) -> Vec<str> {
+    if width_of(mut v, text, font) <= width { return [text.clone()] }
+    let room = std.num.max(cells_within(mut v, text, font, width * 0.9), 1)
+    [fitted(mut v, line, font, width, .End) for line in fold(text, room, max_lines, cut)]
+}
+
+pub fn lines_of(mut v: ui.View<Msg>, key: str, lines: Vec<str>, font: ui.Font, ink: ui.Color, gap: f32) {
+    let base_rtl = starts_rtl(std.text.join(lines, " "))
+    v.col(key, ui.Box { gap }) { mut v =>
+        for i in 0..lines.len() { words_from(mut v, "line$i", lines[i], base_rtl, font, ink) }
+    }
+}
+
+/// `Action` erases or writes, `Calm` is the main step when nothing can be lost.
+@derive(Copy, Eq)
+pub enum Push { Action, Calm, Plain, Quiet }
+
+@derive(Copy)
+pub struct ButtonSpec {
+    pub push: Push = .Plain
+    pub enabled: bool = true
+    pub w: ui.Sizing = .Hug
+    pub h: f32 = 34.0
+}
+
+pub fn button(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonSpec, move msg: Msg) {
+    let p = palette()
+    let base = ui.Style { focus_for: v.scope_id().child(key), radius: RADIUS, pad: ui.Insets.xy(16.0, 0.0) }
+    let raised = ui.Style { bg: .Some(p.row), border_w: 1.0, border: .Some(p.line), ..base }
+    let dressed = if !spec.enabled { raised } else {
+        match spec.push {
+            .Action => ui.Style { bg: .Some(p.red), hover_bg: .Some(p.red_hover), pressed_bg: .Some(p.vein), ..base }
+            .Calm => ui.Style { bg: .Some(p.text), hover_bg: .Some(p.text.with_alpha(0.9)), pressed_bg: .Some(p.quiet), ..base }
+            .Plain => ui.Style { hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.line), ..raised }
+            .Quiet => ui.Style { hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.line), ..base }
+        }
+    }
+    let font = if spec.push is .Action | .Calm { ui.Font.sized(14.0, ui.FACE_SEMIBOLD) } else { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+    let style = v.style(dressed)
+    v.row(key, ui.Box { w: spec.w, h: .Fixed { pt: spec.h }, align: .Center, justify: .Center, style }) { mut v =>
+        if spec.enabled { v.on_click(move msg) }
+        v.describe_label(label)
+        words(mut v, "label", label, font, if !spec.enabled { p.quiet } else if spec.push is .Calm { p.ground } else { p.text })
+    }
+}
+
+pub fn tick_mark(mut v: ui.View<Msg>, key: str, side: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: side, h: side }) { mut c, _ =>
+        let st = ui.canvas.StrokeStyle { width: side * 0.12, ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(side * 0.22, side * 0.53), ui.canvas.Pt.new(side * 0.42, side * 0.72), st)
+        c.line(ui.canvas.Pt.new(side * 0.42, side * 0.72), ui.canvas.Pt.new(side * 0.78, side * 0.30), st)
+    }
+}
+
+pub fn cross_mark(mut v: ui.View<Msg>, key: str, side: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: side, h: side }) { mut c, _ =>
+        let st = ui.canvas.StrokeStyle { width: side * 0.12, ink, caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(side * 0.28, side * 0.28), ui.canvas.Pt.new(side * 0.72, side * 0.72), st)
+        c.line(ui.canvas.Pt.new(side * 0.72, side * 0.28), ui.canvas.Pt.new(side * 0.28, side * 0.72), st)
+    }
+}
+
+pub fn tick_box(mut v: ui.View<Msg>, key: str, on: bool) {
+    let p = palette()
+    let style = v.style(ui.Style {
+        radius: 5.0, border_w: 1.5, border: .Some(if on { p.text } else { p.quiet })
+        bg: .Some(if on { p.text } else { ui.Color.clear() })
+    })
+    v.stack(key, ui.Box { w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, style }) { mut v =>
+        if on { tick_mark(mut v, "tick", 18.0, p.ground) }
+    }
+}
+
+/// A tick box with its words, clickable as one control.
+pub fn tick_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) { tick_row_in(mut v, key, label, on, .Fill, move msg) }
+
+pub fn tick_row_in(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, move msg: Msg) {
+    let p = palette()
+    let style = v.style(ui.Style { focus_for: v.scope_id().child(key), radius: 6.0, hover_bg: .Some(p.row_hover), pad: ui.Insets.xy(6.0, 5.0) })
+    v.row(key, ui.Box { w, align: .Center, gap: 10.0, style }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        tick_box(mut v, "box", on)
+        words(mut v, "label", label, BODY, p.text)
+    }
+}
+
+/// One choice of a row where exactly one is taken. `why_not` says why it cannot be, or is empty.
+@derive(Eq)
+pub struct Chip { pub label: str, pub on: bool, pub why_not: str = "", pub send: Msg }
+
+priv const CHIP_PAD: f32 = 11.0
+priv const CHIP_GAP: f32 = 6.0
+pub const CHIP_H: f32 = 28.0
+
+priv fn chip_width(mut v: ui.View<Msg>, label: str) -> f32 { v.measure_text(label, CHIP).ceil() + CHIP_PAD * 2.0 }
+
+/// The width that all `choices` need on one line.
+pub fn chips_width(mut v: ui.View<Msg>, choices: [Chip]) -> f32 {
+    let wide: f32 = 0.0
+    for choice in choices { wide += chip_width(mut v, choice.label) + CHIP_GAP }
+    std.num.max(wide - CHIP_GAP, 0.0)
+}
+
+/// Choices side by side, on as many lines as `width` needs. `shown` is the key of the open explanation.
+pub fn chips(mut v: ui.View<Msg>, key: str, group: str, choices: [Chip], width: f32, shown: str) {
+    let lines: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..choices.len() {
+        let wide = chip_width(mut v, choices[i].label)
+        if used > 0.0 && used + CHIP_GAP + wide > width {
+            lines.push([])
+            used = 0.0
+        }
+        let last = lines.len() - 1
+        lines[last].push(i)
+        used += wide + (if used > 0.0 { CHIP_GAP } else { 0.0 })
+    }
+    v.col(key, ui.Box { w: .Hug, gap: CHIP_GAP }) { mut v =>
+        for l in 0..lines.len() {
+            v.row_at("line", l, ui.Box { w: .Hug, gap: CHIP_GAP }) { mut v =>
+                for i in lines[l] { chip(mut v, group, choices[i], i, shown) }
+            }
+        }
+    }
+}
+
+priv fn chip(mut v: ui.View<Msg>, group: str, choice: Chip, ix: u64, shown: str) {
+    let p = palette()
+    let open = choice.why_not.is_empty()
+    let style = v.style(ui.Style {
+        focus_for: v.id_at("chip", ix), radius: RADIUS, border_w: 1.0, border: .Some(if choice.on { p.text } else if open { p.line } else { p.row_hover })
+        bg: .Some(if choice.on { p.text } else if open { p.row_hover } else { ui.Color.clear() })
+        hover_bg: if choice.on || !open { .None } else { .Some(p.line) }, pressed_bg: if choice.on || !open { .None } else { .Some(p.line) }
+        pad: ui.Insets.xy(CHIP_PAD, 0.0)
+    })
+    v.row_at("chip", ix, ui.Box { w: .Hug, h: .Fixed { pt: CHIP_H }, align: .Center, style }) { mut v =>
+        if open { v.on_click(choice.send.clone()) }
+        v.describe_label(if open { "$group: ${choice.label}" } else { "$group: ${choice.label}. Not possible. ${choice.why_not}" })
+        v.describe_radio(choice.on)
+        words(mut v, "label", choice.label, CHIP, if choice.on { p.ground } else if open { p.text } else { p.quiet.with_alpha(0.55) })
+    }
+    if !open { explained(mut v, "$group:${choice.label}", choice.why_not, shown) }
+}
+
+/// Shows `text` beside the node just closed while the pointer or the keyboard is on it.
+priv fn explained(mut v: ui.View<Msg>, key: str, text: str, shown: str) {
+    let id = v.last_id()
+    v.on_input { move e =>
+        let is_reached = match e.kind {
+            .Move => shown != key
+            .Focus | .Down { .. } => true
+            .Leave | .Blur => return .Send(.Unexplain(key.clone()))
+            _ => return .Pass
+        }
+        if is_reached { .Send(.Explain(Tip { key: key.clone(), text: text.clone(), id, x: e.rect.x, y: e.rect.y, w: e.rect.w, h: e.rect.h })) } else { .Pass }
+    }
+}
+
+/// A small "i" that explains the label before it.
+pub fn info_icon(mut v: ui.View<Msg>, about: str, text: str, shown: str) {
+    let p = palette()
+    let is_open = shown == about
+    let style = v.style(ui.Style { focus_for: v.scope_id().child("info"), corners: .Capsule, border_w: 1.0, border: .Some(if is_open { p.text } else { p.quiet.with_alpha(0.6) }) })
+    v.row("info", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        v.describe_label("About $about: $text")
+        v.canvas("mark", ui.Size { w: 14.0, h: 14.0 }) { mut c, _ =>
+            let st = ui.canvas.StrokeStyle { width: 1.4, ink: if is_open { p.text } else { p.quiet }, caps: ui.CAP_ROUND }
+            c.line(ui.canvas.Pt.new(7.0, 6.4), ui.canvas.Pt.new(7.0, 10.2), st)
+            c.line(ui.canvas.Pt.new(7.0, 3.8), ui.canvas.Pt.new(7.0, 3.9), st)
+        }
+    }
+    explained(mut v, about, text, shown)
+}
+
+priv const TIP_W: f32 = 270.0
+priv const TIP_PAD: f32 = 12.0
+priv const TIP_GAP: f32 = 6.0
+
+/// The open explanation, under its control or above it when there is no room, always inside the window.
+pub fn tip_layer(mut v: ui.View<Msg>, tip: Tip, w: f32, h: f32) {
+    let p = palette()
+    let room = std.num.min(TIP_W, w - 24.0) - TIP_PAD * 2.0
+    let said = wrapped(mut v, tip.text, BODY, room, 5, .Middle)
+    let wide: f32 = 0.0
+    for line in said { wide = std.num.max(wide, width_of(mut v, line, BODY).ceil()) }
+    let box_w = std.num.min(wide, room) + TIP_PAD * 2.0
+    let box_h = said.len().to_f32() * line_height(BODY) + 18.0
+    let left = std.num.clamp(tip.x + tip.w / 2.0 - box_w / 2.0, 12.0, std.num.max(w - box_w - 12.0, 12.0))
+    let below = tip.y + tip.h + TIP_GAP
+    let top = std.num.max(if below + box_h > h - 8.0 { tip.y - TIP_GAP - box_h } else { below }, 8.0)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top } })
+    let card = v.style(ui.Style {
+        bg: .Some(p.line), radius: RADIUS, border_w: 1.0, border: .Some(p.quiet.with_alpha(0.35)), pad: ui.Insets.xy(TIP_PAD, 8.0)
+        shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.45
+    })
+    v.col("tip", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: layer }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, style: card }) { mut v =>
+            lines_of(mut v, "said", said, BODY, p.text, 0.0)
+        }
+    }
+}
+
+/// A one-line text field in the look of the app. `wrong` marks it.
+pub fn line_field(mut v: ui.View<Msg>, key: str, label: str, value: str, placeholder: str, wrong: bool, send: |move str| -> Msg) {
+    let p = palette()
+    let style = v.style(ui.Style {
+        focus_for: v.scope_id().child(key), font: font_for(value, BODY), bg: .Some(p.ground), radius: RADIUS
+        border_w: 1.0, border: .Some(if wrong { p.caution } else { p.line }), pad: ui.Insets.xy(10.0, 0.0)
+    })
+    v.field(key, placeholder, value, ui.FieldSpec { style, h: .Fixed { pt: 32.0 } }, send)
+    v.describe_label(label)
+}

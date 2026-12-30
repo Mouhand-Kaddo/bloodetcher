@@ -1,0 +1,75 @@
+/// Undoes the x86 filter of xz, which stores the targets of calls and jumps as places in the file instead of distances.
+namespace source
+
+priv const JUMP_LEN: u64 = 5
+priv const X86_REACH: u64 = 3
+
+/// `recent` marks which of the three bytes before the current one looked like the start of a jump, the nearest in the lowest bit.
+struct X86Jumps { held: std.bytes.Bytes, ready: u64, at: u32, recent: u32 }
+
+/// `start` is the place in the file that the filter gave the first byte.
+fn X86Jumps.new(start: u32) -> X86Jumps { X86Jumps { held: std.bytes.Bytes.new(), ready: 0, at: start, recent: 0 } }
+
+/// Takes the next filtered bytes. A jump cut off at their end waits for the rest.
+fn X86Jumps.feed(mut jumps: X86Jumps, bytes: [u8]) {
+    jumps.held.consume(jumps.ready)
+    jumps.ready = 0
+    jumps.held.push_bytes(bytes)
+    while jumps.ready + JUMP_LEN <= jumps.held.len() { jumps.step() }
+}
+
+/// Lets go of the last bytes, which are too few for a jump.
+fn X86Jumps.end(mut jumps: X86Jumps) { jumps.ready = jumps.held.len() }
+
+/// What has been undone since the last `feed`.
+fn X86Jumps.fresh(jumps: X86Jumps) -> [u8] { jumps.held.view_of()[..jumps.ready] }
+
+priv fn X86Jumps.step(mut jumps: X86Jumps) {
+    let is_jump = (jumps.held.view_of()[jumps.ready] & 0xfe) == 0xe8
+    if is_jump && jumps.may_be_filtered() {
+        let stored = std.bytes.load_u32_le(jumps.held.view_of(), jumps.ready + 1)
+        jumps.held.put_u32_le(jumps.ready + 1, jumps.to_distance(stored))
+        jumps.pass(JUMP_LEN)
+        jumps.recent = 0
+        return
+    }
+    jumps.pass(1)
+    jumps.recent = ((jumps.recent << 1) | (if is_jump { 1u32 } else { 0 })) & 7
+}
+
+priv fn X86Jumps.pass(mut jumps: X86Jumps, count: u64) {
+    jumps.ready += count
+    jumps.at = std.u32.wrapping_add(jumps.at, count.to_u32())
+}
+
+/// The filter leaves alone what cannot be a near jump, and what overlaps another jump in a way it could not undo.
+priv fn X86Jumps.may_be_filtered(jumps: X86Jumps) -> bool {
+    if !is_edge(jumps.held.view_of()[jumps.ready + 4]) { return false }
+    match jumps.farthest_recent() {
+        .None => true
+        .Some(back) => (jumps.recent == 1 || jumps.recent == 2 || jumps.recent == 4) && !is_edge(jumps.held.view_of()[jumps.ready + 4 - back])
+    }
+}
+
+/// How far back the farthest recent start of a jump lies.
+priv fn X86Jumps.farthest_recent(jumps: X86Jumps) -> Option<u64> {
+    for i in 0..X86_REACH {
+        let back = X86_REACH - i
+        if (jumps.recent >> (back - 1).to_u32()) & 1 != 0 { return .Some(back) }
+    }
+    .None
+}
+
+priv fn X86Jumps.to_distance(jumps: X86Jumps, stored: u32) -> u32 {
+    let next = std.u32.wrapping_add(jumps.at, JUMP_LEN.to_u32())
+    let distance = std.u32.wrapping_sub(stored, next)
+    if jumps.farthest_recent() is .Some(back) {
+        let shift = 24 - back.to_u32() * 8
+        while is_edge(((distance >> shift) & 0xff).to_u8()) {
+            distance = std.u32.wrapping_sub(distance ^ ((1u32 << (shift + 8)) - 1), next)
+        }
+    }
+    if (distance & 0x0100_0000) != 0 { distance | 0xff00_0000 } else { distance & 0x01ff_ffff }
+}
+
+priv fn is_edge(byte: u8) -> bool { byte == 0 || byte == 0xff }

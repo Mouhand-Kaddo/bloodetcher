@@ -1,0 +1,121 @@
+namespace setupanswers
+
+priv fn everything() -> etch.SetupAnswers {
+    etch.SetupAnswers {
+        skips_requirements: true, skips_online_account: true, account_name: "Zoë O'Neil & Co", locale: "en-GB", time_zone: "GMT Standard Time"
+        declines_data_collection: true, skips_device_encryption: true, skips_extras: true
+    }
+}
+
+priv fn file_for(answers: etch.SetupAnswers) -> str fails { Refused } { answer_file(answers)? ?? "" }
+
+priv fn verdict(name: str) -> str {
+    match try check(etch.SetupAnswers { account_name: name.clone(), ..etch.SetupAnswers {} }) {
+        .Ok(_) => "fine"
+        .Err(refusal) => refusal.message
+    }
+}
+
+priv fn commands_in(file: str, tag: str) -> Vec<str> {
+    [line.split("<$tag>")[1].replace("</$tag>", "").replace("&#34;", "\"").replace("&#39;", "'").replace("&#62;", ">").replace("&#38;", "&") for line in file.lines() if line.contains("<$tag>")]
+}
+
+test "nothing asked for gives no answer file" {
+    assert answer_file(etch.SetupAnswers {})?.is_none()
+}
+
+test "each choice answers only its own question" {
+    let plain = etch.SetupAnswers {}
+    let alone = [
+        (etch.SetupAnswers { skips_requirements: true, ..plain.clone() }, "BypassTPMCheck")
+        (etch.SetupAnswers { skips_online_account: true, ..plain.clone() }, "HideOnlineAccountScreens")
+        (etch.SetupAnswers { account_name: "Sam", ..plain.clone() }, "<LocalAccount ")
+        (etch.SetupAnswers { locale: "en-GB", ..plain.clone() }, "<UserLocale>en-GB</UserLocale>")
+        (etch.SetupAnswers { time_zone: "GMT Standard Time", ..plain.clone() }, "<TimeZone>GMT Standard Time</TimeZone>")
+        (etch.SetupAnswers { declines_data_collection: true, ..plain.clone() }, "<ProtectYourPC>3</ProtectYourPC>")
+        (etch.SetupAnswers { skips_device_encryption: true, ..plain.clone() }, "PreventDeviceEncryption")
+        (etch.SetupAnswers { skips_extras: true, ..plain.clone() }, "Microsoft.Copilot")
+    ]
+    for i in 0..alone.len() {
+        let file = file_for(alone[i].0)?
+        for n in 0..alone.len() { assert file.contains(alone[n].1) == (n == i) }
+    }
+}
+
+test "the disk, the product key and the license are never answered" {
+    let file = file_for(everything())?
+    for word in ["Disk", "InstallTo", "InstallFrom", "Partition", "ProductKey", "AcceptEula", "HideEULAPage", "AutoLogon"] { assert !file.contains(word) }
+}
+
+test "every command fits into the space Windows has for one" {
+    let longest = etch.SetupAnswers { account_name: "''''''''''''''''''''", ..everything() }
+    let file = file_for(longest)?
+    let paths = commands_in(file, "Path")
+    let late = commands_in(file, "CommandLine")
+    assert paths.len() > 10 && late.len() == 4 * PROCESSORS.len()
+    for path in paths { assert to_units_len(path) <= MAX_COMMAND }
+    for command in late { assert to_units_len(command) <= MAX_LATE_COMMAND }
+}
+
+priv fn to_units_len(text: str) -> u64 {
+    let units: u64 = 0
+    for c in text.chars() {
+        let code: u32 = c
+        units += if code < 0x10000 { 1 } else { 2 }
+    }
+    units
+}
+
+test "names are escaped for XML" {
+    let file = file_for(everything())?
+    assert std.bytes.of_str(file).all { byte => byte < 0x80 }
+    assert file.contains("<Name>Zo&#235; O&#39;Neil &#38; Co</Name>")
+}
+
+test "no letter of an account name ever becomes part of a command" {
+    let usual = file_for(etch.SetupAnswers { account_name: "Sam", ..everything() })?
+    for name in ["O'Neil", "O\u{2018}Neil", "O\u{2019}Neil", "O\u{201a}Neil", "O\u{201b}Neil", "\u{201c}x\u{201d}", "a`b", "$$(calc)", "a&b", "a^b!"] {
+        let file = file_for(etch.SetupAnswers { account_name: name.clone(), ..everything() })?
+        assert file.contains("<Name>${escaped(name)}</Name>")
+        for tag in ["Path", "CommandLine"] { assert commands_in(file, tag) == commands_in(usual, tag) }
+    }
+}
+
+test "a warning stands until Windows confirms that it will ask for a password" {
+    let late = commands_in(file_for(etch.SetupAnswers { account_name: "Sam", ..etch.SetupAnswers {} })?, "CommandLine")
+    assert late[0].contains(NOTICE_TITLE) && late[1].contains(NOTICE_TEXT) && late[1].contains(SET_PASSWORD)
+    let confirmed = late[2].find("if ($$user.PasswordExpired.Value -eq 1)") ?? late[2].len()
+    assert confirmed < (late[2].find("Set-ItemProperty") ?? 0)
+}
+
+test "region and keyboard are set again at the first sign-in, before a password is asked for" {
+    let late = commands_in(file_for(everything())?, "CommandLine")
+    assert late[0].contains("Set-Culture") && late[0].contains("'en-GB'") && late[3].contains("PasswordExpired")
+    assert late[0].contains("Set-WinDefaultInputMethodOverride") && late[0].contains("'HKU\\.DEFAULT\\Keyboard Layout'")
+    assert commands_in(file_for(etch.SetupAnswers { time_zone: "UTC", ..etch.SetupAnswers {} })?, "CommandLine").is_empty()
+}
+
+test "every kind of processor gets the same answers, 32-bit ones too" {
+    let file = file_for(everything())?
+    let kinds = [[part.split("</component>")[0].clone() for part in file.split("processorArchitecture=\"$processor\"")[1..]] for processor in ["amd64", "arm64", "x86"]]
+    assert kinds[0].len() == 5 && kinds[1] == kinds[0] && kinds[2] == kinds[0]
+}
+
+test "account names follow the rules of Windows" {
+    for name in ["", "Sam", "Zoë", "山田太郎", "O'Neil", "a b", "$100", "-x", "😀 Sam", "abcdefghijklmnopqrst", "com", "console"] { assert verdict(name) == "fine" }
+    for name in ["abcdefghijklmnopqrstu", "😀😀😀😀😀😀😀😀😀😀😀"] { assert verdict(name) == NAME_TOO_LONG }
+    for sign in FORBIDDEN.chars() { assert verdict("a${std.text.from_scalar(sign)}b") == NAME_HAS_SIGNS }
+    for name in [" Sam", "Sam ", " ", "a\tb", "a\nb", "a\u{202e}b", "a\u{200b}b", "a\u{0}b"] { assert verdict(name) == NAME_HAS_HIDDEN_CHARACTERS }
+    for name in ["Administrator", "GUEST", "none", "System", "con", "LPT1", "com9", "Everyone", "Administrateur", "Гость"] { assert verdict(name) == NAME_IS_TAKEN }
+    assert verdict("Sam.") == NAME_ENDS_WITH_DOT
+}
+
+test "a language or time zone that Windows does not know is refused" {
+    for locale in ["en", "en_GB", "en-gb", "xx-YY", "en-GB;de-DE", "<a/>"] {
+        assert (try check(etch.SetupAnswers { locale: locale.clone(), ..etch.SetupAnswers {} })).err() == .Some(Refused { message: UNKNOWN_LOCALE })
+    }
+    for zone in ["London", "Europe/London", "gmt standard time", "GMT Standard Time "] {
+        assert (try check(etch.SetupAnswers { time_zone: zone.clone(), ..etch.SetupAnswers {} })).err() == .Some(Refused { message: UNKNOWN_TIME_ZONE })
+    }
+    assert locales().contains("en-GB") && time_zones().contains("W. Europe Standard Time")
+}

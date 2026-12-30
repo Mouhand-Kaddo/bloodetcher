@@ -1,0 +1,86 @@
+namespace winstick
+
+priv const BIOS_LOADER: str = "bootmgr"
+priv const BIOS_SETTINGS: str = "boot/bcd"
+priv const MOST_LOADER_SECTORS: u64 = 992
+
+/// How a stick is laid out. The default is a GPT stick for computers with UEFI.
+@derive(Eq, Show)
+pub struct Recipe {
+    /// An MBR partition table instead of a GPT.
+    pub is_mbr: bool = false
+    /// Also starts computers with an old BIOS, which takes an MBR.
+    pub starts_bios: bool = false
+    /// Bytes in a cluster, or 0 to pick by drive size.
+    pub cluster_bytes: u64 = 0
+    /// The name of the drive, short enough for FAT32.
+    pub label: str = VOLUME_LABEL
+    /// The same name in full, for NTFS.
+    pub long_label: str = VOLUME_LABEL
+    /// Keeps the files on NTFS, and only what starts a computer on FAT32.
+    pub is_ntfs: bool = false
+}
+
+/// Whether computers with UEFI can start from the contents.
+pub fn Contents.can_start_uefi(contents: Contents) -> bool { STARTERS.any { starter => contents.find(starter).is_some() } }
+
+/// Whether computers with an old BIOS can start from the contents.
+pub fn Contents.can_start_bios(contents: Contents) -> bool {
+    let .Some(loader) = contents.find(BIOS_LOADER) else { return false }
+    let size = contents.items[loader].size
+    size > 0 && size <= MOST_LOADER_SECTORS * SECTOR && contents.find(BIOS_SETTINGS).is_some()
+}
+
+/// The place among the items of what is at `path`, written in lower case with `/` between folders.
+fn Contents.find(contents: Contents, path: str) -> Option<u64> {
+    let place: u64 = 0
+    for step in path.split("/") {
+        let next = [i for i in 1..contents.items.len() if contents.items[i].parent == place && std.text.ascii_lower_str(contents.items[i].name) == step]
+        if next.is_empty() { return .None }
+        place = next[0]
+    }
+    .Some(place)
+}
+
+/// Where Microsoft's loader for an old BIOS lies on the drive, in sectors.
+priv struct Loader { first: u64, count: u64 }
+
+priv fn find_loader(contents: Contents, layout: Layout) -> Option<Loader> {
+    let .Some(i) = contents.find(BIOS_LOADER) else { return .None }
+    .Some(Loader { first: layout.place_of(layout.extents[i].first) / SECTOR, count: (contents.items[i].size + SECTOR - 1) / SECTOR })
+}
+
+/// Lets the first sector of the partition load Microsoft's loader and hand the computer over to it.
+priv fn add_loader(mut sector: std.bytes.Bytes, loader: Loader) {
+    put(mut sector, 0, JUMP_TO_CODE)
+    put(mut sector, PARTITION_CODE_AT, PARTITION_CODE)
+    sector.put_u32_le(LOADER_PLACE_AT, loader.first.to_u32())
+    sector.put_u16_le(LOADER_PLACE_AT + 4, loader.count.to_u16())
+}
+
+priv const JUMP_TO_CODE: [u8; 3] = b"\xeb\x5a\x90"
+priv const PARTITION_CODE_AT: u64 = 92
+priv const LOADER_PLACE_AT: u64 = 500
+
+/// `name` as FAT32 can hold it: at most eleven capitals, digits and a few signs. Something fixed when nothing is left of it.
+pub fn short_label(name: str) -> str {
+    let kept = ""
+    for c in name.chars() {
+        let code: u32 = c
+        let is_plain = (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == '-' || code == '_' || code == ' '
+        if code >= 'a' && code <= 'z' { std.text.push_scalar(mut kept, code - 32) } else if is_plain { kept.push(std.text.from_scalar(code)) }
+        if kept.len() == SHORT_LEN { break }
+    }
+    let label = kept.trim()
+    if label.is_empty() { VOLUME_LABEL } else { label.clone() }
+}
+
+/// The name that the image itself has, or nothing when it has none.
+priv fn disc_name(fd: std.os.Fd, size: u64) -> str needs { std.sys.Fs } {
+    if size < DISC_NAME_AT + DISC_NAME_LEN { return "" }
+    let name = std.sys.Fs.read_exact_at(fd, DISC_NAME_AT, DISC_NAME_LEN) catch { std.sys.IoError { .. } => return "" }
+    if name.all({ byte => byte >= ' ' && byte < 0x7f }) { std.text.from_utf8_lossy(name).trim().clone() } else { "" }
+}
+
+priv const DISC_NAME_AT: u64 = 16 * BLOCK + 40
+priv const DISC_NAME_LEN: u64 = 32

@@ -1,0 +1,38 @@
+namespace setupanswers
+
+priv const MAX_NAME_UNITS: u64 = 20
+priv const FORBIDDEN: str = "\"/\\[]:|<>+=;,?*%@"
+priv const TAKEN_NAMES: [str; 48] = [
+    "none", "administrator", "administrators", "guest", "guests", "user", "users", "defaultaccount", "defaultuser0", "wdagutilityaccount",
+    "system", "local service", "network service", "local system", "service", "network", "interactive", "everyone", "anonymous logon", "authenticated users",
+    "creator owner", "creator group", "power users", "backup operators", "replicator", "self", "batch", "dialup", "proxy", "restricted",
+    "administrateur", "administrador", "administratör", "administratori", "järjestelmänvalvoja", "rendszergazda", "Администратор", "администратор",
+    "gast", "invité", "invitado", "convidado", "gäst", "vieras", "vendég", "gość", "Гость", "гость"
+]
+priv const DEVICE_NAMES: [str; 4] = ["con", "prn", "aux", "nul"]
+priv const NAME_TOO_LONG: str = "The account name is too long for Windows. Use at most $MAX_NAME_UNITS characters."
+priv const NAME_HAS_SIGNS: str = "Windows does not allow these signs in an account name: \" / \\ [ ] : | < > + = ; , ? * % @. Leave them out."
+priv const NAME_HAS_HIDDEN_CHARACTERS: str = "The account name has hidden characters, or a space at its start or end. Type it again."
+priv const NAME_ENDS_WITH_DOT: str = "Windows does not allow an account name that ends with a dot. Leave the dot out."
+priv const NAME_IS_TAKEN: str = "Windows keeps this account name for itself. Pick another name."
+
+/// Holds an account name to the rules of Windows for local accounts. An empty name asks for no account.
+priv fn check_account_name(name: str) fails { Refused } {
+    if name.is_empty() { return }
+    if drives.readable(name) != name { fail Refused { message: NAME_HAS_HIDDEN_CHARACTERS } }
+    let units: u64 = 0
+    for c in name.chars() {
+        let code: u32 = c
+        units += if code < 0x10000 { 1 } else { 2 }
+        if code == 0xfffe || code == 0xffff { fail Refused { message: NAME_HAS_HIDDEN_CHARACTERS } }
+        if FORBIDDEN.contains(std.text.from_scalar(code)) { fail Refused { message: NAME_HAS_SIGNS } }
+    }
+    if units > MAX_NAME_UNITS { fail Refused { message: NAME_TOO_LONG } }
+    if name.ends_with(".") { fail Refused { message: NAME_ENDS_WITH_DOT } }
+    if is_taken(std.text.ascii_lower_str(name)) { fail Refused { message: NAME_IS_TAKEN } }
+}
+
+priv fn is_taken(name: str) -> bool {
+    let is_numbered_port = name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.byte(3) >= '0' && name.byte(3) <= '9'
+    is_listed(TAKEN_NAMES, name) || is_listed(DEVICE_NAMES, name) || is_numbered_port
+}

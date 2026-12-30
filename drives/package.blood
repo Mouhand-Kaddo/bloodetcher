@@ -1,0 +1,4 @@
+Package {
+    name: "drives"
+    deps: [Dep { name: "etch" }]
+}

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+exec boat run --no-env --push . --timeout 3000 -- bash -lc '
+  set -e
+  tools/setup-ubuntu; tools/setup
+  curl -fsSL -o /tmp/caligula https://github.com/ifd3f/caligula/releases/download/v0.5.0/caligula-x86_64-linux &
+  curl -fsSL https://github.com/balena-io/balena-cli/releases/download/v26.3.7/balena-cli-v26.3.7-linux-x64-standalone.tar.gz | tar xz -C /tmp &
+  tools/build & wait
+  chmod +x /tmp/caligula
+  sudo -n python3 tools/benchmark.py dist/bin/bloodetcher /tmp/caligula /tmp/balena/bin/balena'

@@ -1,0 +1,285 @@
+namespace engine
+
+priv const NO_TEMPORARY_FILE: str = "There is no room to prepare the empty file system. Free some space on this computer and try again."
+priv const TOOL_FAILED: str = "The empty file system could not be prepared. Free some space on this computer or pick another file system."
+priv const IMAGE_FOLDERS: [str; 3] = ["/var/tmp", "/tmp", "/dev/shm"]
+priv const TOOL_NS: u64 = 300 * NS_PER_SECOND
+priv const NEXT_DATA: i32 = 3
+priv const NEXT_HOLE: i32 = 4
+
+@derive(Copy, Eq, Show)
+priv struct Span { at: u64, len: u64 }
+
+/// Everything a formatted drive has to hold, and which parts of the drive are written for it.
+priv linear struct Canvas {
+    stretches: Vec<blank.Stretch>
+    /// The file a tool made in place of the partition, when a tool was needed.
+    image: Vec<std.os.Fd>
+    image_at: u64
+    image_len: u64
+    spans: Vec<Span>
+}
+
+priv fn Canvas.release(move canvas: Canvas) needs { std.sys.Fs } {
+    let Canvas { image, .. } = move canvas
+    Vec.drain_with(move image) { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+priv linear struct FormatDuty { lane: Lane, shape: blank.Shape, is_full: bool, owner: Option<Account> }
+
+/// Formats every drive of the job at the same time. Whatever can be refused is refused before a drive is touched.
+priv fn format_job(job: etch.Job, desk: Desk, caller: Option<str>, open: etch.Drive -> Result<Handle, str>) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc } fails { Refused }
+{
+    blank.check_wishes(job.layout) catch { blank.Unfit { message } => fail Refused { message } }
+    let wished = job.layout.file_system
+    if blank.tool_for(wished).is_some() && blank.find_tool(wished).is_none() { fail Refused { message: blank.missing_tool(wished) } }
+    let owner: Option<Account> = if caller is .Some(who) { .Some(account_of(who)?) } else { .None }
+    let listed = list_drives(job)?
+    let guests: Vec<Guest> = []
+    let shapes: Map<u64, blank.Shape> = Map.new()
+    for i in 0..job.targets.len() {
+        match try confirm_blank(job, i, listed) {
+            .Ok((drive, shape)) => {
+                shapes.insert(i, shape)
+                guests.push(Guest { index: i, drive })
+            }
+            .Err(refusal) => desk.turn_away(i, refusal.message)
+        }
+    }
+    let opened = test_surfaces(open_guests(move guests, desk, open), job, false, desk)
+    let plan = Plan { total: 0, verify: job.verify, eject: job.eject, rate: job.max_bytes_per_second, readers: 1 }
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    Vec.drain_with(move opened) { move one =>
+        match shapes.remove(one.index) {
+            .None => one.dismiss()
+            .Some(shape) => {
+                let duty = FormatDuty { lane: lone_lane(move one, plan, desk), shape, is_full: job.layout.full_format, owner: owner.clone() }
+                match std.sys.Thread.spawn(move duty, { move own => format_drive(move own) }) {
+                    .Ok(thread) => threads.push_linear(move thread)
+                    .Err(refusal) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = move refusal
+                        let FormatDuty { lane, .. } = move arg
+                        desk.turn_away(lane.index, NO_THREAD)
+                        lane.abandon()
+                    }
+                }
+            }
+        }
+    }
+    Vec.drain_with(move threads) { move thread => std.sys.Thread.join(move thread) }
+    ""
+}
+
+priv fn confirm_blank(job: etch.Job, i: u64, listed: [etch.Drive]) -> (etch.Drive, blank.Shape) needs { std.sys.Fs } fails { drives.Unavailable } {
+    let target = job.targets[i]
+    let drive = drives.confirm(target, listed)?
+    let shape = blank.shape_for(job.layout, drive.size, blank.sector_of(drive)) catch { blank.Unfit { message } => fail drives.Unavailable { message } }
+    if drive.practice && blank.is_made_by_windows(shape.file_system) { fail drives.Unavailable { message: "Practice drives can only get FAT32 or exFAT. Pick one of these." } }
+    (etch.Drive { sequence: target.sequence, ..drive }, shape)
+}
+
+priv fn format_drive(move duty: FormatDuty) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let FormatDuty { lane, shape, is_full, owner } = move duty
+    let written = shape.stand_in()
+    see_through_and(
+        move lane,
+        { (at_work: Lane, mut gauge: Gauge) -> Result<(), Setback> => try put_blank(at_work, written, is_full, owner, mut gauge) },
+        { drive => if blank.is_made_by_windows(shape.file_system) { try have_windows_format(drive, shape) } else { .Ok(()) } },
+    )
+}
+
+priv fn put_blank(lane: Lane, shape: blank.Shape, is_full: bool, owner: Option<Account>, mut gauge: Gauge)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Setback }
+{
+    gauge.enter(.Writing, 0, lane.desk)
+    let canvas = prepare(lane, shape, is_full, owner)?
+    defer canvas.release()
+    for span in canvas.spans { gauge.total += span.len }
+    let whole = gauge.total
+    paint(lane, canvas, canvas.spans, mut gauge)?
+    gauge.enter(.Flushing, whole, lane.desk)
+    flush(lane.fd, .Stable, whole)?
+    let finish = shape.table_stretches(std.bytes.of_str(seed_of(lane)))
+    let ends = [Span { at: stretch.at, len: stretch.len } for stretch in finish]
+    canvas.stretches.append_move(move finish)
+    if lane.desk.is_stopped() { fail Setback.Stopped }
+    let unpaced = Gauge { target: lane.index, total: whole, rate: 0, stage: .Flushing, bytes: whole }
+    for end in ends {
+        paint(lane, canvas, [end], mut unpaced)?
+        flush(lane.fd, .Stable, whole)?
+    }
+    lane.fd.with { fd => forget_cached(fd, 0, 0) }
+    if lane.plan.verify || is_full {
+        gauge.enter(.Verifying, 0, lane.desk)
+        compare(lane, canvas, mut gauge)?
+    }
+    gauge.bytes = whole
+}
+
+priv fn seed_of(lane: Lane) -> str needs { std.sys.Clock } {
+    "${lane.drive.path} ${lane.drive.serial} ${lane.drive.sequence} ${std.sys.Clock.wall().ns}"
+}
+
+/// Plans the drive and lets a tool make its file system in a file, so that a failure here leaves the drive as it was.
+priv fn prepare(lane: Lane, shape: blank.Shape, is_full: bool, owner: Option<Account>) -> Canvas
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Setback }
+{
+    let (image_at, image_len) = shape.partition()
+    let stretches = shape.erasure()
+    stretches.append_move(shape.file_system_stretches(std.bytes.of_str(seed_of(lane))))
+    let spans = [Span { at: stretch.at, len: stretch.len } for stretch in stretches]
+    let image = image_for(shape, image_len, owner)?
+    for fd in image.view_linear() {
+        let at: u64 = 0
+        while next_data(fd, at, image_len) is .Some(found) {
+            spans.push(Span { at: image_at + found.at, len: found.len })
+            at = found.at + found.len
+        }
+    }
+    if is_full { spans = [Span { at: 0, len: shape.capacity }] }
+    Canvas { stretches: move stretches, image: move image, image_at, image_len, spans: join_spans(move spans) }
+}
+
+/// Sorted, and with everything that overlaps or touches joined.
+priv fn join_spans(move spans: Vec<Span>) -> Vec<Span> {
+    spans.sort_by { (a: Span, b: Span) -> Ordering => a.at.cmp(b.at) }
+    let joined: Vec<Span> = []
+    for span in spans {
+        let last = joined.len()
+        if last > 0 && span.at <= joined[last - 1].at + joined[last - 1].len {
+            joined[last - 1].len = std.num.max(joined[last - 1].len, span.at + span.len - joined[last - 1].at)
+        } else {
+            joined.push(span)
+        }
+    }
+    joined
+}
+
+priv fn next_data(fd: std.os.Fd, from: u64, len: u64) -> Option<Span> needs { std.os.Libc } {
+    if from >= len { return .None }
+    let at = fd.lseek(from.to_i64(), NEXT_DATA) catch { std.os.Errno { .. } => return .None }
+    let end = fd.lseek(at.to_i64(), NEXT_HOLE) catch { std.os.Errno { .. } => len }
+    if at >= len { .None } else { .Some(Span { at, len: std.num.min(end, len) - at }) }
+}
+
+/// The file a tool makes in place of the partition, or none when BloodEtcher makes this file system alone.
+priv fn image_for(shape: blank.Shape, len: u64, owner: Option<Account>) -> Vec<std.os.Fd> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Setback } {
+    let .Some(program) = blank.find_tool(shape.file_system) else { return Vec.new_linear() }
+    let fd = make_image(shape, program, len, owner)?
+    let image: Vec<std.os.Fd> = Vec.new_linear()
+    image.push_linear(move fd)
+    image
+}
+
+/// Runs the tool on a file without a name, which vanishes by itself once it is closed.
+priv fn make_image(shape: blank.Shape, program: str, len: u64, owner: Option<Account>) -> std.os.Fd
+    needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Setback }
+{
+    let .Some(fd) = nameless_file(len) else { fail Setback.Broken { message: NO_TEMPORARY_FILE } }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let who: Option<(str, str)> = if owner is .Some(account) { .Some((account.user.clone(), account.group.clone())) } else { .None }
+    if !runs_quietly(program, shape.tool_arguments(held_path(fd, ""), who)) { fail Setback.Broken { message: TOOL_FAILED } }
+    if shape.is_branded && shape.file_system is .Ntfs && blank.find_program("ntfscp") is .Some(copier) {
+        brand(copier, fd, "autorun.inf", shape.autorun())?
+        brand(copier, fd, "DRIVE.ICO", blank.icon_file())?
+    }
+    fd
+}
+
+priv fn brand(copier: str, image: std.os.Fd, name: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Setback } {
+    let .Some(fd) = nameless_file(bytes.len()) else { fail Setback.Broken { message: NO_TEMPORARY_FILE } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let is_copied = (try std.sys.Fs.write_at(fd, 0, bytes)).is_ok() && runs_quietly(copier, ["--force", "--quiet", held_path(image, ""), held_path(fd, ""), name.clone()])
+    if !is_copied { fail Setback.Broken { message: TOOL_FAILED } }
+}
+
+priv fn nameless_file(len: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    for folder in IMAGE_FOLDERS {
+        if (try std.os.open(folder, std.os.O_RDWR | nameless_flag(), 0x180)) is .Ok(fd) {
+            if is_shared_with_tools(fd) && (try std.sys.Fs.truncate(fd, len)).is_ok() { return .Some(move fd) }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    .None
+}
+
+priv fn nameless_flag() -> i32 {
+    match std.os.host_cpu() {
+        .X86_64 => 0x41_0000
+        .Aarch64 => 0x40_4000
+    }
+}
+
+/// The tools get nothing from the caller's surroundings. ext4 is told to write zeros instead of leaving holes, which would let old data through.
+priv fn runs_quietly(program: str, move arguments: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.args = move arguments
+    command.env = .Some(["LC_ALL=C.UTF-8", "UNIX_IO_NOZEROOUT=1"])
+    command.timeout_ns = TOOL_NS
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    output.is_some()
+}
+
+/// Puts what the drive should hold from `at` on into `buffer`.
+priv fn Canvas.compose(canvas: Canvas, at: u64, len: u64, mut buffer: Buffer) -> bool needs { std.sys.Fs } {
+    buffer.clear(len)
+    let end = at + len
+    for image in canvas.image.view_linear() {
+        let from = std.num.max(at, canvas.image_at)
+        let to = std.num.min(end, canvas.image_at + canvas.image_len)
+        if from < to {
+            let bytes = std.sys.Fs.read_exact_at(image, from - canvas.image_at, to - from) catch { std.sys.IoError { .. } => return false }
+            buffer.fill(from - at, bytes)
+        }
+    }
+    let has_image = !canvas.image.is_empty_linear()
+    for stretch in canvas.stretches {
+        let from = std.num.max(at, stretch.at)
+        let to = std.num.min(end, stretch.at + stretch.len)
+        if from >= to || (has_image && stretch.bytes.is_empty()) { continue }
+        let known = std.num.clamp(stretch.at + stretch.bytes.len(), from, to)
+        if known > from { buffer.fill(from - at, stretch.bytes.view_of()[from - stretch.at..known - stretch.at]) }
+        buffer.wipe(known - at, to - at)
+    }
+    true
+}
+
+priv fn paint(lane: Lane, canvas: Canvas, spans: [Span], mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let buffer = Buffer.new()
+    let settling = Settling { from: gauge.bytes }
+    let stride = if gauge.rate > 0 { paced_stride(gauge.rate) } else { CHUNK_BYTES }
+    for span in spans {
+        let at = span.at
+        while at < span.at + span.len {
+            let len = std.num.min(stride, span.at + span.len - at)
+            if !canvas.compose(at, len, mut buffer) { fail Setback.Broken { message: TOOL_FAILED } }
+            gauge.has_touched = true
+            (lane.fd.with { fd => try write_at(fd, at, buffer.view_to(len)) })?
+            gauge.advance(len, lane.desk)?
+            at += len
+            if !lane.is_direct && gauge.bytes - settling.from >= MAX_SETTLE_BYTES {
+                flush(lane.fd, .Ordered, at)?
+                settling.from = gauge.bytes
+            }
+        }
+    }
+}
+
+priv fn compare(lane: Lane, canvas: Canvas, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let fitting = lane.fd.with { fd => ReadBuffer.fitting(fd) }
+    let .Some(reading) = fitting else { fail unreadable_at(0) }
+    let buffer = Buffer.new()
+    for span in canvas.spans {
+        let at = span.at
+        while at < span.at + span.len {
+            let len = std.num.min(CHUNK_BYTES, span.at + span.len - at)
+            if !canvas.compose(at, len, mut buffer) { fail Setback.Broken { message: TOOL_FAILED } }
+            let found = lane.fd.with { fd => reading.fetch(fd, at, len, lane.drive.size) }
+            let .Some(bytes) = found else { fail unreadable_at(at) }
+            if bytes.view_of() != buffer.view_to(len) { fail Setback.Broken { message: "The drive did not keep what was written at ${at / MEBIBYTE} MB. It may be worn out or fake. Try another drive." } }
+            gauge.advance(len, lane.desk)?
+            at += len
+        }
+    }
+}

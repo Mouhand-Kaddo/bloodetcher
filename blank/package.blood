@@ -1,0 +1,4 @@
+Package {
+    name: "blank"
+    deps: [Dep { name: "etch" }, Dep { name: "drives" }, Dep { name: "winstick" }, Dep { name: "ntfs" }]
+}

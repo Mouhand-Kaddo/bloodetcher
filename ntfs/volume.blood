@@ -1,0 +1,248 @@
+namespace ntfs
+
+priv const FIRST_OWN_RECORD: u64 = 64
+priv const ROOT: u64 = 5
+priv const HIDDEN_SYSTEM: u32 = 0x06
+priv const ARCHIVED: u32 = 0x20
+priv const FOLDER: u32 = 0x1000_0000
+priv const MEBIBYTE: u64 = 1_048_576
+
+/// A file or folder to be on the volume. The first one stands for the top folder and is its own parent.
+pub struct Entry { pub name: str, pub parent: u64, pub size: u64, pub is_folder: bool, pub ticks: u64 }
+
+/// The partition a volume is for.
+pub struct Partition { pub first_sector: u64, pub sectors: u64, pub cluster: u64, pub label: str, pub serial: u64, pub ticks: u64 }
+
+/// An NTFS volume planned to the last byte. `front` goes to the start of the partition, each file to its run, and
+/// `spare` to the last sector.
+pub struct Volume { pub front: std.bytes.Bytes, pub runs: Vec<Run>, pub cluster: u64, pub spare: Vec<u8> }
+
+/// Where everything that NTFS keeps for itself lies.
+priv struct Shelf { boot: Run, records: Run, record_bits: Run, spare_records: Run, log: Run, kinds: Run, bits: Run, capitals: Run, security: Run, folders: Vec<Run>, end: u64 }
+
+/// Plans a volume, or answers nothing when the entries do not fit.
+pub fn Volume.plan(entries: [Entry], partition: Partition) -> Option<Volume> {
+    let cluster = partition.cluster
+    let clusters = (partition.sectors - 1) * SECTOR / cluster
+    if clusters > MOST_CLUSTERS { return .None }
+    let table = capitals()
+    let names = [name_value(entries[i], entries, i) for i in 0..entries.len()]
+    let trees = plant_all(entries, names, table, partition)
+    let records = align(FIRST_OWN_RECORD + entries.len(), std.num.max(cluster / RECORD, 1) * 8)
+    let next: u64 = 0
+    let shelf = Shelf {
+        boot: take(mut next, cluster, 8192), records: take(mut next, cluster, records * RECORD), record_bits: take(mut next, cluster, align((records + 7) / 8, 8)), spare_records: take(mut next, cluster, 4 * RECORD)
+        log: take(mut next, cluster, std.num.clamp(align(partition.sectors * SECTOR / 200, MEBIBYTE), 2 * MEBIBYTE, 64 * MEBIBYTE))
+        kinds: take(mut next, cluster, 2560), bits: take(mut next, cluster, align((clusters + 7) / 8, 8)), capitals: take(mut next, cluster, 131_072), security: take(mut next, cluster, SECURITY_COPY_AT + 256)
+        folders: [take(mut next, cluster, tree.blocks.len() * BLOCK) for tree in trees], end: 0
+    }
+    shelf.end = next
+    let runs: Vec<Run> = []
+    for entry in entries { runs.push(if entry.is_folder || entry.size == 0 { Run { first: 0, count: 0 } } else { take(mut next, cluster, entry.size) }) }
+    if next > clusters { return .None }
+    let front = std.bytes.Bytes.zeroed(shelf.end * cluster)
+    let boot = boot_sector(partition, shelf)
+    put(mut front, 0, boot)
+    let written = write_records(entries, names, trees, shelf, runs, partition, records, clusters)
+    put(mut front, shelf.records.first * cluster, written.view_of())
+    put(mut front, shelf.spare_records.first * cluster, written.view_range(0, 4 * RECORD))
+    put(mut front, shelf.record_bits.first * cluster, record_bits(records, entries.len()))
+    put(mut front, shelf.log.first * cluster, Vec.filled(shelf.log.count * cluster, 0xffu8))
+    put(mut front, shelf.kinds.first * cluster, attribute_list())
+    put(mut front, shelf.bits.first * cluster, bits_until(next, clusters))
+    let upper = std.bytes.Bytes.with_capacity(131_072)
+    for unit in table { upper.push_u16_le(unit) }
+    put(mut front, shelf.capitals.first * cluster, upper.view_of())
+    put(mut front, shelf.security.first * cluster, descriptor_stream())
+    for i in 0..trees.len() {
+        for b in 0..trees[i].blocks.len() { put(mut front, shelf.folders[i].first * cluster + b * BLOCK, trees[i].blocks[b].view_of()) }
+    }
+    .Some(Volume { front: move front, runs, cluster, spare: boot })
+}
+
+/// The next free clusters for `bytes` bytes.
+priv fn take(mut next: u64, cluster: u64, bytes: u64) -> Run {
+    let run = Run { first: next, count: (bytes + cluster - 1) / cluster }
+    next += run.count
+    run
+}
+
+/// Bits for what is in use: the first `used`, and those past the end, which are nobody's.
+priv fn bits_until(used: u64, count: u64) -> Vec<u8> {
+    let bits: Vec<u8> = Vec.filled(align((count + 7) / 8, 8), 0u8)
+    for i in 0..used / 8 { bits[i] = 0xff }
+    for i in used / 8 * 8..used { bits[i / 8] = bits[i / 8] | (1u8 << (i % 8).to_u8()) }
+    for i in count..bits.len() * 8 { set_bit(mut bits, i) }
+    bits
+}
+
+priv fn set_bit(mut bits: Vec<u8>, i: u64) { bits[i / 8] = bits[i / 8] | (1u8 << (i % 8).to_u8()) }
+
+priv fn record_bits(records: u64, own: u64) -> Vec<u8> {
+    let bits: Vec<u8> = Vec.filled(align((records + 7) / 8, 8), 0u8)
+    for i in 0..16u64 { set_bit(mut bits, i) }
+    for i in 1..own { set_bit(mut bits, FIRST_OWN_RECORD + i) }
+    bits
+}
+
+priv fn record_of(entry: u64) -> u64 { if entry == 0 { ROOT } else { FIRST_OWN_RECORD + entry } }
+
+/// The four times of a file, its size and its name, as folders and the file itself keep them.
+priv fn name_attribute(parent: u64, name: str, ticks: u64, sizes: (u64, u64), flags: u32, kind: u8) -> Vec<u8> {
+    let units = units_of(name)
+    let out = std.bytes.Bytes.zeroed(66 + units.len() * 2)
+    out.put_u64_le(0, reference(parent))
+    for i in 0..4u64 { out.put_u64_le(8 + i * 8, ticks) }
+    out.put_u64_le(40, sizes.0)
+    out.put_u64_le(48, sizes.1)
+    out.put_u32_le(56, flags)
+    out.put_u16_le(64, units.len().to_u16() | (kind.to_u16() << 8))
+    for i in 0..units.len() { out.put_u16_le(66 + i * 2, units[i]) }
+    out.into_vec()
+}
+
+priv fn name_value(entry: Entry, entries: [Entry], place: u64) -> Vec<u8> {
+    if place == 0 { return name_attribute(ROOT, ".", entry.ticks, (0, 0), FOLDER | HIDDEN_SYSTEM, 3) }
+    name_attribute(record_of(entry.parent), entry.name, entry.ticks, (0, 0), if entries[place].is_folder { FOLDER } else { ARCHIVED }, 0)
+}
+
+priv fn listing(table: [u16], name: str, record: u64, value: [u8]) -> Listing {
+    Listing { capitals: [table[unit.to_u64()] for unit in units_of(name)], body: name_entry(record, value) }
+}
+
+priv fn plant_all(entries: [Entry], names: [Vec<u8>], table: [u16], partition: Partition) -> Vec<Tree> {
+    let lists: Vec<Vec<Listing>> = [[] for _ in entries]
+    for i in 0..SYSTEM_FILES.len() { lists[0].push(listing(table, SYSTEM_FILES[i], i, system_name(i, partition))) }
+    for i in 1..entries.len() {
+        let sized = names[i].clone()
+        let bytes = std.bytes.Bytes.from_vec(move sized)
+        if !entries[i].is_folder {
+            bytes.put_u64_le(40, align(entries[i].size, partition.cluster))
+            bytes.put_u64_le(48, entries[i].size)
+        }
+        lists[entries[i].parent].push(listing(table, entries[i].name, record_of(i), bytes.view_of()))
+    }
+    [if entries[i].is_folder { plant(std.mem.take(mut lists[i]), partition.cluster, units_of(entries[i].name).len()) } else { Tree { root: [], blocks: [] } } for i in 0..entries.len()]
+}
+
+/// Windows counts the clusters of a volume in 32 bits.
+priv const MOST_CLUSTERS: u64 = 0xffff_ffff
+
+priv const SYSTEM_FILES: [str; 12] = ["$$MFT", "$$MFTMirr", "$$LogFile", "$$Volume", "$$AttrDef", ".", "$$Bitmap", "$$Boot", "$$BadClus", "$$Secure", "$$UpCase", "$$Extend"]
+
+priv fn system_name(record: u64, partition: Partition) -> Vec<u8> {
+    let is_folder = record == ROOT || record == 11
+    name_attribute(ROOT, SYSTEM_FILES[record], partition.ticks, (0, 0), HIDDEN_SYSTEM | if is_folder { FOLDER } else { 0 }, 3)
+}
+
+priv fn times_and_rights(ticks: u64, flags: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(72)
+    for i in 0..4u64 { out.put_u64_le(i * 8, ticks) }
+    out.put_u32_le(32, flags)
+    out.put_u32_le(52, SECURITY_ID)
+    resident(0x10, "", out.view_of())
+}
+
+priv fn folder_attributes(tree: Tree, run: Run, cluster: u64) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = [resident(0x90, "$$I30", tree.root)]
+    let count = tree.blocks.len()
+    if count == 0 { return parts }
+    parts.push(nonresident(0xa0, "$$I30", outside(run, count * BLOCK), cluster))
+    let bits: Vec<u8> = Vec.filled(align((count + 7) / 8, 8), 0u8)
+    for i in 0..count { set_bit(mut bits, i) }
+    parts.push(resident(0xb0, "$$I30", bits))
+    parts
+}
+
+priv fn write_records(entries: [Entry], names: [Vec<u8>], trees: [Tree], shelf: Shelf, runs: [Run], partition: Partition, records: u64, clusters: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(records * RECORD)
+    for record in 0..FIRST_OWN_RECORD + 1 { out.push_bytes(system_record(record, trees[0], shelf, partition, records, clusters).view_of()) }
+    for i in 1..entries.len() {
+        let entry = entries[i]
+        let parts: Vec<Vec<u8>> = [times_and_rights(entry.ticks, if entry.is_folder { 0 } else { ARCHIVED }), resident(0x30, "", names[i], true)]
+        if entry.is_folder {
+            for part in folder_attributes(trees[i], shelf.folders[i], partition.cluster) { parts.push(part.clone()) }
+        } else if entry.size == 0 {
+            parts.push(resident(0x80, "", []))
+        } else {
+            parts.push(nonresident(0x80, "", outside(runs[i], entry.size), partition.cluster))
+        }
+        out.push_bytes(file_record(record_of(i), if entry.is_folder { 3 } else { 1 }, 1, parts).view_of())
+    }
+    for record in FIRST_OWN_RECORD + entries.len()..records { out.push_bytes(file_record(record, 0, 0, []).view_of()) }
+    out
+}
+
+priv fn data(run: Run, bytes: u64, cluster: u64) -> Vec<u8> { nonresident(0x80, "", outside(run, bytes), cluster) }
+
+priv fn system_record(record: u64, root: Tree, shelf: Shelf, partition: Partition, records: u64, clusters: u64) -> std.bytes.Bytes {
+    if record >= 16 { return file_record(record, 0, 0, []) }
+    let cluster = partition.cluster
+    let parts: Vec<Vec<u8>> = [times_and_rights(partition.ticks, HIDDEN_SYSTEM)]
+    if record >= 12 {
+        parts.push(resident(0x80, "", []))
+        return file_record(record, 1, 0, parts)
+    }
+    parts.push(resident(0x30, "", system_name(record, partition), true))
+    match record {
+        0 => {
+            parts.push(data(shelf.records, records * RECORD, cluster))
+            parts.push(nonresident(0xb0, "", outside(shelf.record_bits, align((records + 7) / 8, 8)), cluster))
+        }
+        1 => parts.push(data(shelf.spare_records, 4 * RECORD, cluster))
+        2 => parts.push(data(shelf.log, shelf.log.count * cluster, cluster))
+        3 => {
+            let label = std.bytes.Bytes.new()
+            for unit in units_of(partition.label) { label.push_u16_le(unit) }
+            parts.push(resident(0x60, "", label.view_of()))
+            parts.push(resident(0x70, "", b"\0\0\0\0\0\0\0\0\x03\x01\0\0"))
+            parts.push(resident(0x80, "", []))
+        }
+        4 => parts.push(data(shelf.kinds, 2560, cluster))
+        5 => for part in folder_attributes(root, shelf.folders[0], cluster) { parts.push(part.clone()) }
+        6 => parts.push(data(shelf.bits, align((clusters + 7) / 8, 8), cluster))
+        7 => parts.push(data(shelf.boot, 8192, cluster))
+        8 => {
+            parts.push(resident(0x80, "", []))
+            parts.push(nonresident(0x80, "$$Bad", Outside { count: clusters, bytes: clusters * cluster, written: 0, map: hole_map(clusters) }, cluster))
+        }
+        9 => for part in security_attributes(shelf.security, cluster) { parts.push(part.clone()) }
+        10 => parts.push(data(shelf.capitals, 131_072, cluster))
+        _ => parts.push(resident(0x90, "$$I30", index_root([last_entry(.None)], false, cluster)))
+    }
+    let flags: u16 = match record {
+        5 | 11 => 3
+        9 => 9
+        _ => 1
+    }
+    file_record(record, flags, 1, parts)
+}
+
+priv fn boot_sector(partition: Partition, shelf: Shelf) -> Vec<u8> {
+    let sector = std.bytes.Bytes.zeroed(SECTOR)
+    put(mut sector, 0, b"\xeb\x52\x90NTFS    ")
+    sector.put_u16_le(11, SECTOR.to_u16())
+    sector.put_u16_le(13, (partition.cluster / SECTOR).to_u16())
+    sector.put_u16_le(21, 0xf8)
+    sector.put_u16_le(24, 63)
+    sector.put_u16_le(26, 255)
+    sector.put_u32_le(28, partition.first_sector.to_u32())
+    sector.put_u32_le(36, 0x0080_0080)
+    sector.put_u64_le(40, partition.sectors - 1)
+    sector.put_u64_le(48, shelf.records.first)
+    sector.put_u64_le(56, shelf.spare_records.first)
+    sector.put_u32_le(64, per_unit(RECORD, partition.cluster))
+    sector.put_u32_le(68, per_unit(BLOCK, partition.cluster))
+    sector.put_u64_le(72, partition.serial)
+    put(mut sector, 84, b"\xf4\xeb\xfd")
+    sector.put_u16_le(510, 0xaa55)
+    sector.into_vec()
+}
+
+/// A size in clusters, or as a negative power of two when it is smaller than one.
+priv fn per_unit(bytes: u64, cluster: u64) -> u32 {
+    if bytes >= cluster { return (bytes / cluster).to_u32() }
+    let power: u32 = 0
+    while (1u64 << power.to_u64()) < bytes { power += 1 }
+    256 - power
+}

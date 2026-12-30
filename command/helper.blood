@@ -1,0 +1,90 @@
+/// Talks to the separate writer process, which may run as administrator.
+namespace command
+
+priv const TICK_NS: u64 = 50_000_000
+priv const SIGTERM: i32 = 15
+
+/// What to do after hearing from the writer.
+@derive(Copy, Eq, Show)
+priv enum Reply { Listen, Cancel, HangUp, Dismiss }
+
+priv struct Ended { exit: std.sys.Exit, complaint: str }
+
+/// Starting the writer is a service so that tests never raise privileges.
+priv service Helper {
+    fn is_root() -> bool
+    /// The absolute path of this program.
+    fn own_path() -> str fails { std.sys.IoError }
+    /// Lets sudo ask for the password on the terminal, and answers whether it was accepted.
+    fn unlock_sudo() -> bool
+    /// Runs `command`, which may read the keyboard if it `shares_terminal`, sends it `first_line`, and hands over what it prints. An empty slice marks time passing.
+    fn converse(command: std.sys.Command, first_line: str, shares_terminal: bool, on_heard: |[u8]| -> Reply) -> Ended fails { std.sys.IoError }
+}
+
+priv layer LiveHelper(has_root: bool): Helper needs { std.sys.Process } {
+    fn is_root() -> bool { has_root }
+
+    fn own_path() -> str fails { std.sys.IoError } { std.sys.Process.self_path()? }
+
+    fn unlock_sudo() -> bool {
+        let command = std.sys.command("sudo")
+        command.args = ["-v"]
+        let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        try { std.sys.spawn_io(command, options)?.wait()? == .Code(0) } catch { std.sys.IoError { .. } => false }
+    }
+
+    fn converse(command: std.sys.Command, first_line: str, shares_terminal: bool, on_heard: |[u8]| -> Reply) -> Ended fails { std.sys.IoError } {
+        let options = std.sys.SpawnOptions { own_group: !shares_terminal, ..std.sys.SpawnOptions.piped() }
+        let child = std.sys.spawn_io(command, options)?
+        let _unsent = try child.write_all("$first_line\n")
+        let heard = std.bytes.Bytes.new()
+        while true {
+            heard.clear()
+            let is_over = try { child.read_stdout_within(mut heard, TICK_NS)? == 0 } catch { std.sys.IoError { kind, .. } => kind != .TimedOut }
+            if is_over { break }
+            match on_heard(heard.view_of()) {
+                .Listen => {}
+                .Cancel => { let _unsent = try child.write_all("${etch.CANCEL_LINE}\n") }
+                .HangUp => child.close_stdin()
+                .Dismiss => { let _already_gone = try std.sys.Process.kill(child.pid().to_u64(), SIGTERM) }
+            }
+        }
+        let output = child.close()?
+        Ended { exit: output.status, complaint: output.stderr }
+    }
+}
+
+/// The way the writer is started.
+@derive(Copy, Eq, Show)
+priv enum Route { Direct, Pkexec, Sudo, Doas, Uac }
+
+priv fn choose_route(elevate: Elevate, is_practice: bool, is_root: bool, has_desktop: bool) -> Route {
+    if is_practice || is_root { return .Direct }
+    if std.os.target() is .Windows { return if elevate is .Never { .Direct } else { .Uac } }
+    match elevate {
+        .Never => .Direct
+        .Pkexec => .Pkexec
+        .Sudo => .Sudo
+        .Doas => .Doas
+        .Auto => if has_desktop { .Pkexec } else { .Sudo }
+    }
+}
+
+priv fn has_desktop() -> bool needs { std.sys.Env } {
+    let is_remote = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some()
+    std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() || (!is_remote && std.sys.Env.var_non_empty("DISPLAY").is_some())
+}
+
+/// Without a terminal, `-n` makes sudo and doas fail instead of waiting for a password nobody can type.
+priv fn writer_command(route: Route, own_path: str, can_type: bool) -> std.sys.Command {
+    let words: Vec<str> = match route {
+        .Direct => [own_path.clone(), "--writer"]
+        .Pkexec => ["pkexec", "--disable-internal-agent", own_path.clone(), "--writer"]
+        .Uac => [own_path.clone(), win.ELEVATE_OPTION.clone()]
+        .Sudo => ["sudo", "-n", "--", own_path.clone(), "--writer"]
+        .Doas => if can_type { ["doas", "--", own_path.clone(), "--writer"] } else { ["doas", "-n", "--", own_path.clone(), "--writer"] }
+    }
+    let command = std.sys.command(words[0])
+    command.args = words.slice(1, words.len())
+    command
+}

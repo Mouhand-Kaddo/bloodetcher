@@ -1,0 +1,196 @@
+/// Unpacks an xz file from start to end without the xz tool, for systems that have none.
+namespace source
+
+priv const XZ_MAX_WINDOW: u64 = 536_870_912
+priv const XZ_HAND_OVER: u64 = 1_048_576
+priv const XZ_X86: u64 = 4
+
+/// The checksum at the end of a block. `id` says which one the file uses.
+priv struct XzSeal { id: u8, crc32: u32, crc64: u64, sha256: std.crypto.Sha256 }
+
+priv fn XzSeal.new(id: u8) -> XzSeal { XzSeal { id, crc32: 0, crc64: 0, sha256: std.crypto.Sha256.new() } }
+
+priv fn XzSeal.is_known(id: u8) -> bool { id == 0 || id == 1 || id == 4 || id == 10 }
+
+priv fn XzSeal.update(mut seal: XzSeal, bytes: [u8]) {
+    match seal.id {
+        1 => seal.crc32 = std.hash.crc32_from(seal.crc32, bytes)
+        4 => seal.crc64 = xz.crc64_from(seal.crc64, bytes)
+        10 => seal.sha256.update(bytes)
+        _ => {}
+    }
+}
+
+priv fn XzSeal.finish(mut seal: XzSeal) -> std.bytes.Bytes {
+    let sealed = std.bytes.Bytes.new()
+    match seal.id {
+        1 => sealed.push_u32_le(seal.crc32)
+        4 => sealed.push_u64_le(seal.crc64)
+        10 => sealed.push_bytes(seal.sha256.finish())
+        _ => {}
+    }
+    sealed
+}
+@derive(Copy)
+priv struct XzBlockHead { len: u64, dictionary: u64, packed: Option<u64>, unpacked: Option<u64>, jumps_from: Option<u32> }
+
+@derive(Copy)
+priv enum XzHead { Plain(XzBlockHead), Filtered, Damaged }
+
+/// What the header of one block says. `head` is the whole header.
+priv fn xz_block_head(head: [u8]) -> XzHead {
+    let body = head[..head.len() - 4]
+    if std.bytes.load_u32_le(head, body.len()) != std.hash.crc32(body) || (body[1] & 0x3c) != 0 { return .Damaged }
+    let cursor: u64 = 2
+    let sizes: [Option<u64>; 2] = [.None, .None]
+    for (i, flag) in [(0u64, 0x40u8), (1, 0x80)] {
+        if (body[1] & flag) != 0 {
+            sizes[i] = xz_read_number(body, mut cursor)
+            if sizes[i].is_none() { return .Damaged }
+        }
+    }
+    let jumps_from: Option<u32> = .None
+    let filter = xz_read_number(body, mut cursor)
+    if (body[1] & 3) == 1 && filter == .Some(XZ_X86) {
+        let options = xz_read_number(body, mut cursor) ?? 1
+        if (options != 0 && options != 4) || cursor + options > body.len() { return .Damaged }
+        jumps_from = .Some(if options == 4 { std.bytes.load_u32_le(body, cursor) } else { 0 })
+        cursor += options
+        filter = xz_read_number(body, mut cursor)
+    } else if (body[1] & 3) != 0 { return .Filtered }
+    if filter != .Some(XZ_LZMA2) { return .Filtered }
+    if cursor + 2 > body.len() || body[cursor] != 1 || body[cursor + 1] > 40 { return .Damaged }
+    let code = body[cursor + 1].to_u64()
+    if !is_zeros(body[cursor + 2..]) { return .Damaged }
+    let dictionary: u64 = if code == 40 { 0xffff_ffff } else { (2 | (code & 1)) << (code / 2 + 11) }
+    .Plain(XzBlockHead { len: head.len(), dictionary, packed: sizes[0], unpacked: sizes[1], jumps_from })
+}
+
+priv fn is_zeros(bytes: [u8]) -> bool { bytes.all { byte => byte == 0 } }
+
+fn stream_xz(fd: std.os.Fd, size: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unreadable } {
+    let _ = hint_sequential(fd)
+    let file = PackedFile.new(size)
+    while true {
+        if !stream_xz_file(mut file, fd, mut delivery, sink)? { return }
+        while true {
+            file.prepare(fd, 4, delivery.name)?
+            if file.is_over() { return }
+            if file.ready().len() < 4 { fail damaged(delivery.name) }
+            if std.bytes.load_u32_le(file.ready(), 0) != 0 { break }
+            file.pass(4)
+        }
+    }
+}
+
+/// Unpacks one of the files that may follow each other. Answers false once the sink wants no more.
+priv fn stream_xz_file(mut file: PackedFile, fd: std.os.Fd, mut delivery: Delivery, sink: |[u8]| -> bool from {}) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let name = delivery.name.clone()
+    file.need(fd, XZ_FRAME_LEN, name)?
+    let header = file.ready()[..XZ_FRAME_LEN].to_vec()
+    file.pass(XZ_FRAME_LEN)
+    let flags = header[6..8].to_vec()
+    if !has(header, 0, b"\xfd7zXZ\x00") || flags[0] != 0 || !XzSeal.is_known(flags[1]) || std.bytes.load_u32_le(header, 8) != std.hash.crc32(flags) { fail damaged(name) }
+    let index = std.bytes.Bytes.new()
+    let blocks: u64 = 0
+    while true {
+        file.need(fd, 1, name)?
+        let first = file.ready()[0]
+        if first == 0 { break }
+        let head_len = (first.to_u64() + 1) * 4
+        file.need(fd, head_len, name)?
+        let head = match xz_block_head(file.ready()[..head_len]) {
+            .Plain(head) => head
+            .Filtered => fail Unreadable { message: "$name uses an xz filter that is not supported here. Unpack it first with 7-Zip, then pick the result." }
+            .Damaged => fail damaged(name)
+        }
+        file.pass(head_len)
+        let .Some(record) = stream_xz_block(mut file, fd, head, XzSeal.new(flags[1]), mut delivery, sink)? else { return false }
+        push_xz_number(mut index, record.unpadded)
+        push_xz_number(mut index, record.unpacked)
+        blocks += 1
+    }
+    let ending = std.bytes.Bytes.new()
+    push_xz_index(mut ending, blocks, index.view_of(), flags)
+    file.need(fd, ending.len(), name)?
+    if file.ready()[..ending.len()] != ending.view_of() { fail damaged(name) }
+    file.pass(ending.len())
+    true
+}
+
+/// `.None` once the sink wants no more.
+priv fn stream_xz_block(mut file: PackedFile, fd: std.os.Fd, head: XzBlockHead, move seal: XzSeal, mut delivery: Delivery, sink: |[u8]| -> bool from {}) -> Option<XzRecord>
+    needs { std.sys.Fs } fails { Unreadable }
+{
+    let name = delivery.name.clone()
+    let known = head.unpacked ?? (delivery.expected ?? std.u64.MAX)
+    let dictionary = std.num.min(head.dictionary, std.num.max(known, 4_096))
+    if dictionary > XZ_MAX_WINDOW { fail Unreadable { message: "$name needs too much memory to unpack here. Unpack it first with 7-Zip, then pick the result." } }
+    let lzma = Lzma2.new(dictionary)
+    let jumps = X86Jumps.new(head.jumps_from ?? 0)
+    let packed: u64 = 0
+    let unpacked: u64 = 0
+    while true {
+        let (used, is_last) = unpack_lzma2_chunk(mut file, fd, mut lzma, name)?
+        packed += used
+        if is_last || lzma.fresh().len() >= XZ_HAND_OVER || !lzma.has_room() {
+            if head.jumps_from.is_some() {
+                jumps.feed(lzma.fresh())
+                if is_last { jumps.end() }
+            }
+            let fresh = if head.jumps_from.is_some() { jumps.fresh() } else { lzma.fresh() }
+            let at: u64 = 0
+            while at < fresh.len() {
+                let piece = fresh[at..std.num.min(at + XZ_HAND_OVER, fresh.len())]
+                at += piece.len()
+                seal.update(piece)
+                unpacked += piece.len()
+                if !delivery.hand_over(piece, sink)? { return .None }
+            }
+            lzma.take()
+        }
+        if is_last { break }
+    }
+    if packed != (head.packed ?? packed) || unpacked != (head.unpacked ?? unpacked) { fail damaged(name) }
+    let sealed = seal.finish()
+    let padding = (4 - packed % 4) % 4
+    file.need(fd, padding + sealed.len(), name)?
+    if !is_zeros(file.ready()[..padding]) || file.ready()[padding..padding + sealed.len()] != sealed.view_of() { fail damaged(name) }
+    file.pass(padding + sealed.len())
+    .Some(XzRecord { at: 0, unpadded: head.len + packed + sealed.len(), unpacked })
+}
+
+/// Returns how many packed bytes the chunk took and whether it was the mark at the end.
+priv fn unpack_lzma2_chunk(mut file: PackedFile, fd: std.os.Fd, mut lzma: Lzma2, name: str) -> (u64, bool) needs { std.sys.Fs } fails { Unreadable } {
+    file.prepare(fd, LZMA2_MAX_PACKED + 6, name)?
+    let ready = file.ready()
+    if ready.is_empty() { fail damaged(name) }
+    let control = ready[0].to_u64()
+    if control == 0 {
+        file.pass(1)
+        return (1, true)
+    }
+    let is_packed = control >= 0x80
+    let resets_all = control >= 0xe0 || control == 1
+    let has_properties = control >= 0xc0
+    let head: u64 = if has_properties { 6 } else if is_packed { 5 } else { 3 }
+    if (!is_packed && control > 2) || ready.len() < head || (lzma.needs_dictionary && !resets_all) { fail damaged(name) }
+    let small = std.bytes.load_u16_be(ready, 1).to_u64() + 1
+    let body = if is_packed { std.bytes.load_u16_be(ready, 3).to_u64() + 1 } else { small }
+    if ready.len() < head + body { fail damaged(name) }
+    if resets_all {
+        lzma.empty_dictionary()
+        lzma.needs_properties = true
+        lzma.needs_state = true
+    }
+    if !is_packed {
+        lzma.store(ready[head..head + body])
+    } else {
+        if has_properties && !lzma.set_properties(ready[5]) { fail damaged(name) }
+        if lzma.needs_properties || (control < 0xa0 && lzma.needs_state) { fail damaged(name) }
+        if control >= 0xa0 { lzma.reset_state() }
+        if !lzma.unpack(ready[head..head + body], ((control & 31) << 16) + small) { fail damaged(name) }
+    }
+    file.pass(head + body)
+    (head + body, false)
+}

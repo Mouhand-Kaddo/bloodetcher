@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+release=$(CDPATH='' cd -- "$1" && pwd)
+system=$2
+shift 2
+[ -d /home/user ] && [ "$(id -un)" = user ] || { echo "run: only for a throwaway boat sandbox" >&2; exit 1; }
+
+name=test-$(echo "$system" | tr -c 'a-z0-9\n' '-')
+sudo -n apparmor_parser --remove /etc/apparmor.d/usr.bin.man 2>/dev/null || true
+sudo -n modprobe scsi_debug removable=1 per_host_store=1 dev_size_mb=200 delay=0
+sudo -n udevadm settle
+sudo -n docker build --quiet --build-arg BASE="$system" --tag "$name" --file "$here/Containerfile" "$here" >/dev/null
+for package in "$@"; do
+  sudo -n docker rm --force "$name" >/dev/null 2>&1 || true
+  sudo -n docker run --detach --name "$name" --privileged --cgroupns=host --tmpfs /run --tmpfs /tmp:exec \
+    --volume /sys/fs/cgroup:/sys/fs/cgroup:rw --volume /run/udev:/run/udev:ro \
+    --volume "$release:/release:ro" --volume "$here:/test:ro" "$name" >/dev/null
+  echo "== $system $package"
+  sudo -n docker exec "$name" python3 -B /test/inside.py "$package" && status=0 || status=$?
+  mkdir -p "$HOME/pictures"
+  sudo -n docker cp "$name:/home/ada/window.png" "$HOME/pictures/$name-$package.png" >/dev/null 2>&1 || true
+  sudo -n docker rm --force "$name" >/dev/null
+  [ "$status" = 0 ] || exit "$status"
+done

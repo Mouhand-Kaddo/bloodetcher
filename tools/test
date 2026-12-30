@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+export BLOOD_CC="$test_compiler"
+[ "$(id -u)" != 0 ] || { echo "test: do not run as root, tests must not be able to reach real disks" >&2; exit 1; }
+packages=${*:-$(workspace_members)}
+logs=$(mktemp -d)
+trap 'rm -rf "$logs"' EXIT
+blood check
+for package in $packages; do
+  (
+    status=0
+    blood --db "$HOME/.cache/bloodetcher-db/$(basename "$root")/$package" test "$package/" >"$logs/$package" 2>&1 || status=$?
+    echo "$status" >"$logs/$package.status"
+  ) &
+done
+wait
+failed=0
+for package in $packages; do
+  echo "== $package"
+  if [ "$(cat "$logs/$package.status")" = 0 ]; then tail -n 1 "$logs/$package"; else cat "$logs/$package"; failed=1; fi
+done
+exit "$failed"

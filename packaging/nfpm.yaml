@@ -1,0 +1,75 @@
+name: bloodetcher
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+maintainer: Mouhand-Kaddo <73709175+Mouhand-Kaddo@users.noreply.github.com>
+description: |
+  Write OS images to USB sticks and SD cards
+  BloodEtcher writes images to several drives at once and compares every drive
+  with the image afterwards. It has a window and a terminal command.
+  Writing erases the whole drive.
+homepage: https://github.com/Mouhand-Kaddo/bloodetcher
+license: MIT
+contents:
+  - src: stage/usr
+    dst: /usr
+    type: tree
+  - src: packaging/copyright
+    dst: /usr/share/doc/bloodetcher/copyright
+    packager: deb
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.35)
+      - libgcc-s1
+      - libwayland-client0
+      - libxkbcommon0
+      - libxcb1
+      - libharfbuzz0b
+      - libfontconfig1
+      - libfreetype6
+      - util-linux
+      - coreutils
+      - pkexec | policykit-1
+      - udisks2
+    recommends:
+      - mesa-vulkan-drivers
+      - fonts-dejavu-core
+      - zenity | kdialog
+      - xz-utils
+      - bzip2
+      - e2fsprogs
+    suggests:
+      - ntfs-3g
+  rpm:
+    depends:
+      - libc.so.6(GLIBC_2.35)(64bit)
+      - libgcc_s.so.1()(64bit)
+      - libwayland-client.so.0()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxcb.so.1()(64bit)
+      - libharfbuzz.so.0()(64bit)
+      - libfontconfig.so.1()(64bit)
+      - libfreetype.so.6()(64bit)
+      - util-linux
+      - coreutils
+      - /usr/bin/pkexec
+      - udisks2
+    recommends:
+      - mesa-vulkan-drivers
+      - libvulkan_intel
+      - libvulkan_radeon
+      - libvulkan_nouveau
+      - libvulkan_lvp
+      - dejavu-sans-fonts
+      - dejavu-fonts
+      - zenity
+      - xz
+      - bzip2
+      - e2fsprogs
+rpm:
+  group: Applications/System
+  compression: zstd

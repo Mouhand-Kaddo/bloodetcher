@@ -1,0 +1,165 @@
+namespace command
+
+priv const DOWN: str = "\u{1b}[B"
+
+priv fn walk(args: [str], typed: [str]) -> Heard needs { std.sys.Fs, std.sys.Env, std.sys.Threads } fails { std.sys.IoError, std.Malformed } {
+    let chunks: Vec<str> = [progress(0, .Done, 1000), finished(1, 0, false)]
+    let quiet_first: Vec<str> = [""]
+    for piece in typed { quiet_first.push(piece.clone()) }
+    play(args, Script { listing: all_devices(), chunks, is_root: true, typed: quiet_first }, true)?
+}
+
+test "a person picks a drive, reads what is lost and presses y" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let heard = walk(["write", "IMAGE"], [" ", "\r", "", "", "y"])?
+        assert heard.exit == EXIT_OK && heard.diary.started.len() == 1
+        assert std.json.decode<etch.Job>(heard.diary.jobs[0])?.targets == [target("/dev/sdy", "S1", 8000000)]
+        assert heard.out.contains("Erase Bone Stick and write os.img?") && heard.out.contains("[y/N]")
+        assert !heard.out.contains("Home") && heard.out.contains("Spare")
+        assert heard.out.contains(LEAVE_SCREEN)
+        let two = walk(["write", "IMAGE"], [" $DOWN \r", "", "", "y"])?
+        assert std.json.decode<etch.Job>(two.diary.jobs[0])?.targets.len() == 2
+    }
+}
+
+test "anything but y writes nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        for answer in ["\r", "n", "N", "q", "\u{1b}", "\u{3}", "erase\r", "\u{1b}[200~y\u{1b}[201~", "é"] {
+            let heard = walk(["write", "IMAGE"], [" ", "\r", "", "", answer.clone()])?
+            assert heard.exit == EXIT_CANCELLED && heard.diary.started.is_empty()
+        }
+        let ends: Vec<Vec<str>> = [[], ["q"], ["\u{1b}"], ["\u{3}"], ["\r", "", "x\u{0}\u{1b}[5~", "\r"], [" ", "\r"], ["SIGTERM", " ", "\r", "", "", "y"]]
+        for typed in ends {
+            let heard = walk(["write", "IMAGE"], typed)?
+            assert heard.exit == EXIT_CANCELLED && heard.diary.started.is_empty()
+        }
+    }
+}
+
+test "keys from the step before cannot answer the question" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        for typed in [[" ", "\ry"].to_vec(), [" ", "\r", "y"].to_vec(), [" ", "\r", "", "y", "", "y"].to_vec()] {
+            assert walk(["write", "IMAGE"], typed)?.diary.started.is_empty()
+        }
+    }
+}
+
+test "a paste that comes in pieces cannot answer the question" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let start = "\u{1b}[200~http://x/"
+        for pasted in [[start.clone(), "", "", "my file\u{1b}[201~"].to_vec(), [start.clone(), "", "", "", "y", "", "", "y"].to_vec(), ["my file"].to_vec()] {
+            let typed: Vec<str> = [" ", "\r", "", ""]
+            typed.append_cloned(pasted)
+            typed.append_cloned(["", "", "\u{3}"])
+            let heard = walk(["write", "IMAGE"], typed)?
+            assert heard.exit == EXIT_CANCELLED && heard.diary.started.is_empty()
+        }
+        let stuck = walk(["write", "IMAGE"], [" ", "\r", "", "", start, "", "", "", "", "", "", "", "", "", "", "\u{3}", "", "", "\u{1b}[201~", "", "", "", "y"])?
+        assert stuck.exit == EXIT_CANCELLED && stuck.diary.started.is_empty()
+    }
+}
+
+test "a built-in drive needs its name typed before the question" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let to_built_in = "$DOWN$DOWN \r"
+        assert walk(["write", "IMAGE"], [to_built_in.clone(), "", "", "y", "\r", "", "", "y"])?.diary.started.is_empty()
+        assert walk(["write", "IMAGE"], [to_built_in.clone(), "", "", "spare", "\r", "", "", "n"])?.diary.started.is_empty()
+        assert walk(["write", "IMAGE"], [to_built_in, "", "", " spare ", "\r", "", "", "y"])?.exit == EXIT_OK
+    }
+}
+
+test "a drive is emptied or saved the same way" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let emptied = walk(["format"], [" ", "\r", "", "", "y"])?
+        assert emptied.exit == EXIT_OK && emptied.out.contains("and format it?")
+        assert std.json.decode<etch.Job>(emptied.diary.jobs[0])?.task == .Format
+        let dir = std.r#test.TempDir.with_prefix("save")?
+        defer dir.close()?
+        let file = dir.join("copy.img")?
+        let saved = walk(["save"], ["\r", "/no/such/x.img", "\r", "\u{15}", file.clone(), "\r", "", "", "y"])?
+        assert saved.exit == EXIT_OK && saved.out.contains("no such folder") || saved.out.contains("could not be opened")
+        let job = std.json.decode<etch.Job>(saved.diary.jobs[0])?
+        assert job.task == .Save && base_name(job.image) == "copy.img"
+    }
+}
+
+test "nobody is asked without a terminal, with JSON or with a drive named" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: [], typed: ["", " ", "\r", "", "", "y"], is_root: true }
+        for args in [["write", "IMAGE"].to_vec(), ["write"].to_vec()] {
+            let piped = play(args, script, false)?
+            assert piped.exit == EXIT_USAGE && piped.diary.entered == 0 && piped.diary.started.is_empty()
+            let words = args.clone()
+            words.push("--json")
+            assert play(words, script, true)?.exit == EXIT_USAGE
+        }
+        let named = play(["write", "IMAGE", "--to", "/dev/sdy"], script, true)?
+        assert named.exit == EXIT_PLAN && named.diary.entered == 0 && named.diary.started.is_empty()
+    }
+}
+
+test "a missing image is asked for until it can be read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("walk")?
+        defer dir.close()?
+        let image = dir.join("my os.img")?
+        std.sys.write_text(image, "0123456789")?
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", dir.path().clone()), ("USERPROFILE", dir.path().clone()), ("TERM", "xterm")])?) } {
+            let is_windows = std.os.target() is .Windows
+            let bare: str = if is_windows { "\"$image\"" } else { image.replace(" ", "\\ ") }
+            let address: str = if is_windows { "file:///${image.replace(r#"\"#, "/").replace(" ", "%20")}" } else { "file://${image.replace(" ", "%20")}" }
+            for typed in ["'$image'", bare, "~/my os.img", address] {
+                let heard = walk(["write"], ["/no/such.iso", "\r", "\u{15}", typed.clone(), "\r", " ", "\r", "", "", "y"])?
+                assert heard.exit == EXIT_OK && heard.out.contains("There is no such file.")
+            }
+        }
+        std.sys.Fs.make_dir_all(dir.join("Downloads")?)?
+        std.sys.write_text(dir.join("Downloads/found.iso.xz")?, "0123456789")?
+        std.sys.write_text(dir.join("Downloads/notes.txt")?, "0123456789")?
+        let found = [base_name(image.path) for image in images_in([".", dir.join("Downloads")?])]
+        assert found.contains("found.iso.xz") && !found.contains("notes.txt")
+    }
+}
+
+test "a checksum is compared before anything is erased" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let script = Script { listing: all_devices(), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true }
+        let good = ["write", "IMAGE", "--to", "/dev/sdy", "--plan", "CURRENT", "--json", "--checksum"]
+        for value in [DIGITS_SHA256.clone(), "sha512:$DIGITS_SHA512"] {
+            let words = good.to_vec()
+            words.push(value.clone())
+            let heard = play(words, script, false)?
+            assert heard.exit == EXIT_OK
+            let job = std.json.decode<etch.Job>(heard.diary.jobs[0])?
+            assert job.checksum.ends_with(value) && job.checksum.starts_with("sha") && job.image_size == 10
+        }
+        for verb in ["write", "plan"] {
+            let heard = play([verb.clone(), "IMAGE", "--to", "/dev/sdy", "--json", "--checksum", zeros(64)], script, false)?
+            assert heard.exit == EXIT_UNSAFE && error_code(heard)? == "checksum_mismatch" && heard.diary.started.is_empty()
+        }
+        assert play(["inspect", "IMAGE", "--checksum", zeros(64)], script, false)?.exit == EXIT_UNSAFE
+        assert play(["inspect", "IMAGE", "--checksum", "nope"], script, false)?.exit == EXIT_USAGE
+        assert play(["inspect", "IMAGE", "--checksum-file", "/no/such"], script, false)?.exit == EXIT_FAILED
+    }
+}
+
+test "a checksum file beside the image is offered but not trusted silently" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("beside")?
+        defer dir.close()?
+        let image = dir.join("os.img")?
+        std.sys.write_text(image, "0123456789")?
+        let sums = dir.join("SHA256SUMS")?
+        std.sys.write_text(sums, "${zeros(64)}  os.img\n")?
+        let script = Script { listing: all_devices(), chunks: [] }
+        let plan = play(["plan", image.clone(), "--to", "/dev/sdy"], script, false)?
+        assert plan.exit == EXIT_OK && plan.err.contains("--checksum-file")
+        assert play(["plan", image.clone(), "--to", "/dev/sdy", "--json"], script, false)?.out.contains("\"checksum_file_beside\":${std.json.encode(sums)}")
+        assert walk(["write", image.clone()], ["", "", "n", " ", "\r", "", "", "y"])?.exit == EXIT_OK
+        let refused = walk(["write", image.clone()], ["", "", "y", " ", "\r", "", "", "y"])?
+        assert refused.exit == EXIT_UNSAFE && refused.diary.started.is_empty()
+        std.sys.write_text(sums, "$DIGITS_SHA256  os.img\n")?
+        let checked = walk(["write", image.clone()], ["", "", "y", "", "", " ", "\r", "", "", "y"])?
+        assert checked.exit == EXIT_OK && checked.out.contains("matches sha256")
+    }
+}

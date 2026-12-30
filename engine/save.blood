@@ -1,0 +1,133 @@
+namespace engine
+
+priv const QUOTA_REACHED: i32 = 122
+priv const ONE_AT_A_TIME: str = "Only one drive can be saved into a file. Pick one drive."
+priv const FILE_DIFFERS: str = "The new file does not hold what was read from the drive, so it was removed. The disk with this folder may be failing. Choose another disk and try again."
+
+/// Where one piece of the drive is in the file.
+@derive(Copy)
+priv struct Part { at: u64, len: u64, digest: u64 }
+
+/// Copies one drive into a new file that belongs to the caller. The drive is unmounted first, never by force, and then only read.
+priv fn save_job(job: etch.Job, desk: Desk, caller: Option<str>, open: etch.Drive -> Result<Handle, str>) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc } fails { Refused }
+{
+    if job.targets.len() != 1 { fail Refused { message: ONE_AT_A_TIME } }
+    let wrapping = wrapping_for(job.image)?
+    let wanted = real_place(job.image)?
+    let owner: Option<Account> = if caller is .Some(who) { .Some(account_of(who)?) } else { .None }
+    let listed = list_drives(job)?
+    let drive = drives.confirm_reading(job.targets[0], listed, wanted) catch { drives.Unavailable { message } => fail Refused { message } }
+    let size = drive.size
+    if wrapping is .Vhd && size > LARGEST_VHD { fail Refused { message: TOO_LARGE_FOR_VHD } }
+    let file = make_file(wanted, owner)?
+    if !wrapping.is_packed() && (try file.check_room(size + if wrapping is .Vhd { VHD_FOOTER } else { 0 })) is .Err(refusal) {
+        file.release()
+        fail refusal
+    }
+    let opened = open_guests([Guest { index: 0, drive: etch.Drive { sequence: job.targets[0].sequence, ..drive } }], desk, open)
+    let plan = Plan { total: size, verify: job.verify, eject: job.eject, rate: job.max_bytes_per_second, readers: 1 }
+    let digest = ""
+    Vec.drain_with(move opened) { move one =>
+        see_through(lone_lane(move one, plan, desk)) { (at_work: Lane, mut gauge: Gauge) -> Result<(), Setback> => try copy_out(at_work, mut file, wrapping, mut digest, mut gauge) }
+    }
+    file.release()
+    digest
+}
+
+priv fn copy_out(lane: Lane, mut file: NewFile, wrapping: Wrapping, mut digest: str, mut gauge: Gauge)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.os.Libc } fails { Setback }
+{
+    let crew = Packers.start(wrapping)?
+    defer crew.dismiss()
+    gauge.enter(.Writing, 0, lane.desk)
+    let hasher = std.hash.Blake3.new()
+    let parts = fill_file(lane, file, mut crew, mut hasher, mut gauge)?
+    let end = if parts.is_empty() { 0 } else { parts[parts.len() - 1].at + parts[parts.len() - 1].len }
+    if wrapping is .Vhd {
+        let now = std.sys.Clock.wall().ns
+        let id = std.hash.blake3(std.bytes.of_str(seed_of(lane)))
+        append(file, end, vhd_footer(lane.drive.size, (std.num.max(now, 0) / 1_000_000_000).to_u64(), id))?
+    }
+    gauge.enter(.Flushing, lane.drive.size, lane.desk)
+    std.sys.Fs.sync(file.fd, .Stable) catch { std.sys.IoError { kind, .. } => fail file_problem(kind) }
+    forget_cached(file.fd, 0, 0)
+    if lane.plan.verify {
+        gauge.enter(.Verifying, 0, lane.desk)
+        check_file(lane, file, mut crew, parts, mut gauge)?
+    }
+    if lane.desk.is_stopped() { fail Setback.Stopped }
+    file.keep() catch { Refused { message } => fail Setback.Broken { message } }
+    digest = std.enc.hex_str(hasher.finish())
+}
+
+/// Reads the drive once from start to end and puts every piece into the file in the same order.
+priv fn fill_file(lane: Lane, file: NewFile, mut crew: Packers, mut hasher: std.hash.Blake3, mut gauge: Gauge) -> Vec<Part>
+    needs { std.sys.Fs, std.sys.Clock } fails { Setback }
+{
+    let fitting = lane.fd.with { fd => ReadBuffer.fitting(fd) }
+    let .Some(reading) = fitting else { fail lost_sector(0) }
+    let parts: Vec<Part> = []
+    let size = lane.drive.size
+    let at: u64 = 0
+    let end: u64 = 0
+    while at < size || !crew.is_idle() {
+        if at < size && !crew.is_busy() {
+            let plain = read_piece(lane, mut reading, at, std.num.min(CHUNK_BYTES, size - at))?
+            hasher.update(plain)
+            at += plain.len()
+            gauge.advance(plain.len(), lane.desk)?
+            crew.give(.Pack(move plain))
+            continue
+        }
+        let done = crew.take()
+        let .Some(digest) = done.digest else { fail Setback.Broken { message: NO_THREAD } }
+        append(file, end, done.bytes)?
+        parts.push(Part { at: end, len: done.bytes.len(), digest })
+        end += done.bytes.len()
+        gauge.tick(lane.desk)?
+    }
+    parts
+}
+
+priv fn read_piece(lane: Lane, mut reading: ReadBuffer, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let found = lane.fd.with { fd => reading.fetch(fd, at, len, lane.drive.size) }
+    if move found is .Some(bytes) { return bytes }
+    let sector = blank.sector_of(lane.drive)
+    let bad = lane.fd.with { fd => reading.find_bad_sector(fd, at, at + len, sector) }
+    fail lost_sector(bad ?? at / sector)
+}
+
+priv fn lost_sector(sector: u64) -> Setback {
+    .Broken { message: "The drive could not be read at sector $sector, so no file was made. Plug it in again and retry. If it stops there again, the drive is damaged." }
+}
+
+priv fn append(file: NewFile, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Setback } {
+    let _ = std.sys.Fs.write_at(file.fd, at, bytes) catch { std.sys.IoError { kind, .. } => fail file_problem(kind) }
+}
+
+priv fn file_problem(kind: std.sys.IoKind) -> Setback {
+    let is_too_long = kind is .Other { code } && code == std.os.EFBIG
+    .Broken { message: if is_too_long { FILE_TOO_LONG } else if is_disk_full(kind) { DISK_FULL } else { "The new file could not be written, so it was removed. Check the disk with this folder or choose another one." } }
+}
+
+priv fn is_disk_full(kind: std.sys.IoKind) -> bool { kind is .Other { code } && (code == std.os.ENOSPC || code == QUOTA_REACHED) }
+
+/// Reads the file back and holds every piece against the digest of what came from the drive.
+priv fn check_file(lane: Lane, file: NewFile, mut crew: Packers, parts: [Part], mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let next: u64 = 0
+    let checked: u64 = 0
+    while checked < parts.len() {
+        if next < parts.len() && !crew.is_busy() {
+            let packed = std.sys.Fs.read_exact_at(file.fd, parts[next].at, parts[next].len) catch { std.sys.IoError { .. } => fail Setback.Broken { message: FILE_DIFFERS } }
+            crew.give(.Check { packed: move packed, len: piece_len(lane, next) })
+            next += 1
+            continue
+        }
+        if crew.take().digest != .Some(parts[checked].digest) { fail Setback.Broken { message: FILE_DIFFERS } }
+        gauge.advance(piece_len(lane, checked), lane.desk)?
+        checked += 1
+    }
+}
+
+priv fn piece_len(lane: Lane, i: u64) -> u64 { std.num.min(CHUNK_BYTES, lane.drive.size - i * CHUNK_BYTES) }

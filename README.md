@@ -2,4 +2,133 @@
 
 # BloodEtcher
 
-Created in [T3 Code](https://t3.codes).
+Writes operating system images to USB sticks and SD cards on Linux and Windows, several at once, and compares every one with the image afterwards. It has a window and a terminal command.
+
+<img src="docs/writing.png" width="720" alt="BloodEtcher writing one image to several drives">
+
+**Writing erases the whole drive.** BloodEtcher will not let you pick system drives, and it asks before it writes. Still check the name and size of the drive yourself.
+
+It is new. It is written in [Blood](https://blood-lang.org), a language that is still in pre-alpha, and AI agents wrote much of the code. It was tested mostly on fake and virtual drives, and on one model of real USB stick. Keep a backup of anything you cannot lose.
+
+## Install
+
+Get a file from the [releases](https://github.com/Mouhand-Kaddo/bloodetcher/releases). They are for 64-bit Intel and AMD computers.
+
+| System | File | Then |
+|---|---|---|
+| Windows 10 and 11 | `-windows-x64-setup.exe` | start it |
+| Windows, without installing | `-windows-x64.zip` | unpack it and start `bloodetcher.exe` |
+| Debian 12, Ubuntu 22.04 and newer | `.deb` | `sudo apt install ./bloodetcher_*_amd64.deb` |
+| Fedora 44, openSUSE Tumbleweed | `.rpm` | `sudo dnf install ./bloodetcher-*.x86_64.rpm`, or `sudo zypper install --allow-unsigned-rpm` with the same file |
+| Other Linux | `.AppImage` | make it executable and start it |
+| Other Linux, without FUSE | `.tar.gz` | unpack it and start `bin/bloodetcher` |
+
+Prefer the `.deb` or `.rpm` where you can: they put the program where only an administrator can change it. The AppImage and the unpacked folder ask for your password too, but any program you run could replace them first.
+
+On Windows, the files are not signed. Windows warns about an unknown publisher: choose *More info*, then *Run anyway*. The installer puts the program where only an administrator can change it. With the zip, use a folder that other programs and people cannot write to. Windows asks for administrator rights each time you write, format or save a drive.
+
+To check that a file was built from this repository: `gh attestation verify FILE --repo Mouhand-Kaddo/bloodetcher`.
+
+## What it does
+
+- **Images:** `.img`, `.iso` and other raw images, plain or packed as gzip, xz, zstd, bzip2 or zip. They are unpacked while writing.
+- **Windows:** a Windows install ISO becomes a working install stick with nothing to set. It starts computers with UEFI, also with Secure Boot on, and old BIOS computers when the ISO has files for them. A packed one is unpacked to your cache folder first, and one rebuilt without UDF works unless its file names were cut off.
+- **Options when you want them:** everything is automatic until you open More options. It shows only what fits the image, says what Automatic picks, and will not let you choose things that cannot work together.
+- **Parallel:** the image is read and unpacked once, and each drive has its own writer. All drives are verified at the same time. A drive that fails does not hold up the others.
+- **Drive test:** on request, every drive is filled with random data and read back before it is written or formatted. That finds bad blocks, and fake sticks with their real size, most of them within seconds.
+- **Any way in:** drop an image on the window, choose it, paste it with Ctrl+V, or pick one of the newest from Downloads.
+- **Careful:** system drives cannot be picked. The writer checks the drive's path, serial number and size again right before it writes, and refuses a drive that changed.
+- **Least privilege:** the window runs as you. Only the writer asks for your password, or on Windows for administrator rights.
+
+## Limits
+
+- No macOS, and no Linux or Windows on ARM.
+- On Linux, the window needs a working Vulkan driver. The terminal command does not.
+- On Windows, drives cannot be formatted as ext4 or ReFS.
+- Windows sticks started in virtual machines, with old BIOS and with UEFI and Secure Boot; one of them was a real USB stick. No physical computer was tried.
+- The Windows version was tried on one computer with Windows 11, with virtual disks and a real USB stick. Not tried there: Windows 10, accounts without administrator rights, and starting a computer from a stick it made.
+
+BloodEtcher is not connected to balena or balenaEtcher.
+
+## Build it, and try it without a USB stick
+
+```sh
+tools/setup      # Blood 0.0.28 and wgpu-native, both checksum-verified
+tools/build
+tools/practice   # files in practice/ stand in for drives
+```
+
+You need Clang 19 or newer, a Vulkan driver, `lsblk`, `pkexec`, `udisksctl`, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. `zenity` or `kdialog` gives you the file picker; `xz` and `bzip2` unpack those formats.
+
+## Use it on real drives
+
+```sh
+dist/bin/bloodetcher                 # or: dist/bin/bloodetcher ~/Downloads/some.iso
+sudo tools/install                   # optional: adds it to /usr and your app launcher
+```
+
+## On Windows
+
+You need Windows 10 or 11 on x86-64, PowerShell 7, Blood 0.0.28 and Clang 19 or newer. Nothing else has to be installed to run the result.
+
+```powershell
+tools/build.ps1       # makes dist/windows, a folder that runs from anywhere
+tools/practice.ps1    # files in practice/ stand in for drives
+tools/check.ps1       # lints, rules and tests, in a normal terminal
+tools/test-disks.ps1  # the real writer on virtual disks, in an administrator terminal
+tools/test-install-stick.ps1 ISO  # a real Windows ISO on a virtual disk, compared file by file; -Options and -Packed test more
+```
+
+`bloodetcher.exe` opens the window. `bloodetcher.com` is the same program for terminals, and typing `bloodetcher` finds it. Drives are named `\\.\PhysicalDrive2` or by letter, such as `E:`. Everything works as on Linux, except that ext4 and ReFS are not offered when formatting; FAT32 and exFAT are made by BloodEtcher, NTFS and UDF by Windows itself.
+
+## In the terminal
+
+<img src="docs/terminal.png" width="720" alt="BloodEtcher writing one image to three drives in a terminal">
+
+```sh
+bloodetcher write                                # one screen from choosing to done
+bloodetcher drives --json                        # everything also speaks JSON, for scripts and agents
+bloodetcher inspect some.iso --checksums         # MD5, SHA-1, SHA-256 and SHA-512, in one read
+bloodetcher plan some.iso --to /dev/sdX          # shows what would be erased, and a plan id
+bloodetcher write some.iso --to /dev/sdX --plan ID
+bloodetcher format --to /dev/sdX                 # plans to format a drive; add --plan ID to do it
+bloodetcher save stick.img --from /dev/sdX       # plans to copy a drive into a file
+```
+
+`write`, `format` and `save` only run with the id of a plan that still matches the image and the drives. There is no force option. Agents can read [skills/bloodetcher/SKILL.md](skills/bloodetcher/SKILL.md) or run `bloodetcher guide`.
+
+## How it fits together
+
+| Folder | Does |
+|---|---|
+| `etch` | Types shared by every package, and the messages between window and writer |
+| `drives` | Lists drives, decides which are unsafe, unmounts and ejects |
+| `winstick` | Recognises Windows ISOs and builds the install stick: partitions, start code for old BIOS, FAT32, split `install.wim` |
+| `setupanswers` | Writes the answer file that lets Windows Setup skip its checks and questions |
+| `windisc` | Makes small Windows images for tests |
+| `ntfs` | Plans an NTFS volume with its files, down to the last byte |
+| `blank` | Plans empty drives: partition table, FAT32 and exFAT, and what the tools for other file systems are asked |
+| `source` | Recognises and unpacks images |
+| `engine` | Writes, formats, saves and verifies in parallel; also the privileged writer process |
+| `command` | The terminal commands |
+| `win` | What only Windows can do: raw disks, locks, UAC, formatting as NTFS and UDF, and the file pickers |
+| `app` | The window |
+
+## Tests
+
+```sh
+tools/check                # every lint, rule and test; the commit hook and CI run it too
+tools/test                 # only the tests, in parallel, on this machine
+tools/test-boat            # the same, one boat.dev sandbox per package
+tools/test-block-devices   # the real writer as root, on fake SCSI disks in a sandbox
+tools/test-windows-stick URL   # builds sticks from a real Windows ISO in a sandbox
+tools/benchmark            # speed against Caligula and balena CLI, in a sandbox
+```
+
+## Releases
+
+`packaging/build` makes the Linux files in `dist/release` with Docker, on Ubuntu 22.04. `packaging/test/run dist/release debian:13 deb appimage tarball` installs, uses and removes them, inside a sandbox. The version number is `VERSION` in `app/app.blood`; `packaging/windows/build.ps1` makes the Windows files on Windows, with Inno Setup. Pushing the tag `v` plus the version number makes both and puts them into a draft release. Starting the `release` workflow by hand builds the files without a release.
+
+## Licence
+
+[MIT](LICENSE). What the released files contain from others is listed in [THIRD_PARTY.md](THIRD_PARTY.md).

@@ -1,0 +1,5 @@
+Package {
+    name: "source"
+    deps: [Dep { name: "etch" }, Dep { name: "winstick" }, Dep { name: "xz", source: .Blood }]
+    test_deps: [Dep { name: "windisc" }]
+}

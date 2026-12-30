@@ -1,0 +1,152 @@
+namespace source
+
+priv const ZIP_END_LEN: u64 = 22
+priv const ZIP_MAX_COMMENT: u64 = 65_535
+priv const ZIP64_LOCATOR_LEN: u64 = 20
+priv const ZIP64_END_LEN: u64 = 56
+priv const ZIP_ENTRY_LEN: u64 = 46
+priv const ZIP_LOCAL_LEN: u64 = 30
+priv const ZIP_MAX_DIRECTORY: u64 = 8_388_608
+priv const ZIP_IN_ZIP64: u64 = 0xffff_ffff
+priv const ZIP_STORED: u16 = 0
+priv const ZIP_DEFLATED: u16 = 8
+priv const GZIP_HEADER: [u8; 10] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03"
+
+@derive(Copy)
+priv struct ZipDirectory { at: u64, len: u64 }
+
+@derive(Copy)
+priv struct ZipEntry { method: u16, encrypted: bool, crc: u32, packed: u64, unpacked: u64, header_at: u64 }
+
+priv fn stream_zip(fd: std.os.Fd, size: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unreadable } {
+    let entry = zip_find_image(fd, size, delivery.name)?
+    let start = zip_data_start(fd, size, entry, delivery.name)?
+    if entry.method == ZIP_STORED {
+        let crc = stream_range(fd, start, entry.packed, mut delivery, sink)?
+        if !delivery.stopped && crc != entry.crc { fail damaged(delivery.name) }
+        return
+    }
+    let inflater = Inflater.new()
+    if !inflater.feed(GZIP_HEADER, mut delivery, sink)? { return }
+    if !inflater.feed_range(fd, start, entry.packed, mut delivery, sink)? { return }
+    let trailer = std.bytes.Bytes.with_capacity(8)
+    trailer.push_u32_le(entry.crc)
+    trailer.push_u32_le(entry.unpacked.to_u32())
+    if inflater.feed(trailer.view_of(), mut delivery, sink)? { inflater.finish(mut delivery, sink)? }
+}
+
+priv fn zip_find_image(fd: std.os.Fd, size: u64, name: str) -> ZipEntry needs { std.sys.Fs } fails { Unreadable } {
+    let directory = zip_find_directory(fd, size, name)?
+    if !fits(directory.at, directory.len, size) { fail damaged(name) }
+    if directory.len > ZIP_MAX_DIRECTORY { fail zip_holds_many(name) }
+    let bytes = read_range(fd, directory.at, directory.len, name)?
+    let entries = bytes.view_of()
+    let found: Option<ZipEntry> = .None
+    let at: u64 = 0
+    while at < entries.len() {
+        if !fits(at, ZIP_ENTRY_LEN, entries.len()) || !has(entries, at, b"PK\x01\x02") { fail damaged(name) }
+        let name_len = std.bytes.load_u16_le(entries, at + 28).to_u64()
+        let extra_len = std.bytes.load_u16_le(entries, at + 30).to_u64()
+        let comment_len = std.bytes.load_u16_le(entries, at + 32).to_u64()
+        let entry_len = ZIP_ENTRY_LEN + name_len + extra_len + comment_len
+        if !fits(at, entry_len, entries.len()) { fail damaged(name) }
+        let entry = entries[at..at + entry_len]
+        at += entry_len
+        if !zip_is_regular_file(entry, entry[ZIP_ENTRY_LEN..ZIP_ENTRY_LEN + name_len]) { continue }
+        if found.is_some() { fail zip_holds_many(name) }
+        let .Some(parsed) = zip_parse_entry(entry, name_len, extra_len) else { fail damaged(name) }
+        found = .Some(parsed)
+    }
+    let .Some(image) = found else { fail Unreadable { message: "$name has no image inside. Pick another file." } }
+    if image.encrypted { fail Unreadable { message: "$name is protected with a password. Unpack it first, then pick the image inside." } }
+    if image.method != ZIP_STORED && image.method != ZIP_DEFLATED {
+        fail Unreadable { message: "$name uses a kind of zip compression that is not supported. Unpack it first, then pick the image inside." }
+    }
+    if image.method == ZIP_STORED && image.packed != image.unpacked { fail damaged(name) }
+    image
+}
+
+priv fn zip_holds_many(name: str) -> Unreadable {
+    Unreadable { message: "$name holds more than one file. Unpack it first, then pick the image inside." }
+}
+
+priv fn zip_is_regular_file(entry: [u8], entry_name: [u8]) -> bool {
+    if entry_name.len() == 0 || entry_name[entry_name.len() - 1] == '/' || std.bytes.starts_with(entry_name, b"__MACOSX/") { return false }
+    let made_on_unix = entry[5] == 3
+    let file_type = std.bytes.load_u16_le(entry, 40) & 0xf000
+    !made_on_unix || file_type == 0 || file_type == 0x8000
+}
+
+priv fn zip_parse_entry(entry: [u8], name_len: u64, extra_len: u64) -> Option<ZipEntry> {
+    let extra_at = ZIP_ENTRY_LEN + name_len
+    let wide = zip64_fields(entry[extra_at..extra_at + extra_len])
+    let at: u64 = 0
+    let unpacked = zip_widen(std.bytes.load_u32_le(entry, 24).to_u64(), wide, mut at)?
+    let packed = zip_widen(std.bytes.load_u32_le(entry, 20).to_u64(), wide, mut at)?
+    let header_at = zip_widen(std.bytes.load_u32_le(entry, 42).to_u64(), wide, mut at)?
+    .Some(ZipEntry {
+        method: std.bytes.load_u16_le(entry, 10)
+        encrypted: std.bytes.load_u16_le(entry, 8) & 1 == 1
+        crc: std.bytes.load_u32_le(entry, 16)
+        packed, unpacked, header_at
+    })
+}
+
+priv fn zip64_fields(extra: [u8]) -> [u8] {
+    let at: u64 = 0
+    while fits(at, 4, extra.len()) {
+        let kind = std.bytes.load_u16_le(extra, at)
+        let len = std.bytes.load_u16_le(extra, at + 2).to_u64()
+        if !fits(at + 4, len, extra.len()) { break }
+        if kind == 1 { return extra[at + 4..at + 4 + len] }
+        at += 4 + len
+    }
+    extra[..0]
+}
+
+priv fn zip_widen(narrow: u64, wide: [u8], mut at: u64) -> Option<u64> {
+    if narrow != ZIP_IN_ZIP64 { return .Some(narrow) }
+    if !fits(at, 8, wide.len()) { return .None }
+    at += 8
+    .Some(std.bytes.load_u64_le(wide, at - 8))
+}
+
+priv fn zip_find_directory(fd: std.os.Fd, size: u64, name: str) -> ZipDirectory needs { std.sys.Fs } fails { Unreadable } {
+    let tail_len = std.num.min(size, ZIP64_LOCATOR_LEN + ZIP_END_LEN + ZIP_MAX_COMMENT)
+    let tail_bytes = read_range(fd, size - tail_len, tail_len, name)?
+    let tail = tail_bytes.view_of()
+    let .Some(end_at) = zip_find_end(tail) else { fail damaged(name) }
+    let narrow = ZipDirectory {
+        at: std.bytes.load_u32_le(tail, end_at + 16).to_u64()
+        len: std.bytes.load_u32_le(tail, end_at + 12).to_u64()
+    }
+    let has_locator = end_at >= ZIP64_LOCATOR_LEN && has(tail, end_at - ZIP64_LOCATOR_LEN, b"PK\x06\x07")
+    if !has_locator { return narrow }
+    let wide_at = std.bytes.load_u64_le(tail, end_at - ZIP64_LOCATOR_LEN + 8)
+    if !fits(wide_at, ZIP64_END_LEN, size) { fail damaged(name) }
+    let wide = read_range(fd, wide_at, ZIP64_END_LEN, name)?
+    if !has(wide.view_of(), 0, b"PK\x06\x06") || wide.len() != ZIP64_END_LEN { fail damaged(name) }
+    ZipDirectory { at: std.bytes.load_u64_le(wide.view_of(), 48), len: std.bytes.load_u64_le(wide.view_of(), 40) }
+}
+
+priv fn zip_find_end(tail: [u8]) -> Option<u64> {
+    if tail.len() < ZIP_END_LEN { return .None }
+    let at = tail.len() - ZIP_END_LEN
+    while true {
+        if has(tail, at, b"PK\x05\x06") && fits(at + ZIP_END_LEN, std.bytes.load_u16_le(tail, at + 20).to_u64(), tail.len()) { return .Some(at) }
+        if at == 0 { return .None }
+        at -= 1
+    }
+    .None
+}
+
+priv fn zip_data_start(fd: std.os.Fd, size: u64, entry: ZipEntry, name: str) -> u64 needs { std.sys.Fs } fails { Unreadable } {
+    if !fits(entry.header_at, ZIP_LOCAL_LEN, size) { fail damaged(name) }
+    let header = read_range(fd, entry.header_at, ZIP_LOCAL_LEN, name)?
+    if header.len() != ZIP_LOCAL_LEN || !has(header.view_of(), 0, b"PK\x03\x04") { fail damaged(name) }
+    let name_len = std.bytes.load_u16_le(header.view_of(), 26).to_u64()
+    let extra_len = std.bytes.load_u16_le(header.view_of(), 28).to_u64()
+    let start = entry.header_at + ZIP_LOCAL_LEN + name_len + extra_len
+    if !fits(start, entry.packed, size) { fail damaged(name) }
+    start
+}

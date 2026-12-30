@@ -1,0 +1,189 @@
+namespace winstick
+
+priv const NAME_PIECE: u64 = 13
+priv const SHORT_LEN: u64 = 11
+priv const MAX_NAME: u64 = 255
+priv const MOST_DIGITS: u64 = 5
+priv const LONG_NAME_MARK: u8 = 0x0f
+priv const FOLDER_MARK: u8 = 0x10
+pub const FILE_MARK: u8 = 0x20
+pub const LABEL_MARK: u8 = 0x08
+priv const DIRECTORY_ENTRY: u64 = 32
+
+/// The two names FAT32 keeps for a file: eleven padded capitals, and the real name when that differs.
+struct Naming { short: Vec<u8>, long: Vec<u16> }
+
+fn Naming.entries(naming: Naming) -> u64 { 1 + (naming.long.len() + NAME_PIECE - 1) / NAME_PIECE }
+
+/// The short names in use in one folder, and the last number tried for each start of a numbered one.
+struct ShortNames { taken: Set<str> = Set.new(), last: Map<str, u64> = Map.new() }
+
+/// Keeps a name that is already short for the file that has it, so no other file is numbered into it.
+fn ShortNames.reserve(mut names: ShortNames, name: str) {
+    let short = Short.of(name)
+    if short.is_exact { let _ = names.taken.insert(spell(short.base, short.extension)) }
+}
+
+/// Finds a free `NAME~1` for a name that is not short itself.
+priv fn ShortNames.number(mut names: ShortNames, short: Short) -> Option<str> {
+    let stem = if short.base.is_empty() { "_" } else { short.base }
+    let first: u64 = 1
+    for digits in 1..=MOST_DIGITS {
+        let start = "${stem[..std.num.min(stem.len(), 7 - digits)]}~"
+        let family = "$digits${spell(start, short.extension)}"
+        for number in (names.last.lookup(family) ?? first - 1) + 1..first * 10 {
+            names.last.insert(family.clone(), number)
+            let numbered = "$start$number"
+            if names.taken.insert(spell(numbered, short.extension)) { return .Some(numbered) }
+        }
+        first *= 10
+    }
+    .None
+}
+
+/// A name cut down to what a short one can hold.
+priv struct Short { base: str, extension: str, is_exact: bool }
+
+priv fn Short.of(name: str) -> Short {
+    let dot = last_dot(name)
+    let base = simplify(name[..dot], 8)
+    let extension = if dot < name.len() { simplify(name[dot + 1..], 3) } else { Simple { text: "", is_exact: true } }
+    Short { is_exact: base.is_exact && extension.is_exact && !base.text.is_empty(), base: base.text, extension: extension.text }
+}
+
+/// Names one file, once every name in its folder is reserved. Nothing when FAT32 cannot store the name.
+priv fn name_for(name: str, mut names: ShortNames) -> Option<Naming> {
+    let units = to_units(name)
+    let is_storable = !units.is_empty() && units.len() <= MAX_NAME && !name.ends_with(" ") && !name.ends_with(".")
+    if !is_storable || !is_allowed(name) { return .None }
+    let short = Short.of(name)
+    if short.is_exact {
+        let long = if spell(short.base, short.extension) == name { [] } else { units }
+        return .Some(Naming { short: pad(short.base, short.extension), long })
+    }
+    let .Some(numbered) = names.number(short) else { return .None }
+    .Some(Naming { short: pad(numbered, short.extension), long: units })
+}
+
+priv struct Simple { text: str, is_exact: bool }
+
+/// Capitals, digits and a few signs only, cut to `limit`.
+priv fn simplify(text: str, limit: u64) -> Simple {
+    let kept = ""
+    let is_exact = true
+    for c in text.chars() {
+        let code: u32 = c
+        if code == ' ' || code == '.' {
+            is_exact = false
+            continue
+        }
+        if kept.len() == limit {
+            is_exact = false
+            break
+        }
+        let is_letter = (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z')
+        let is_plain = is_letter || (code >= '0' && code <= '9') || (code < 0x80 && "$%'-_@~`!(){}^#&".contains(std.text.from_scalar(code)))
+        if !is_plain { is_exact = false }
+        kept.push(if is_plain { std.text.ascii_upper_str(std.text.from_scalar(code)) } else { "_" })
+    }
+    Simple { text: kept, is_exact }
+}
+
+priv fn spell(base: str, extension: str) -> str { if extension.is_empty() { base.clone() } else { "$base.$extension" } }
+
+priv fn pad(base: str, extension: str) -> Vec<u8> {
+    let padded: Vec<u8> = Vec.filled(SHORT_LEN, ' ')
+    for i in 0..base.len() { padded[i] = base.byte(i) }
+    for i in 0..extension.len() { padded[8 + i] = extension.byte(i) }
+    padded
+}
+
+priv fn last_dot(name: str) -> u64 {
+    let at = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { at = i } }
+    at
+}
+
+priv fn is_allowed(name: str) -> bool { std.bytes.of_str(name).all { byte => byte >= 0x20 && !is_reserved(byte) } }
+
+priv fn is_reserved(byte: u8) -> bool {
+    match byte {
+        '"' | '*' | '/' | ':' | '<' | '>' | '?' | '\\' | '|' | 0x7f => true
+        _ => false
+    }
+}
+
+/// `text` as UTF-16.
+pub fn to_units(text: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 0x10000 {
+            units.push(code.to_u16())
+        } else {
+            units.push((0xd800 + ((code - 0x10000) >> 10)).to_u16())
+            units.push((0xdc00 + ((code - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    units
+}
+
+priv fn short_name_check(short: [u8]) -> u8 {
+    let sum: u32 = 0
+    for byte in short { sum = (((sum & 1) << 7) + (sum >> 1) + byte.to_u32()) & 0xff }
+    sum.to_u8()
+}
+
+/// Where a long name's thirteen characters sit inside a directory entry.
+priv fn name_unit_at(i: u64) -> u64 {
+    if i < 5 { 1 + i * 2 } else if i < 11 { 14 + (i - 5) * 2 } else { 28 + (i - 11) * 2 }
+}
+
+priv fn push_long_name(mut out: std.bytes.Bytes, naming: Naming) {
+    let pieces = naming.entries() - 1
+    let check = short_name_check(naming.short)
+    for step in 0..pieces {
+        let piece = pieces - 1 - step
+        let entry = std.bytes.Bytes.zeroed(DIRECTORY_ENTRY)
+        let order = piece + 1 + if step == 0 { 0x40u64 } else { 0u64 }
+        entry.put_u16_le(0, order.to_u16())
+        entry.put_u16_le(11, LONG_NAME_MARK.to_u16())
+        entry.put_u16_le(13, check.to_u16())
+        for i in 0..NAME_PIECE {
+            let at = piece * NAME_PIECE + i
+            let unit: u16 = if at < naming.long.len() { naming.long[at] } else if at == naming.long.len() { 0 } else { 0xffff }
+            entry.put_u16_le(name_unit_at(i), unit)
+        }
+        out.push_bytes(entry.view_of())
+    }
+}
+
+/// What a FAT32 directory entry says about a file besides its name.
+pub struct Listed { mark: u8, stamp: Stamp, cluster: u64, size: u64 }
+
+/// Adds the directory entry of one file.
+pub fn push_entry(mut out: std.bytes.Bytes, short: [u8], listed: Listed) {
+    let date = fat_date(listed.stamp)
+    let time = fat_time(listed.stamp)
+    out.push_bytes(short)
+    out.push_byte(listed.mark)
+    out.push_u16_le(0)
+    out.push_u16_le(time)
+    out.push_u16_le(date)
+    out.push_u16_le(date)
+    out.push_u16_le((listed.cluster >> 16).to_u16())
+    out.push_u16_le(time)
+    out.push_u16_le(date)
+    out.push_u16_le((listed.cluster & 0xffff).to_u16())
+    out.push_u32_le(listed.size.to_u32())
+}
+
+/// The date as FAT32 and exFAT store it.
+pub fn fat_date(stamp: Stamp) -> u16 {
+    let year = std.num.clamp(stamp.year, 1980, 2107) - 1980
+    ((year << 9) | (std.num.clamp(stamp.month, 1, 12) << 5) | std.num.clamp(stamp.day, 1, 31)).to_u16()
+}
+
+priv fn fat_time(stamp: Stamp) -> u16 {
+    ((std.num.min(stamp.hour, 23) << 11) | (std.num.min(stamp.minute, 59) << 5) | (std.num.min(stamp.second, 59) / 2)).to_u16()
+}

@@ -1,0 +1,211 @@
+namespace engine
+
+priv const RING_BUFFERS: u64 = 32
+priv const READERS: u64 = 4
+priv const NO_THREAD: str = "This computer is too busy to write to this drive. Close some programs and try again."
+
+/// Buffers going round between the reader of an image and everyone who takes it.
+pub linear struct Ring {
+    empties: std.sync.Channel<Buffer>
+    lanes: Vec<std.sync.Sink<Parcel>>
+    hash_sink: std.sync.Sink<Parcel>
+    filling: Vec<Buffer>
+    filled: u64
+    offset: u64
+    is_flowing: bool
+    stop: Flag
+}
+
+priv linear struct HashDuty { algorithm: Algorithm, inbox: std.sync.Channel<Parcel>, empties: std.sync.Sink<Buffer>, stop: Flag }
+
+priv fn hash_image(move duty: HashDuty) -> Option<str> {
+    let HashDuty { algorithm, inbox, empties, stop } = move duty
+    let digester = Digester.new(algorithm)
+    let is_whole = false
+    while !is_whole && !stop.is_raised() {
+        match inbox.recv_timeout(TICK_NS) {
+            .Ok(parcel) => match move parcel {
+                .Full { chunk } => {
+                    chunk.with { full => digester.update(full.body.view_to(full.len)) }
+                    recycle(move chunk, empties)
+                }
+                .End => is_whole = true
+            }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break
+        }
+    }
+    std.sync.Channel.close_drain(move inbox) { move parcel => discard(move parcel, empties) }
+    std.sync.Sink.release(move empties)
+    stop.release()
+    if is_whole { .Some(digester.finish()) } else { .None }
+}
+
+/// Starts a thread that digests every chunk sent to the sink. Raises `stop` when there is no thread to be had.
+priv fn start_hashing(algorithm: Algorithm, empties: std.sync.Channel<Buffer>, stop: Flag, mut threads: Vec<std.sys.Thread<Option<str>>>) -> std.sync.Sink<Parcel> needs { std.sys.Threads } {
+    let inbox: std.sync.Channel<Parcel> = std.sync.Channel.new(0)
+    let sink = inbox.sink()
+    let duty = HashDuty { algorithm, inbox: move inbox, empties: empties.sink(), stop: stop.share() }
+    match std.sys.Thread.spawn(move duty, { move own => hash_image(move own) }) {
+        .Ok(thread) => threads.push_linear(move thread)
+        .Err(refusal) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refusal
+            arg.stop.raise()
+            let _digest = hash_image(move arg)
+        }
+    }
+    sink
+}
+
+priv fn fresh_buffers() -> std.sync.Channel<Buffer> {
+    let empties: std.sync.Channel<Buffer> = std.sync.Channel.new(0)
+    for _ in 0..RING_BUFFERS { let _ = empties.try_send(Buffer.new()) }
+    empties
+}
+
+priv linear struct Crew { lanes: Vec<std.sys.Thread<()>>, hasher: Vec<std.sys.Thread<Option<str>>> }
+
+/// The running pipeline: pour the image in, then finish.
+pub linear struct Pipeline { priv ring: Ring, priv crew: Crew }
+
+/// Starts one writer thread per opened drive and one thread that digests the whole image.
+pub fn Pipeline.start(move opened: Vec<Opened>, job: etch.Job, total: u64, stick: Shared<Option<winstick.Stick>>, desk: Desk) -> Pipeline
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads }
+{
+    let empties = fresh_buffers()
+    let plan = Plan { total, verify: job.verify, eject: job.eject, rate: job.max_bytes_per_second, readers: readers_per_drive(job, opened.len_linear()), is_full: job.layout.full_format }
+    let sinks: Vec<std.sync.Sink<Parcel>> = Vec.new_linear()
+    let lanes: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    Vec.drain_with(move opened) { move drive =>
+        let inbox: std.sync.Channel<Parcel> = std.sync.Channel.new(0)
+        sinks.push_linear(inbox.sink())
+        let Opened { index, drive: described, fd, is_direct, sector } = move drive
+        let lane = Lane { index, drive: move described, fd: Shared.new(move fd), is_direct, sector, plan, stick: stick.share(), inbox: move inbox, empties: empties.sink(), desk: desk.share() }
+        match std.sys.Thread.spawn(move lane, { move own => tend(move own) }) {
+            .Ok(thread) => lanes.push_linear(move thread)
+            .Err(refusal) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refusal
+                desk.turn_away(arg.index, NO_THREAD)
+                arg.abandon()
+            }
+        }
+    }
+    let hasher: Vec<std.sys.Thread<Option<str>>> = Vec.new_linear()
+    let hash_sink = start_hashing(.Blake3, empties, desk.stop, mut hasher)
+    Pipeline {
+        ring: Ring.new(move empties, move sinks, move hash_sink, desk.stop.share())
+        crew: Crew { lanes: move lanes, hasher: move hasher }
+    }
+}
+
+priv fn readers_per_drive(job: etch.Job, drives: u64) -> u64 {
+    if job.max_bytes_per_second > 0 || drives == 0 { 1 } else { std.num.max(READERS / drives, 1) }
+}
+
+/// Hands the next bytes of the image to every drive. Answers false once nobody wants more.
+pub fn Pipeline.pour(mut pipeline: Pipeline, bytes: [u8]) -> bool { pipeline.ring.pour(bytes) }
+
+/// Waits for every drive and returns the digest of the image, or nothing if it was cut short.
+pub fn Pipeline.finish(move pipeline: Pipeline, is_whole: bool) -> Option<str> {
+    let Pipeline { ring, crew } = move pipeline
+    ring.finish(is_whole)
+    let Crew { lanes, hasher } = move crew
+    let digest: Option<str> = .None
+    Vec.drain_with(move hasher) { move thread => digest = std.sys.Thread.join(move thread) }
+    Vec.drain_with(move lanes) { move thread => std.sys.Thread.join(move thread) }
+    digest
+}
+
+/// A ring that hands its buffers from `empties` to every lane and the hasher until `stop` is raised.
+pub fn Ring.new(move empties: std.sync.Channel<Buffer>, move lanes: Vec<std.sync.Sink<Parcel>>, move hash_sink: std.sync.Sink<Parcel>, move stop: Flag) -> Ring {
+    Ring { empties: move empties, lanes: move lanes, hash_sink: move hash_sink, filling: [], filled: 0, offset: 0, is_flowing: true, stop: move stop }
+}
+
+/// Hands the next bytes to every lane. Answers false once nobody wants more.
+pub fn Ring.pour(mut ring: Ring, bytes: [u8]) -> bool {
+    let at: u64 = 0
+    while ring.is_flowing && at < bytes.len() { at += ring.take_in(bytes[at..]) }
+    ring.is_flowing && !ring.stop.is_raised()
+}
+
+/// Hands over the last part and tells every lane that this was all.
+pub fn Ring.finish(move ring: Ring, is_whole: bool) {
+    if is_whole && ring.filled > 0 { ring.ship() }
+    ring.close(is_whole)
+}
+
+priv fn Ring.take_in(mut ring: Ring, bytes: [u8]) -> u64 {
+    if ring.filling.is_empty() {
+        let .Some(buffer) = ring.next_empty() else {
+            ring.is_flowing = false
+            return 0
+        }
+        ring.filling.push(move buffer)
+    }
+    let taken = std.num.min(CHUNK_BYTES - ring.filled, bytes.len())
+    ring.filling[0].fill(ring.filled, bytes[0..taken])
+    ring.filled += taken
+    if ring.filled == CHUNK_BYTES { ring.ship() }
+    taken
+}
+
+priv fn Ring.next_empty(ring: Ring) -> Option<Buffer> {
+    while !ring.stop.is_raised() {
+        if ring.empties.recv_timeout(TICK_NS) is .Ok(buffer) { return .Some(move buffer) }
+    }
+    .None
+}
+
+priv fn Ring.ship(mut ring: Ring) {
+    let .Some(body) = (try ring.filling.pop()).ok() else { return }
+    let len = std.mem.replace(mut ring.filled, 0)
+    body.pad(len)
+    let chunk = Shared.new(Chunk { offset: ring.offset, len, digest: std.hash.xxh64(body.view_to(len), 0), body: move body })
+    ring.offset += len
+    let takers: u64 = 0
+    for lane in ring.lanes.view_linear() {
+        if deliver(lane, chunk, ring.empties) { takers += 1 }
+    }
+    let _is_hashing = deliver(ring.hash_sink, chunk, ring.empties)
+    let empties = ring.empties.sink()
+    recycle(move chunk, empties)
+    std.sync.Sink.release(move empties)
+    if takers == 0 { ring.is_flowing = false }
+}
+
+priv fn deliver(lane: std.sync.Sink<Parcel>, chunk: Shared<Chunk>, empties: std.sync.Channel<Buffer>) -> bool {
+    match lane.send(Parcel.Full { chunk: chunk.share() }) {
+        .Ok(_) => true
+        .Err(.Full { item } | .Closed { item }) => {
+            let spare = empties.sink()
+            discard(move item, spare)
+            std.sync.Sink.release(move spare)
+            false
+        }
+    }
+}
+
+priv fn Ring.close(move ring: Ring, is_whole: bool) {
+    let Ring { empties, lanes, hash_sink, is_flowing, stop, .. } = move ring
+    lanes.push_linear(move hash_sink)
+    Vec.drain_with(move lanes) { move lane =>
+        if is_whole && is_flowing { end_lane(lane) }
+        std.sync.Sink.release(move lane)
+    }
+    std.sync.Channel.release(move empties)
+    stop.release()
+}
+
+priv fn end_lane(lane: std.sync.Sink<Parcel>) {
+    match lane.send(Parcel.End) {
+        .Ok(_) => {}
+        .Err(.Full { item } | .Closed { item }) => drop_end(move item)
+    }
+}
+
+priv fn drop_end(move parcel: Parcel) {
+    match move parcel {
+        .Full { chunk } => Shared.release(move chunk)
+        .End => {}
+    }
+}

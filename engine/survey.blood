@@ -1,0 +1,146 @@
+namespace engine
+
+priv const PROBE_BYTES: u64 = 4096
+priv const SPREAD: u64 = 32
+priv const MAX_ROUNDS: u64 = 48
+
+/// What a probe found at the place it was written to.
+@derive(Copy, Eq, Show)
+priv enum Trace { Kept, Lost, From { origin: u64 } }
+
+@derive(Copy, Eq, Show)
+priv struct Probe { at: u64, trace: Trace }
+
+priv fn gcd(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd(b, a % b) } }
+
+/// Sorted places for probes below `limit`, without repeats and with one at the very end.
+priv fn tidy_places(places: Vec<u64>, limit: u64) -> Vec<u64> {
+    let last = (limit - PROBE_BYTES) / PROBE_BYTES * PROBE_BYTES
+    let sorted = [place / MEBIBYTE * MEBIBYTE for place in places if place / MEBIBYTE * MEBIBYTE < last]
+    sorted.push(last)
+    sorted.sort()
+    let tidy: Vec<u64> = []
+    for place in sorted {
+        if tidy.is_empty() || tidy[tidy.len() - 1] != place { tidy.push(place) }
+    }
+    tidy
+}
+
+/// A few places over the whole range and more after `from`. Any power of two is among them, so a drive that wraps at one shows it.
+priv fn wide_net(from: u64, limit: u64) -> Vec<u64> {
+    let places: Vec<u64> = [0]
+    let power = MEBIBYTE
+    while power < limit {
+        places.push(power)
+        if power > limit / 2 { break }
+        power *= 2
+    }
+    for i in 1..SPREAD {
+        places.push(limit / SPREAD * i)
+        places.push(from + (limit - from) / SPREAD * i)
+    }
+    tidy_places(places, limit)
+}
+
+/// Every mebibyte up to a stride, then every stride. Wherever a drive wraps on a whole mebibyte,
+/// the first stride past that point lands on one of the places below it.
+priv fn fine_net(limit: u64) -> Vec<u64> {
+    let stride = MEBIBYTE
+    while stride < limit / stride * MEBIBYTE { stride *= 2 }
+    let places: Vec<u64> = [std.num.max(limit, MEBIBYTE) - MEBIBYTE]
+    let at: u64 = 0
+    while at < limit {
+        places.push(at)
+        at += if at < stride { MEBIBYTE } else { stride }
+    }
+    tidy_places(places, limit)
+}
+
+/// How far a drive can be trusted after a survey of its first `limit` bytes, or `limit` when nothing speaks against it.
+/// A little lost at the very end only counts once the drive is `suspect`, because it may be a bad block.
+priv fn trusted_size(probes: [Probe], limit: u64, suspect: bool) -> u64 {
+    let wrap: u64 = 0
+    for probe in probes {
+        if probe.trace is .From { origin } { wrap = gcd(wrap, if origin > probe.at { origin - probe.at } else { probe.at - origin }) }
+    }
+    let size = if wrap == 0 { limit } else { std.num.min(wrap, limit) }
+    let inside = [probe for probe in probes if probe.at < size]
+    let kept = inside.len()
+    while kept > 0 && inside[kept - 1].trace is .Lost { kept -= 1 }
+    let lost = inside.len() - kept
+    if kept == 0 || lost == 0 { return size }
+    let is_little = lost == 1 || size - inside[kept].at < size / SPREAD
+    if is_little && !suspect && wrap == 0 { return size }
+    std.num.min(size, (inside[kept].at + MEBIBYTE - 1) / MEBIBYTE * MEBIBYTE)
+}
+
+/// Whether no probe at all came back, as on a drive that was unplugged.
+priv fn is_silent(probes: [Probe]) -> bool { probes.all { probe => probe.trace is .Lost } }
+
+priv fn last_kept(probes: [Probe], limit: u64) -> u64 {
+    let last: u64 = 0
+    for probe in probes {
+        if probe.at < limit && probe.trace is .Kept { last = probe.at }
+    }
+    last
+}
+
+/// Writes a probe at every place from the end of the drive to its start, so that on a drive that wraps the lower one
+/// overwrites the higher one, then reads them all.
+priv fn survey(bench: Bench, places: Vec<u64>, key: PatternKey, mut gauge: Gauge) -> Vec<Probe> needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let pattern = Pattern.new(key)
+    for i in 0..places.len() {
+        let at = places[places.len() - 1 - i]
+        let _seen_when_read = bench.fd.with { fd => try write_at(fd, at, pattern.expected(at, PROBE_BYTES)) }
+        gauge.tick(bench.desk)?
+    }
+    let _seen_when_read = try flush(bench.fd, .Stable, 0)
+    bench.fd.with { fd => forget_cached(fd, 0, 0) }
+    look_up(bench, places, key, mut gauge)?
+}
+
+/// Reads what is at every place of a drive that was filled with the pattern of `key`.
+priv fn look_up(bench: Bench, places: Vec<u64>, key: PatternKey, mut gauge: Gauge) -> Vec<Probe> needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let fitting = bench.fd.with { fd => ReadBuffer.fitting(fd) }
+    let .Some(buffer) = fitting else { fail unreadable_at(0) }
+    let pattern = Pattern.new(key)
+    let probes: Vec<Probe> = []
+    for at in places {
+        let is_read = bench.fd.with { fd => buffer.load(fd, at, PROBE_BYTES) }
+        let trace: Trace = if !is_read {
+            .Lost
+        } else if pattern.fits(at, buffer.view_to(PROBE_BYTES)) {
+            .Kept
+        } else {
+            match pattern.origin(buffer.view_to(PROBE_BYTES), bench.drive.size) {
+                .Some(origin) if origin != at => .From { origin }
+                _ => .Lost
+            }
+        }
+        probes.push(Probe { at, trace })
+        gauge.tick(bench.desk)?
+    }
+    probes
+}
+
+/// The size a drive really has, found with a few small writes over its whole range. Its claimed size when nothing looks wrong.
+priv fn measure(bench: Bench, seed: u64, mut gauge: Gauge) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let claimed = bench.drive.size
+    if claimed < PROBE_BYTES { return claimed }
+    let limit = claimed
+    let from: u64 = 0
+    let is_fine = false
+    for round in 0..MAX_ROUNDS {
+        let places = if is_fine { fine_net(limit) } else { wide_net(from, limit) }
+        let probes = survey(bench, places, PatternKey { seed: std.hash.mix64(seed.wrapping_add(round)) }, mut gauge)?
+        if is_silent(probes) { fail stopped_accepting(0) }
+        let size = trusted_size(probes, limit, limit < claimed)
+        let kept = last_kept(probes, size)
+        let is_closer = size < limit || (limit < claimed && kept > from && size - kept > MEBIBYTE && !is_fine)
+        if !is_closer && is_fine { return limit }
+        from = if size < limit && is_fine { 0 } else { kept }
+        limit = size
+        is_fine = !is_closer
+    }
+    limit
+}

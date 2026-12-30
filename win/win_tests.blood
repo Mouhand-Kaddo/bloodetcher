@@ -1,0 +1,21 @@
+namespace win
+
+test "descriptors of disks are told apart from ordinary ones" {
+    let disk = wrap(5)
+    assert slot_in(disk) == .Some(5)
+    let _ = std.os.into_raw(move disk)
+    let file = std.os.from_raw(7)
+    assert slot_in(file).is_none()
+    let _ = std.os.into_raw(move file)
+}
+
+test "what Windows says about a disk is read up to the first zero" {
+    let facts = no_facts()
+    facts.number = 3
+    facts.media_changes = 2
+    let _ = std.slice.copy_bytes(mut facts.product, std.bytes.of_str("Stick"))
+    let _ = std.slice.copy_bytes(mut facts.mounts, std.bytes.of_str("E:\\\nC:\\sticks\\a\\"))
+    let disk = disk_from(facts)
+    assert disk.number == 3 && disk.product == "Stick" && disk.vendor == "" && disk.mounts == ["E:\\", "C:\\sticks\\a\\"]
+    assert disk.media_changes == 2 && !disk.system && !disk.read_only
+}

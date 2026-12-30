@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+[ $# = 1 ] || { echo "usage: tools/test-windows-stick URL_OF_A_WINDOWS_ISO (it is downloaded inside the sandbox)" >&2; exit 2; }
+exec boat run --no-env --push . --timeout 2400 --env "ISO_URL=$1" -- bash -lc \
+  'tools/setup-ubuntu && sudo -n apt-get install -y -qq gdisk dosfstools parted wimtools >/dev/null && tools/setup && tools/build && sudo -n --preserve-env=ISO_URL python3 tools/windows_stick.py dist/bin/bloodetcher /tmp/windows.iso'

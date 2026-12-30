@@ -1,0 +1,198 @@
+namespace winstick
+
+pub const SECTOR: u64 = 512
+priv const MEBIBYTE: u64 = 1_048_576
+priv const PARTITION_AT: u64 = MEBIBYTE
+priv const MAX_PARTITION: u64 = 256 * 1024 * MEBIBYTE
+priv const TABLE_SECTORS: u64 = 33
+priv const FEWEST_CLUSTERS: u64 = 65_536
+priv const ROOMY_CLUSTERS: u64 = 80_000
+priv const MOST_SECTORS_PER_CLUSTER: u64 = 64
+priv const FIRST_CLUSTER: u64 = 2
+priv const RESERVED_SECTORS: u64 = 32
+priv const ALIGNED_SECTORS: u64 = 2048
+priv const SPARE_BOOT_SECTOR: u64 = 6
+priv const CHAIN_END: u32 = 0x0fff_ffff
+priv const MAX_FOLDER_LISTING: u64 = 2_097_152
+priv const VOLUME_LABEL: str = "WIN INSTALL"
+priv const LABEL_DATE: Stamp = Stamp { year: 1980, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
+
+/// The clusters one file or folder takes up, in a row.
+@derive(Copy, Eq, Show)
+pub struct Extent { first: u64, count: u64 }
+
+/// The measures of the FAT32 partition, and where everything goes in it.
+pub struct Layout {
+    sectors: u64
+    per_cluster: u64
+    reserved: u64
+    table: u64
+    clusters: u64
+    used: u64
+    extents: Vec<Extent>
+}
+
+fn Layout.cluster_bytes(layout: Layout) -> u64 { layout.per_cluster * SECTOR }
+
+/// Where a cluster starts, counted from the start of the drive.
+fn Layout.place_of(layout: Layout, cluster: u64) -> u64 {
+    PARTITION_AT + (layout.reserved + 2 * layout.table) * SECTOR + (cluster - FIRST_CLUSTER) * layout.cluster_bytes()
+}
+
+/// Where the last file ends, counted from the start of the drive.
+fn Layout.end(layout: Layout) -> u64 { layout.place_of(FIRST_CLUSTER + layout.used) }
+
+/// Lays the contents out on a drive of `capacity` bytes, or answers nothing when they do not fit.
+priv fn lay_out(contents: Contents, capacity: u64, cluster_bytes: u64 = 0) -> Option<Layout> {
+    let tail = TABLE_SECTORS * SECTOR
+    if capacity < 2 * PARTITION_AT + tail { return .None }
+    let bytes = std.num.min((capacity - tail) / MEBIBYTE * MEBIBYTE - PARTITION_AT, MAX_PARTITION)
+    let sectors = bytes / SECTOR
+    let per_cluster = MOST_SECTORS_PER_CLUSTER
+    if cluster_bytes != 0 { per_cluster = cluster_bytes / SECTOR }
+    while cluster_bytes == 0 && per_cluster > 1 && sectors / per_cluster < ROOMY_CLUSTERS { per_cluster = per_cluster / 2 }
+    let table = ((sectors / per_cluster + FIRST_CLUSTER) * 4 + SECTOR - 1) / SECTOR
+    let front = (RESERVED_SECTORS + 2 * table + ALIGNED_SECTORS - 1) / ALIGNED_SECTORS * ALIGNED_SECTORS
+    if front >= sectors { return .None }
+    let clusters = (sectors - front) / per_cluster
+    if clusters < FEWEST_CLUSTERS { return .None }
+    let extents = place_items(contents, per_cluster * SECTOR)
+    let used: u64 = 0
+    for extent in extents { used += extent.count }
+    if used > clusters { return .None }
+    .Some(Layout { sectors, per_cluster, reserved: front - 2 * table, table, clusters, used, extents })
+}
+
+/// Folders first, so that a computer finds them quickly, then the files in disc order.
+priv fn place_items(contents: Contents, cluster: u64) -> Vec<Extent> {
+    let sizes = folder_sizes(contents)
+    let extents: Vec<Extent> = Vec.filled(contents.items.len(), Extent { first: 0, count: 0 })
+    let next = FIRST_CLUSTER
+    for wants_folders in [true, false] {
+        for i in 0..contents.items.len() {
+            if contents.items[i].is_folder() != wants_folders { continue }
+            let len = if wants_folders { sizes[i] } else { contents.items[i].size }
+            if len == 0 { continue }
+            let count = (len + cluster - 1) / cluster
+            extents[i] = Extent { first: next, count }
+            next += count
+        }
+    }
+    extents
+}
+
+/// How long the listing of each folder is, and 0 for files.
+priv fn folder_sizes(contents: Contents) -> Vec<u64> {
+    let sizes = [if item.is_folder() { 2 * DIRECTORY_ENTRY } else { 0 } for item in contents.items]
+    sizes[0] = DIRECTORY_ENTRY
+    for i in 1..contents.items.len() {
+        sizes[contents.items[i].parent] += contents.items[i].naming.entries() * DIRECTORY_ENTRY
+    }
+    sizes
+}
+
+/// The smallest drive that holds the contents, in bytes.
+pub fn Contents.needed_bytes(contents: Contents) -> u64 {
+    let files: u64 = 0
+    for item in contents.items { files += item.size }
+    let capacity = (std.num.max(files, FEWEST_CLUSTERS * SECTOR) + MEBIBYTE - 1) / MEBIBYTE * MEBIBYTE
+    while lay_out(contents, capacity).is_none() { capacity += MEBIBYTE }
+    capacity
+}
+
+/// The listing of every folder, by the folder's place among the items.
+priv fn list_folders(contents: Contents, layout: Layout, label: str = VOLUME_LABEL) -> Map<u64, std.bytes.Bytes> {
+    let listings: Map<u64, std.bytes.Bytes> = Map.new()
+    let root = std.bytes.Bytes.new()
+    push_entry(mut root, std.bytes.of_str(padded(label)), Listed { mark: LABEL_MARK, stamp: LABEL_DATE, cluster: 0, size: 0 })
+    listings.insert(0, move root)
+    for i in 1..contents.items.len() {
+        let item = contents.items[i]
+        let first = layout.extents[i].first
+        if item.is_folder() {
+            let above = if item.parent == 0 { 0 } else { layout.extents[item.parent].first }
+            let own = std.bytes.Bytes.new()
+            push_entry(mut own, b".          ", Listed { mark: FOLDER_MARK, stamp: item.stamp, cluster: first, size: 0 })
+            push_entry(mut own, b"..         ", Listed { mark: FOLDER_MARK, stamp: item.stamp, cluster: above, size: 0 })
+            listings.insert(i, move own)
+        }
+        let above = listings.remove(item.parent) ?? std.bytes.Bytes.new()
+        push_long_name(mut above, item.naming)
+        push_entry(mut above, item.naming.short, Listed { mark: if item.is_folder() { FOLDER_MARK } else { FILE_MARK }, stamp: item.stamp, cluster: first, size: item.size })
+        listings.insert(item.parent, move above)
+    }
+    listings
+}
+
+/// The table that chains clusters into files, up to the last cluster in use.
+pub fn chain_table(layout: Layout) -> std.bytes.Bytes {
+    let table = std.bytes.Bytes.with_capacity((FIRST_CLUSTER + layout.used) * 4)
+    table.push_u32_le(0x0fff_fff8)
+    table.push_u32_le(CHAIN_END)
+    let ordered = [extent for extent in layout.extents if extent.count > 0]
+    ordered.sort_by { (a: Extent, b: Extent) -> Ordering => a.first.cmp(b.first) }
+    for extent in ordered {
+        for step in 1..extent.count { table.push_u32_le((extent.first + step).to_u32()) }
+        table.push_u32_le(CHAIN_END)
+    }
+    table
+}
+
+/// The sectors before the first table: the boot sector, the free space summary, and a spare of both.
+priv fn reserved_area(layout: Layout, serial: u32, label: str = VOLUME_LABEL, loader: Option<Loader> = .None) -> std.bytes.Bytes {
+    let area = std.bytes.Bytes.zeroed(layout.reserved * SECTOR)
+    let boot = std.bytes.Bytes.from_vec(boot_sector(layout, serial))
+    put(mut boot, 71, std.bytes.of_str(padded(label)))
+    if loader is .Some(found) { add_loader(mut boot, found) }
+    for at in [0u64, SPARE_BOOT_SECTOR * SECTOR] {
+        put(mut area, at, boot.view_of())
+        put(mut area, at + SECTOR, space_summary(layout))
+    }
+    area
+}
+
+/// A name as FAT32 stores it: eleven letters, with spaces at the end.
+priv fn padded(label: str) -> str { "$label${" ".repeat(SHORT_LEN - std.num.min(label.len(), SHORT_LEN))}" }
+
+/// Copies `bytes` into `area` at `at`.
+pub fn put(mut area: std.bytes.Bytes, at: u64, bytes: [u8]) {
+    let _ = std.slice.copy_bytes(mut area.slice_mut(at, at + bytes.len()), bytes)
+}
+
+/// The boot sector of a FAT32 partition with sectors of 512 bytes.
+pub fn boot_sector(layout: Layout, serial: u32) -> Vec<u8> {
+    let sector = std.bytes.Bytes.zeroed(SECTOR)
+    put(mut sector, 0, b"\xeb\x58\x90MSWIN4.1")
+    sector.put_u16_le(11, SECTOR.to_u16())
+    sector.put_u16_le(13, layout.per_cluster.to_u16())
+    sector.put_u16_le(14, layout.reserved.to_u16())
+    sector.put_u16_le(16, 2)
+    sector.put_u16_le(21, 0xf8)
+    sector.put_u16_le(24, 63)
+    sector.put_u16_le(26, 255)
+    sector.put_u32_le(28, (PARTITION_AT / SECTOR).to_u32())
+    sector.put_u32_le(32, layout.sectors.to_u32())
+    sector.put_u32_le(36, layout.table.to_u32())
+    sector.put_u32_le(44, FIRST_CLUSTER.to_u32())
+    sector.put_u16_le(48, 1)
+    sector.put_u16_le(50, SPARE_BOOT_SECTOR.to_u16())
+    sector.put_u16_le(64, 0x80)
+    sector.put_u16_le(66, 0x29)
+    sector.put_u32_le(67, serial)
+    put(mut sector, 71, VOLUME_LABEL)
+    put(mut sector, 82, b"FAT32   ")
+    put(mut sector, 90, b"\xf4\xeb\xfd")
+    sector.put_u16_le(510, 0xaa55)
+    sector.into_vec()
+}
+
+/// The sector that says how much of a FAT32 partition is free.
+pub fn space_summary(layout: Layout) -> Vec<u8> {
+    let sector = std.bytes.Bytes.zeroed(SECTOR)
+    sector.put_u32_le(0, 0x4161_5252)
+    sector.put_u32_le(484, 0x6141_7272)
+    sector.put_u32_le(488, (layout.clusters - layout.used).to_u32())
+    sector.put_u32_le(492, (FIRST_CLUSTER + layout.used - if layout.used == layout.clusters { 1 } else { 0 }).to_u32())
+    sector.put_u32_le(508, 0xaa55_0000)
+    sector.into_vec()
+}

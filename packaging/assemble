@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+umask 022
+export HOME=/root BLOOD_CPU=generic
+version=$(/source/packaging/version)
+work=/work
+stage=$work/stage
+newest_glibc=2.35
+mkdir -p "$work"
+tar --create --directory /source --exclude=./.git --exclude=./dist --exclude=./.toolchain --exclude=./practice . |
+  tar --extract --directory "$work" --no-same-owner
+cd "$work"
+tools/setup
+tools/build
+
+needed=$(objdump -T dist/bin/bloodetcher dist/lib/bloodetcher/libwgpu_native.so | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)
+if [ "$(printf 'GLIBC_%s\n%s\n' "$newest_glibc" "$needed" | sort -V | tail -n 1)" != "GLIBC_$newest_glibc" ]; then
+  echo "assemble: the program needs $needed, which older systems do not have" >&2
+  exit 1
+fi
+
+DESTDIR=$stage tools/install
+gzip -9n "$stage/usr/share/man/man1/bloodetcher.1"
+desktop-file-validate "$stage/usr/share/applications/bloodetcher.desktop"
+appstreamcli validate --no-net "$stage"/usr/share/metainfo/*.xml
+find "$stage" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
+
+folder=bloodetcher-$version-linux-x86_64
+cp -a "$stage/usr" "$work/$folder"
+tar --create --directory "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" "$folder" |
+  gzip -9n >"/release/$folder.tar.gz"
+
+export VERSION="$version"
+nfpm package --config packaging/nfpm.yaml --packager deb --target "/release/bloodetcher_${version}_amd64.deb"
+nfpm package --config packaging/nfpm.yaml --packager rpm --target "/release/bloodetcher-$version-1.x86_64.rpm"
+
+appdir=$work/AppDir
+mkdir -p "$appdir"
+cp -a "$stage/usr" "$appdir/usr"
+rm -r "$appdir/usr/share/polkit-1"
+cp packaging/third-party/appimage-runtime.txt "$appdir/usr/share/doc/bloodetcher/third-party/"
+ln -s usr/bin/bloodetcher "$appdir/AppRun"
+ln -s usr/share/applications/bloodetcher.desktop "$appdir/bloodetcher.desktop"
+ln -s usr/share/icons/hicolor/scalable/apps/bloodetcher.svg "$appdir/bloodetcher.svg"
+rsvg-convert --width 256 --height 256 assets/icon.svg --output "$appdir/.DirIcon"
+find "$appdir" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
+mksquashfs "$appdir" "$work/payload" -quiet -no-progress -root-owned -noappend -comp zstd
+cat /opt/tools/runtime "$work/payload" >"/release/BloodEtcher-$version-x86_64.AppImage"
+chmod 755 "/release/BloodEtcher-$version-x86_64.AppImage"
+
+cp packaging/third-party/appimage-runtime.txt THIRD_PARTY.md /release/
+packaging/fill packaging/aur /release/aur "TARBALL=/release/$folder.tar.gz"
+(cd /release && sha256sum BloodEtcher-* bloodetcher* >SHA256SUMS)
+chown -R "$OWNER" /release

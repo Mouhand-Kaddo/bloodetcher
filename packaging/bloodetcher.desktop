@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=BloodEtcher
+Comment=Write OS images to USB sticks and SD cards
+Exec=bloodetcher %f
+Icon=bloodetcher
+Terminal=false
+Categories=System;
+Keywords=usb;sd;iso;image;flash;boot;
+MimeType=application/vnd.efi.iso;application/x-cd-image;application/vnd.efi.img;application/x-raw-disk-image;application/x-raw-disk-image-xz-compressed;

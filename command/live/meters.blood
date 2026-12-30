@@ -1,0 +1,104 @@
+/// Bars, graphs and large figures drawn with block characters, finer than one character.
+namespace command
+
+priv const LEVELS: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+priv const LENGTHS: [str; 9] = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"]
+priv const WHOLE: u64 = 10_000
+
+/// How far a drive is, in ten-thousandths of the bar. `early` is a test or an unpacking, before anything
+/// is written. `glow` brightens the blood while a drive catches up.
+@derive(Copy, Eq, Show)
+priv struct Fill { early: u64 = 0, written: u64 = 0, checked: u64 = 0, glow: u8 = 0, is_settled: bool = false }
+
+priv struct Figure { top: str, middle: str, bottom: str }
+
+pub fn Line.add_bar(mut line: Line, fill: Fill, width: u64, look: Look) {
+    let is_flat = !(look.depth is .Palette | .True)
+    let written = fill.written * width * 8 / WHOLE
+    let checked = fill.checked * width * 8 / WHOLE
+    let early = fill.early * width * 8 / WHOLE
+    for i in 0..width {
+        let ready = std.num.min(early.saturating_sub(i * 8), 8)
+        let blood = std.num.min(written.saturating_sub(i * 8), 8)
+        let proof = std.num.min(checked.saturating_sub(i * 8), 8)
+        let level = if fill.is_settled { 60u8 } else if look.depth is .Palette { bright(150 + fill.glow.to_u64()) } else { bright(i * 200 / std.num.max(width, 1) + fill.glow.to_u64()) }
+        if proof > 0 {
+            line.add(LENGTHS[proof], Paint { ink: .Proof { level: 225 }, ground: if blood == 8 { .Vein } else { .Track } })
+        } else if ready > 0 {
+            line.add(LENGTHS[ready], Paint { ink: .Quiet, ground: .Track })
+        } else if blood == 0 {
+            line.add(if is_flat { "░" } else { " " }, Paint { ink: .Faint, ground: .Track })
+        } else if fill.checked > 0 && look.depth is .Bare {
+            line.add("▒", TEXT)
+        } else {
+            line.add(LENGTHS[blood], Paint { ink: .Vein { level }, ground: .Track })
+        }
+    }
+}
+
+priv fn bright(level: u64) -> u8 { std.num.min(level, 255).to_u8() }
+
+priv fn pass_ink(pass: Pass, level: u8) -> Ink {
+    match pass {
+        .Early => .Quiet
+        .Work => .Vein { level }
+        .Check => .Proof { level }
+    }
+}
+
+/// One row of the filled graph. `row` counts from the bottom.
+pub fn Line.add_area(mut line: Line, columns: [Sample], ceiling: u64, row: u64, height: u64, is_guide: bool) {
+    let level = bright((row + 1) * 255 / height)
+    for sample in columns {
+        let eighths = std.num.min(sample.speed, ceiling) * height * 8 / ceiling
+        let here = std.num.min(std.num.max(eighths, if sample.speed > 0 { 1u64 } else { 0u64 }).saturating_sub(row * 8), 8)
+        if here == 0 {
+            line.add(if is_guide { "┈" } else { " " }, FAINT)
+        } else {
+            line.add(LEVELS[here], Paint { ink: pass_ink(sample.pass, level) })
+        }
+    }
+}
+
+/// The history in one row, as high as the drive's own best.
+pub fn Line.add_spark(mut line: Line, history: History, width: u64) {
+    if history.samples.is_empty() {
+        line.to(line.width + width)
+        return
+    }
+    line.add_area(history.spread(width), history.ceiling(), 0, 1, false)
+}
+
+priv fn figure(sign: str) -> Figure {
+    match sign {
+        "0" => Figure { top: "█▀▀█", middle: "█  █", bottom: "█▄▄█" }
+        "1" => Figure { top: "▄█  ", middle: " █  ", bottom: "▄█▄ " }
+        "2" => Figure { top: "▀▀▀█", middle: "█▀▀▀", bottom: "█▄▄▄" }
+        "3" => Figure { top: "▀▀▀█", middle: " ▀▀█", bottom: "▄▄▄█" }
+        "4" => Figure { top: "█  █", middle: "▀▀▀█", bottom: "   █" }
+        "5" => Figure { top: "█▀▀▀", middle: "▀▀▀█", bottom: "▄▄▄█" }
+        "6" => Figure { top: "█▀▀▀", middle: "█▀▀█", bottom: "█▄▄█" }
+        "7" => Figure { top: "▀▀▀█", middle: "  █ ", bottom: "  █ " }
+        "8" => Figure { top: "█▀▀█", middle: "█▀▀█", bottom: "█▄▄█" }
+        "9" => Figure { top: "█▀▀█", middle: "▀▀▀█", bottom: "▄▄▄█" }
+        "%" => Figure { top: "▀ ▄▀", middle: " ▄▀ ", bottom: "▀  ▄" }
+        "✓" => Figure { top: "    ▄█▀", middle: "▄ ▄█▀  ", bottom: "▀█▀    " }
+        "✗" => Figure { top: "▀█▄ ▄█▀", middle: "  ▀█▀  ", bottom: "▄█▀ ▀█▄" }
+        "!" => Figure { top: "▐█▌", middle: "▐█▌", bottom: "▗▄▖" }
+        _ => Figure { top: "    ", middle: "▀▀▀▀", bottom: "    " }
+    }
+}
+
+/// `signs` three rows high. Only for looks with Unicode.
+priv fn large(signs: [str], paint: Paint) -> Vec<Line> {
+    let rows: Vec<Line> = [Line {}, Line {}, Line {}]
+    for sign in signs {
+        let shape = figure(sign)
+        rows[0].add("${shape.top} ", paint)
+        rows[1].add("${shape.middle} ", paint)
+        rows[2].add("${shape.bottom} ", paint)
+    }
+    rows
+}
+
+priv fn signs_of(text: str) -> Vec<str> { [text[i..i + 1].clone() for i in 0..text.len()] }

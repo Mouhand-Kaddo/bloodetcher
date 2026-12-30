@@ -1,0 +1,214 @@
+/// Turns the words typed after `bloodetcher` into a request, or says which word is wrong.
+namespace command
+
+@derive(Copy, Eq, Show)
+priv enum Verb { Drives, Inspect, Plan, Write, Format, Save, Eject, Guide }
+
+/// How the writer gets the right to open a drive.
+@derive(Copy, Eq, Show)
+priv enum Elevate { Auto, Pkexec, Sudo, Doas, Never }
+
+@derive(Eq, Show)
+pub struct Request {
+    verb: Verb
+    json: bool = false
+    help: bool = false
+    all: bool = false
+    verify: bool = true
+    eject: bool = true
+    allow_unusual: bool = false
+    elevate: Elevate = .Auto
+    operand: str = ""
+    practice: Option<str> = .None
+    image: Option<str> = .None
+    plan: Option<str> = .None
+    checksum: Option<str> = .None
+    checksum_file: Option<str> = .None
+    all_checksums: bool = false
+    wishes: Wishes = Wishes {}
+    to: Vec<str>
+}
+
+priv struct Typed { name: str, value: Option<str> }
+
+priv fn usage(message: str) -> Failure { failure(EXIT_USAGE, "usage", message) }
+
+priv fn verb_named(word: str) -> Option<Verb> {
+    match word {
+        "drives" => .Some(.Drives)
+        "inspect" => .Some(.Inspect)
+        "plan" => .Some(.Plan)
+        "write" => .Some(.Write)
+        "format" => .Some(.Format)
+        "save" => .Some(.Save)
+        "eject" => .Some(.Eject)
+        "guide" => .Some(.Guide)
+        _ => .None
+    }
+}
+
+/// Whether the words ask for JSON, readable even when the rest of them is wrong.
+priv fn wants_json(args: [str]) -> bool {
+    for word in args {
+        if word == "--" { return false }
+        if word == "--json" { return true }
+    }
+    false
+}
+
+priv fn parse(args: [str]) -> Request fails { Failure } {
+    let .Some(verb) = verb_named(if args.len() > 0 { args[0].clone() } else { "" }) else {
+        fail usage("Say what to do: ${std.text.join(VERBS.to_vec(), ", ")}.")
+    }
+    let request = Request { verb, to: [] }
+    let operands: Vec<str> = []
+    let options_ended = false
+    let at: u64 = 1
+    while at < args.len() {
+        let word = args[at].clone()
+        at += 1
+        if options_ended || !word.starts_with("-") || word == "-" {
+            operands.push(word)
+            continue
+        }
+        if word == "--" {
+            options_ended = true
+            continue
+        }
+        let typed = split_option(word)
+        if !is_option_of(verb, typed.name) {
+            fail usage("${args[0]} has no option ${shown(typed.name)}. See bloodetcher ${args[0]} --help.")
+        }
+        if takes_value(typed.name) {
+            if typed.value.is_none() && at < args.len() && !args[at].starts_with("-") {
+                typed.value = .Some(args[at].clone())
+                at += 1
+            }
+            set_value(mut request, typed)?
+        } else {
+            if typed.value.is_some() { fail usage("${typed.name} takes no value.") }
+            set_switch(mut request, typed.name)
+        }
+    }
+    if !request.help { place_operands(mut request, operands)? }
+    request
+}
+
+priv fn split_option(word: str) -> Typed {
+    let at = word.find("=") catch { NotFound { .. } => return Typed { name: word.clone(), value: .None } }
+    Typed { name: word[0..at].clone(), value: .Some(word[at + 1..word.len()].clone()) }
+}
+
+priv fn is_option_of(verb: Verb, name: str) -> bool {
+    match name {
+        "--json" | "--help" | "-h" | "--practice" => true
+        "--all" | "--image" => verb is .Drives
+        "--checksum" | "--checksum-file" => verb is .Inspect | .Plan | .Write
+        "--checksums" => verb is .Inspect
+        "--to" => verb is .Plan | .Write | .Format
+        "--from" => verb is .Save
+        "--no-verify" => verb is .Plan | .Write | .Save
+        "--no-eject" => verb is .Plan | .Write | .Format | .Save
+        "--plan" | "--elevate" => verb is .Write | .Format | .Save
+        "--allow-unusual" => verb is .Write | .Format
+        _ => is_setting_flag(name) && verb is .Plan | .Write | .Format
+    }
+}
+
+priv fn takes_value(name: str) -> bool {
+    match name {
+        "--practice" | "--image" | "--to" | "--from" | "--plan" | "--elevate" | "--checksum" | "--checksum-file" => true
+        _ => is_setting_flag(name) && switch_named(name).is_none()
+    }
+}
+
+priv fn set_switch(mut request: Request, name: str) {
+    match name {
+        "--json" => request.json = true
+        "--all" => request.all = true
+        "--no-verify" => request.verify = false
+        "--no-eject" => request.eject = false
+        "--allow-unusual" => request.allow_unusual = true
+        "--checksums" => request.all_checksums = true
+        _ => if switch_named(name) is .Some(setting) { request.wishes.set(setting) } else { request.help = true }
+    }
+}
+
+priv fn set_value(mut request: Request, typed: Typed) fails { Failure } {
+    let value = (typed.value.clone()) ?? ""
+    if value.is_empty() { fail usage("${typed.name} needs a value. If it starts with a dash, write ${typed.name}=VALUE.") }
+    match typed.name {
+        "--to" => request.to.push(value)
+        "--from" => {
+            if !request.to.is_empty() { fail usage("--from was given twice. One drive is saved at a time.") }
+            request.to.push(value)
+        }
+        "--practice" => set_once(mut request.practice, typed.name, value)?
+        "--image" => set_once(mut request.image, typed.name, value)?
+        "--plan" => set_once(mut request.plan, typed.name, value)?
+        "--checksum-file" => set_once(mut request.checksum_file, typed.name, value)?
+        "--checksum" => {
+            if parse_checksum(value).is_none() { fail usage("--checksum needs a SHA-256 or SHA-512 value: 64 or 128 characters, 0 to 9 and a to f.") }
+            set_once(mut request.checksum, typed.name, value)?
+        }
+        "--elevate" => request.elevate = elevate_named(value)?
+        _ => set_setting(mut request.wishes, typed.name, value)?
+    }
+}
+
+priv fn set_once(mut place: Option<str>, name: str, value: str) fails { Failure } {
+    if place.is_some() { fail usage("$name was given twice. Keep one.") }
+    place = .Some(value.clone())
+}
+
+priv fn elevate_named(word: str) -> Elevate fails { Failure } {
+    if std.os.target() is .Windows && word is "pkexec" | "sudo" | "doas" { fail usage("--elevate cannot be $word on Windows. Use auto or none.") }
+    match word {
+        "auto" => .Auto
+        "pkexec" => .Pkexec
+        "sudo" => .Sudo
+        "doas" => .Doas
+        "none" => .Never
+        _ => fail usage("--elevate cannot be ${shown(word)}. Use auto, pkexec, sudo, doas or none.")
+    }
+}
+
+priv fn place_operands(mut request: Request, operands: [str]) fails { Failure } {
+    let wanted = match request.verb {
+        .Drives | .Guide | .Format => ""
+        .Save => "the new file to save the drive to, such as stick.img"
+        .Inspect | .Plan | .Write => "an image file"
+        .Eject => "a drive, such as ${if std.os.target() is .Windows { "E:" } else { "/dev/sdb" }}"
+    }
+    let limit: u64 = if wanted.is_empty() { 0 } else { 1 }
+    if operands.len() > limit { fail usage("Unexpected argument ${shown(operands[limit])}. Quote names that contain spaces.") }
+    if operands.len() == 1 { request.operand = operands[0].clone() }
+    if request.checksum.is_some() && request.checksum_file.is_some() { fail usage("Use either --checksum or --checksum-file, not both.") }
+    if request.verb is .Format && request.to.is_empty() && !request.may_ask() { fail usage("Name at least one drive with --to PATH. bloodetcher drives lists them.") }
+    if limit == 1 && !request.may_ask() {
+        if request.operand.is_empty() { fail usage("Name $wanted.") }
+        require_targets(request)?
+    }
+}
+
+/// Whether a person at a terminal could be asked for what is missing.
+pub fn Request.may_ask(request: Request) -> bool {
+    request.verb is .Write | .Format | .Save && !request.json && request.plan.is_none() && request.to.is_empty()
+}
+
+priv fn require_targets(request: Request) fails { Failure } {
+    if request.operand.is_empty() && !(request.verb is .Format) { fail usage(if request.verb is .Save { "Name the new file to save the drive to, such as stick.img." } else { "Name an image file." }) }
+    if request.verb is .Save && request.to.is_empty() { fail usage("Name the drive to save with --from PATH. bloodetcher drives lists them.") }
+    if (request.verb is .Plan | .Write | .Format) && request.to.is_empty() {
+        fail usage("Name at least one drive with --to PATH. bloodetcher drives lists them.")
+    }
+}
+
+/// What the request does with its drives.
+pub fn Request.task(request: Request) -> etch.Task {
+    match request.verb {
+        .Format => .Format
+        .Save => .Save
+        .Drives | .Inspect | .Plan | .Write | .Eject | .Guide => .Write
+    }
+}

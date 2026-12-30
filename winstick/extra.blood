@@ -1,0 +1,23 @@
+namespace winstick
+
+/// A file for the top folder of the stick that the image does not have.
+pub struct ExtraFile { pub name: str, pub bytes: Vec<u8> }
+
+/// Whether the image has something at `path`, written in lower case with `/` between folders.
+pub fn Contents.holds(contents: Contents, path: str) -> bool {
+    paths_of([Step { name: item.name.clone(), parent: item.parent } for item in contents.items]).any { known => std.text.ascii_lower_str(known) == path }
+}
+
+/// Puts one file into the top folder, in place of the one with the same name if the image has it. A new one goes after
+/// everything from the image, so nothing else on the stick moves to another name.
+pub fn Contents.put_file(mut contents: Contents, move file: ExtraFile) fails { Unusable } {
+    let place = contents.find(std.text.ascii_lower_str(file.name))
+    let ExtraFile { name, bytes } = move file
+    let .Some(i) = place else {
+        contents.items.push(Item { name: move name, parent: 0, size: bytes.len(), stamp: LABEL_DATE, naming: Naming { short: [], long: [] }, body: .Extra(move bytes) })
+        return name_items(mut contents.items)?
+    }
+    if contents.items[i].is_folder() { fail Unusable { message: ODD_NAME } }
+    contents.items[i].size = bytes.len()
+    contents.items[i].body = .Extra(move bytes)
+}

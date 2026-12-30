@@ -1,0 +1,276 @@
+/// Unpacks LZMA2 one chunk at a time, so an image of any size needs no more memory than its dictionary.
+namespace source
+
+priv const LZMA2_MAX_CHUNK: u64 = 2_097_152
+priv const LZMA2_MAX_PACKED: u64 = 65_536
+
+priv const EVEN_ODDS: u16 = 1024
+priv const NORMAL_RANGE: u32 = 0x0100_0000
+
+priv const AT_MATCH: u64 = 0
+priv const AT_REPEAT: u64 = 192
+priv const AT_REPEAT_0: u64 = 204
+priv const AT_REPEAT_1: u64 = 216
+priv const AT_REPEAT_2: u64 = 228
+priv const AT_LONG_REPEAT: u64 = 240
+priv const AT_SLOT: u64 = 432
+priv const AT_MIDDLE: u64 = 688
+priv const AT_ALIGN: u64 = 816
+priv const AT_LENGTH: u64 = 832
+priv const AT_REPEAT_LENGTH: u64 = 1_346
+priv const AT_LITERAL: u64 = 1_860
+priv const LITERAL_ODDS: u64 = 768
+priv const ALL_ODDS: u64 = 14_148
+
+/// What the next chunk may rely on.
+struct Lzma2 {
+    odds: Vec<u16>
+    window: Vec<u8>
+    dictionary: u64
+    /// Where the next byte goes, and where the bytes begin that nobody has taken yet.
+    at: u64
+    taken: u64
+    /// How many bytes were unpacked since the dictionary was last emptied.
+    produced: u64
+    state: u64
+    back: [u64; 4]
+    literal_bits: u64
+    literal_mask: u64
+    position_mask: u64
+    needs_dictionary: bool
+    needs_properties: bool
+    needs_state: bool
+}
+
+@derive(Copy)
+priv struct RangeReader { range: u32, code: u32, at: u64, is_short: bool }
+
+fn Lzma2.new(dictionary: u64) -> Lzma2 {
+    Lzma2 {
+        odds: Vec.filled<u16>(ALL_ODDS, EVEN_ODDS), window: Vec.filled<u8>(dictionary + std.num.max(dictionary, LZMA2_MAX_CHUNK), 0)
+        dictionary, at: 0, taken: 0, produced: 0, state: 0, back: [0; 4], literal_bits: 0, literal_mask: 0, position_mask: 0
+        needs_dictionary: true, needs_properties: true, needs_state: true
+    }
+}
+
+/// What was unpacked since the last `take`.
+fn Lzma2.fresh(lzma: Lzma2) -> [u8] { lzma.window.view_of()[lzma.taken..lzma.at] }
+
+/// Marks everything unpacked so far as taken, and makes room for the next chunk.
+fn Lzma2.take(mut lzma: Lzma2) {
+    if lzma.window.len() - lzma.at < LZMA2_MAX_CHUNK {
+        let kept = std.num.min(lzma.at, lzma.dictionary)
+        lzma.window.copy_within(0, lzma.at - kept, kept)
+        lzma.at = kept
+    }
+    lzma.taken = lzma.at
+}
+
+/// Whether there is room for another chunk before `take` is called.
+fn Lzma2.has_room(lzma: Lzma2) -> bool { lzma.window.len() - lzma.at >= LZMA2_MAX_CHUNK }
+
+fn Lzma2.store(mut lzma: Lzma2, bytes: [u8]) {
+    lzma.window.copy_from_slice(lzma.at, bytes, 0, bytes.len())
+    lzma.at += bytes.len()
+    lzma.produced += bytes.len()
+}
+
+fn Lzma2.empty_dictionary(mut lzma: Lzma2) {
+    lzma.produced = 0
+    lzma.needs_dictionary = false
+}
+
+/// Answers false for properties that LZMA2 does not allow.
+fn Lzma2.set_properties(mut lzma: Lzma2, packed: u8) -> bool {
+    let literal_bits = packed.to_u64() % 9
+    let literal_position_bits = packed.to_u64() / 9 % 5
+    let position_bits = packed.to_u64() / 45
+    if position_bits > 4 || literal_bits + literal_position_bits > 4 { return false }
+    lzma.literal_bits = literal_bits
+    lzma.literal_mask = (1 << literal_position_bits) - 1
+    lzma.position_mask = (1 << position_bits) - 1
+    lzma.needs_properties = false
+    true
+}
+
+fn Lzma2.reset_state(mut lzma: Lzma2) {
+    for i in 0..lzma.odds.len() { lzma.odds[i] = EVEN_ODDS }
+    lzma.state = 0
+    lzma.back = [0; 4]
+    lzma.needs_state = false
+}
+
+@inline
+@overflow(wrap)
+priv fn RangeReader.refill(mut reader: RangeReader, packed: [u8]) {
+    if reader.range >= NORMAL_RANGE { return }
+    reader.range = reader.range << 8
+    if reader.at < packed.len() {
+        reader.code = (reader.code << 8) | packed[reader.at].to_u32()
+        reader.at += 1
+    } else {
+        reader.is_short = true
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn RangeReader.bit(mut reader: RangeReader, packed: [u8], mut odds: Vec<u16>, i: u64) -> u64 {
+    let chance = odds[i].to_u32()
+    let bound = (reader.range >> 11) * chance
+    let bit: u64 = 0
+    if reader.code < bound {
+        reader.range = bound
+        odds[i] = (chance + ((2_048 - chance) >> 5)).to_u16()
+    } else {
+        reader.range -= bound
+        reader.code -= bound
+        odds[i] = (chance - (chance >> 5)).to_u16()
+        bit = 1
+    }
+    reader.refill(packed)
+    bit
+}
+
+@inline
+@overflow(wrap)
+priv fn RangeReader.number(mut reader: RangeReader, packed: [u8], mut odds: Vec<u16>, base: u64, bits: u64) -> u64 {
+    let node: u64 = 1
+    for _ in 0..bits { node = (node << 1) | reader.bit(packed, mut odds, base + node) }
+    node - (1 << bits)
+}
+
+@inline
+@overflow(wrap)
+priv fn RangeReader.mirrored(mut reader: RangeReader, packed: [u8], mut odds: Vec<u16>, base: u64, bits: u64) -> u64 {
+    let node: u64 = 1
+    let value: u64 = 0
+    for i in 0..bits {
+        let bit = reader.bit(packed, mut odds, base + node)
+        node = (node << 1) | bit
+        value |= bit << i
+    }
+    value
+}
+
+@overflow(wrap)
+priv fn RangeReader.even_bits(mut reader: RangeReader, packed: [u8], bits: u64) -> u64 {
+    let value: u64 = 0
+    for _ in 0..bits {
+        reader.range = reader.range >> 1
+        value = value << 1
+        if reader.code >= reader.range {
+            reader.code -= reader.range
+            value |= 1
+        }
+        reader.refill(packed)
+    }
+    value
+}
+
+@overflow(wrap)
+priv fn RangeReader.length(mut reader: RangeReader, packed: [u8], mut odds: Vec<u16>, base: u64, position: u64) -> u64 {
+    if reader.bit(packed, mut odds, base) == 0 { return 2 + reader.number(packed, mut odds, base + 2 + position * 8, 3) }
+    if reader.bit(packed, mut odds, base + 1) == 0 { return 10 + reader.number(packed, mut odds, base + 130 + position * 8, 3) }
+    18 + reader.number(packed, mut odds, base + 258, 8)
+}
+
+@overflow(wrap)
+priv fn RangeReader.distance(mut reader: RangeReader, packed: [u8], mut odds: Vec<u16>, length: u64) -> u64 {
+    let slot = reader.number(packed, mut odds, AT_SLOT + std.num.min(length - 2, 3) * 64, 6)
+    if slot < 4 { return slot }
+    let low_bits = (slot >> 1) - 1
+    let base = (2 | (slot & 1)) << low_bits
+    if slot < 14 { return base + reader.mirrored(packed, mut odds, AT_MIDDLE + base - slot, low_bits) }
+    let middle = reader.even_bits(packed, low_bits - 4) << 4
+    base + middle + reader.mirrored(packed, mut odds, AT_ALIGN, 4)
+}
+
+/// Unpacks one chunk that promises `len` bytes. Answers false when it is damaged.
+@overflow(wrap)
+fn Lzma2.unpack(mut lzma: Lzma2, packed: [u8], len: u64) -> bool {
+    if packed.len() < 5 || packed[0] != 0 { return false }
+    let reader = RangeReader { range: 0xffff_ffff, code: std.bytes.load_u32_be(packed, 1), at: 5, is_short: false }
+    let end = lzma.at + len
+    while lzma.at < end {
+        if reader.is_short { return false }
+        let position = lzma.produced & lzma.position_mask
+        if reader.bit(packed, mut lzma.odds, AT_MATCH + lzma.state * 16 + position) == 0 {
+            if !lzma.unpack_literal(packed, mut reader) { return false }
+            continue
+        }
+        let length = lzma.unpack_match(packed, mut reader, position)
+        let distance = lzma.back[0]
+        if distance >= lzma.produced || distance >= lzma.dictionary || length > end - lzma.at { return false }
+        lzma.repeat(distance + 1, length)
+    }
+    !reader.is_short && reader.at == packed.len() && reader.code == 0
+}
+
+@inline
+@overflow(wrap)
+priv fn Lzma2.unpack_literal(mut lzma: Lzma2, packed: [u8], mut reader: RangeReader) -> bool {
+    let before: u64 = if lzma.produced == 0 { 0 } else { lzma.window[lzma.at - 1].to_u64() }
+    let context = ((lzma.produced & lzma.literal_mask) << lzma.literal_bits) + (before >> (8 - lzma.literal_bits))
+    let base = AT_LITERAL + context * LITERAL_ODDS
+    let symbol: u64 = 1
+    if lzma.state >= 7 {
+        if lzma.back[0] >= lzma.produced || lzma.back[0] >= lzma.dictionary { return false }
+        let expected = lzma.window[lzma.at - lzma.back[0] - 1].to_u64()
+        let is_alike = true
+        while is_alike && symbol < 256 {
+            let expected_bit = (expected >> 7) & 1
+            expected = expected << 1
+            let bit = reader.bit(packed, mut lzma.odds, base + ((1 + expected_bit) << 8) + symbol)
+            symbol = (symbol << 1) | bit
+            is_alike = bit == expected_bit
+        }
+    }
+    while symbol < 256 { symbol = (symbol << 1) | reader.bit(packed, mut lzma.odds, base + symbol) }
+    lzma.window[lzma.at] = (symbol & 255).to_u8()
+    lzma.at += 1
+    lzma.produced += 1
+    lzma.state = if lzma.state < 4 { 0 } else if lzma.state < 10 { lzma.state - 3 } else { lzma.state - 6 }
+    true
+}
+
+/// Reads how far back and how long the next repeat is. The distance is left in `back[0]`.
+@overflow(wrap)
+priv fn Lzma2.unpack_match(mut lzma: Lzma2, packed: [u8], mut reader: RangeReader, position: u64) -> u64 {
+    let state = lzma.state
+    let follows_literal = state < 7
+    if reader.bit(packed, mut lzma.odds, AT_REPEAT + state) == 0 {
+        let length = reader.length(packed, mut lzma.odds, AT_LENGTH, position)
+        let distance = reader.distance(packed, mut lzma.odds, length)
+        lzma.back = [distance, lzma.back[0], lzma.back[1], lzma.back[2]]
+        lzma.state = if follows_literal { 7 } else { 10 }
+        return length
+    }
+    if reader.bit(packed, mut lzma.odds, AT_REPEAT_0 + state) == 0 {
+        if reader.bit(packed, mut lzma.odds, AT_LONG_REPEAT + state * 16 + position) == 0 {
+            lzma.state = if follows_literal { 9 } else { 11 }
+            return 1
+        }
+    } else if reader.bit(packed, mut lzma.odds, AT_REPEAT_1 + state) == 0 {
+        lzma.back = [lzma.back[1], lzma.back[0], lzma.back[2], lzma.back[3]]
+    } else if reader.bit(packed, mut lzma.odds, AT_REPEAT_2 + state) == 0 {
+        lzma.back = [lzma.back[2], lzma.back[0], lzma.back[1], lzma.back[3]]
+    } else {
+        lzma.back = [lzma.back[3], lzma.back[0], lzma.back[1], lzma.back[2]]
+    }
+    lzma.state = if follows_literal { 8 } else { 11 }
+    reader.length(packed, mut lzma.odds, AT_REPEAT_LENGTH, position)
+}
+
+@inline
+@overflow(wrap)
+priv fn Lzma2.repeat(mut lzma: Lzma2, distance: u64, length: u64) {
+    let from = lzma.at - distance
+    if distance >= length {
+        lzma.window.copy_within(lzma.at, from, length)
+    } else {
+        for i in 0..length { lzma.window[lzma.at + i] = lzma.window[from + i] }
+    }
+    lzma.at += length
+    lzma.produced += length
+}
