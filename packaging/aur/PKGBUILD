@@ -11,7 +11,6 @@ optdepends=('vulkan-driver: the window'
             'zenity: file picker'
             'kdialog: file picker on KDE'
             'xz: xz images'
-            'bzip2: bzip2 images'
             'e2fsprogs: format as ext4'
             'ntfs-3g: format as NTFS')
 provides=('bloodetcher')

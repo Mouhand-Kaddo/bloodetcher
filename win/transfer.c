@@ -20,6 +20,7 @@ typedef struct Slot {
     BOOL is_disk;
     volatile LONG is_written;
     uint32_t number;
+    uint64_t arrival;
     uint32_t held_count;
     HANDLE held[MAX_VOLUMES];
 } Slot;
@@ -83,7 +84,18 @@ uint32_t bloodetcher_open_disk(uint32_t number, uint32_t is_read_only, uint32_t 
         CloseHandle(disk);
         return status;
     }
-    return take_slot(disk, TRUE, number, slot);
+    status = take_slot(disk, TRUE, number, slot);
+    if (!status) slots[*slot].arrival = facts->arrival;
+    return status;
+}
+
+uint32_t bloodetcher_media(uint32_t slot, uint64_t *arrival, uint32_t *changes) {
+    if (slot >= SLOTS || !slots[slot].is_disk) return ERROR_INVALID_HANDLE;
+    DWORD count = 0;
+    uint32_t status = command_disk(slots[slot].handle, IOCTL_STORAGE_CHECK_VERIFY2, &count, sizeof count);
+    *arrival = slots[slot].arrival;
+    *changes = count;
+    return status;
 }
 
 static DWORD WINAPI hold_in_time(void *order) {

@@ -58,7 +58,7 @@ tools/build
 tools/practice   # files in practice/ stand in for drives
 ```
 
-You need Clang 19 or newer, a Vulkan driver, `lsblk`, `pkexec`, `udisksctl`, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. `zenity` or `kdialog` gives you the file picker; `xz` and `bzip2` unpack those formats.
+You need Clang 19 or newer, a Vulkan driver, `lsblk`, `pkexec`, `udisksctl`, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. `zenity` or `kdialog` gives you the file picker; `xz` unpacks the few xz files that need more than the built-in decoder.
 
 ## Use it on real drives
 

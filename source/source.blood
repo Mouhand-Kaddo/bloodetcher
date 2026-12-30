@@ -5,7 +5,7 @@ namespace source
 @derive(Eq, Show)
 pub struct Unreadable { pub message: str }
 
-/// Windows has no xz or bzip2 to run, so this program unpacks those files itself.
+/// Windows has no xz to run, so this program unpacks even those files itself that need much memory.
 priv const HAS_NO_TOOLS: bool = std.os.target() is .Windows
 
 /// Reads just enough of `path` to describe it. The path in the answer is absolute, with symlinks followed.
@@ -23,13 +23,7 @@ pub fn inspect(path: str) -> etch.Image needs { std.sys.Fs, std.sys.Process } fa
         .Packed(packing) => packing
         .Plain => etch.Packing.Raw
     }
-    if !HAS_NO_TOOLS {
-        match packing {
-            .Xz => require_helper("xz", name)?
-            .Bzip2 => require_helper("bzip2", name)?
-            .Raw | .Gzip | .Zstd | .Zip => {}
-        }
-    }
+    if packing is .Xz && !can_unpack_xz(fd, size, name)? { require_helper("xz", name)? }
     let install: Option<Install> = if packing is .Raw { find_install(fd, size)? } else { .None }
     let unpacked_size: Option<u64> = match packing {
         .Raw => .Some(if install is .Some(found) { found.smallest_drive } else { size })
@@ -90,10 +84,10 @@ pub fn stream(image: etch.Image, sink: |[u8]| -> bool from {}) -> u64 needs { st
         .Gzip => stream_gzip(fd, size, mut delivery, sink)?
         .Zstd => stream_zstd(fd, size, mut delivery, sink)?
         .Zip => stream_zip(fd, size, mut delivery, sink)?
-        .Xz if HAS_NO_TOOLS => stream_xz(fd, size, mut delivery, sink)?
-        .Bzip2 if HAS_NO_TOOLS => stream_bzip2(fd, size, mut delivery, sink)?
-        .Xz => stream_helper("xz", ["--decompress", "--stdout", "--threads=0", "--", image.path.clone()], mut delivery, sink)?
-        .Bzip2 => stream_helper("bzip2", ["-dc", "--", image.path.clone()], mut delivery, sink)?
+        .Bzip2 => stream_bzip2(fd, size, mut delivery, sink)?
+        .Xz => {
+            if can_unpack_xz(fd, size, image.name)? { stream_xz(fd, size, mut delivery, sink)? } else { stream_helper("xz", ["--decompress", "--stdout", "--threads=0", "--", image.path.clone()], mut delivery, sink)? }
+        }
     }
     delivery.finish()?
 }

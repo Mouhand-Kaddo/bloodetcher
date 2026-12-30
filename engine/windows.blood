@@ -98,28 +98,32 @@ priv fn kernel_sector(path: str) -> u64 needs { std.sys.Fs } {
 }
 
 /// Gives a Windows install stick its partition table once its files are written, then checks it as a computer would read it.
-priv fn finish_stick(lane: Lane) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn finish_stick(lane: Lane) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
     let outcome: Result<(), Setback> = lane.stick.with { planned => if planned is .Some(stick) { try seal_and_audit(lane, stick) } else { .Ok(()) } }
     outcome?
 }
 
-priv fn seal_and_audit(lane: Lane, stick: winstick.Stick) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn seal_and_audit(lane: Lane, stick: winstick.Stick) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
     if lane.desk.is_stopped() { fail Setback.Stopped }
     let seed = "${lane.drive.path} ${lane.drive.serial} ${lane.drive.sequence} ${std.sys.Clock.wall().ns}"
     let touches = stick.finishing_touches(lane.drive.size, std.bytes.of_str(seed))
+    confront(lane.fd, lane.drive.sequence)?
     write_and_audit(lane, stick, touches)?
 }
 
-priv fn put_patch(lane: Lane, buffer: Buffer, patch: winstick.Patch) -> bool needs { std.sys.Fs } {
-    lane.fd.with { fd => (try std.sys.Fs.write_at(fd, patch.at, buffer.view_to(patch.bytes.len()))).is_ok() }
+priv fn put_patch(lane: Lane, buffer: Buffer, patch: winstick.Patch) needs { std.sys.Fs, Media } fails { Setback } {
+    (lane.fd.with { fd => try write_at(fd, lane.drive.sequence, patch.at, buffer.view_to(patch.bytes.len())) }) catch {
+        Setback.Broken { .. } => fail Setback.Broken { message: NO_FINISH }
+        _ => ?
+    }
 }
 
-priv fn write_and_audit(lane: Lane, stick: winstick.Stick, touches: [winstick.Patch]) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn write_and_audit(lane: Lane, stick: winstick.Stick, touches: [winstick.Patch]) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
     let capacity = lane.drive.size
     let buffer = Buffer.new()
     for patch in touches {
         buffer.fill(0, patch.bytes)
-        if !put_patch(lane, buffer, patch) { fail Setback.Broken { message: NO_FINISH } }
+        put_patch(lane, buffer, patch)?
     }
     flush(lane.fd, .Stable, capacity)?
     lane.fd.with { fd => forget_cached(fd, 0, 0) }

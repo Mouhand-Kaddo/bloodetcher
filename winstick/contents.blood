@@ -77,7 +77,9 @@ priv fn gather(fd: std.os.Fd, nodes: [Node], limits: Limits) -> Contents needs {
     let items: Vec<Item> = []
     let splits: Vec<Split> = []
     let moved: Vec<u64> = []
+    let left = wim_allowance()
     for node in nodes {
+        if items.len() > MAX_ENTRIES { fail damaged() }
         moved.push(items.len())
         let parent = moved[node.parent]
         let plain = Item { name: node.name.clone(), parent, size: node.size, stamp: node.stamp, naming: Naming { short: [], long: [] }, body: .Folder }
@@ -87,7 +89,7 @@ priv fn gather(fd: std.os.Fd, nodes: [Node], limits: Limits) -> Contents needs {
             items.push(Item { body: .Copied(node.runs.clone()), ..plain })
         } else {
             let .Some(stem) = divisible_stem(node.name) else { fail Unusable { message: TOO_BIG_A_FILE } }
-            let split = split_wim(fd, node.runs, node.size, limits)?
+            let split = split_wim(fd, node.runs, node.size, limits, mut left)?
             for i in 0..split.parts.len() {
                 let number = if i == 0 { "" } else { "${i + 1}" }
                 items.push(Item { name: "$stem$number.swm", size: split.parts[i].len(), body: .Piece { split: splits.len(), part: i }, ..plain.clone() })

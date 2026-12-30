@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 import threading
@@ -12,6 +13,8 @@ import time
 WRITER = [str(pathlib.Path(sys.argv[1]).resolve()), "--writer"]
 WORK = pathlib.Path("/tmp/block-test")
 IMAGE_SIZE = 60 * 1024 * 1024 + 700
+CARD_SIZE = 128 << 20
+MARKER = b"\x42"
 TARGETS = pathlib.Path("/sys/kernel/config/target")
 CRAFTED_SECTORS = 128 * 2048
 BLANK_START = hashlib.sha256(bytes(4096)).hexdigest()
@@ -60,7 +63,7 @@ def is_blank(disk):
     return head_digest(disk["path"], 4096) == BLANK_START
 
 
-def write(image, targets, cancel_after=None, command=WRITER, **changes):
+def start_writer(image, targets, command=WRITER, **changes):
     job = {
         "image": str(image),
         "targets": targets,
@@ -72,6 +75,11 @@ def write(image, targets, cancel_after=None, command=WRITER, **changes):
     writer = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     writer.stdin.write(json.dumps(job, separators=(",", ":")) + "\n")
     writer.stdin.flush()
+    return writer
+
+
+def write(image, targets, cancel_after=None, command=WRITER, **changes):
+    writer = start_writer(image, targets, command, **changes)
     if cancel_after is not None:
         time.sleep(cancel_after)
         writer.stdin.write("cancel\n")
@@ -130,6 +138,34 @@ def fake_drives(**options):
     run("modprobe", "scsi_debug", "removable=1", "per_host_store=1", *(f"{name}={value}" for name, value in options.items()))
     wait_for(lambda: sum((disk["model"] or "").strip() == "scsi_debug" for disk in disks()) == options.get("add_host", 1))
     return [disk for disk in disks() if (disk["model"] or "").strip() == "scsi_debug"]
+
+
+def swap_cards():
+    """Has every scsi_debug drive report another medium, of another size, to whoever asks next."""
+    size = pathlib.Path("/sys/bus/pseudo/drivers/scsi_debug/virtual_gb")
+    size.write_text("0" if size.read_text().strip() == "1" else "1")
+
+
+def swap_midway(stage, image, targets, is_noticed=True, is_finished=False, **changes):
+    """Swaps the card in the first drive during `stage`. A noticed card is filled with a marker before the writer goes on."""
+    writer = start_writer(image, targets, **changes)
+    lines = []
+    for line in writer.stdout:
+        lines.append(line)
+        event = json.loads(line).get("Progress", {})
+        if event.get("target") == 0 and event["stage"] == stage and event["bytes"] >= (event["total"] if is_finished else 1):
+            break
+    if is_noticed:
+        writer.send_signal(signal.SIGSTOP)
+        time.sleep(0.3)
+    swap_cards()
+    if is_noticed:
+        with open(targets[0]["path"], "r+b") as card:
+            card.write(MARKER * CARD_SIZE)
+            os.fsync(card.fileno())
+        writer.send_signal(signal.SIGCONT)
+    lines += writer.stdout.read().splitlines()
+    return writer.wait(), lines
 
 
 def check_failure(name, wanted, lines, index=0):
@@ -588,6 +624,38 @@ for store, kept in [(128, "134.2 MB"), (100, "104.8 MB")]:
     check_failure(f"a fake 2 TB drive that wraps at {store} MiB is found", f"says it holds 2 TB but only keeps {kept}", lines)
     check("the fake was found within seconds", took < 10, f"{took:.1f}s")
     print(f"   found in {took:.2f}s")
+
+marked = hashlib.sha256(MARKER * CARD_SIZE).hexdigest()
+swaps = [
+    ("the drive test", "Testing", raw, {"surface_passes": 2}),
+    ("writing", "Writing", raw, {}),
+    ("verifying", "Verifying", raw, {}),
+    ("a full format", "Writing", "", {"task": "Format", "layout": {"full_format": True}}),
+    ("the check of a format", "Verifying", "", {"task": "Format", "layout": {"full_format": True}}),
+    ("saving", "Writing", home / "two cards.img", {"task": "Save"}),
+]
+for name, stage, image, changes in swaps:
+    card = fake_drives(dev_size_mb=128)[0]
+    status, lines = swap_midway(stage, image, [target(card)], max_bytes_per_second=30_000_000, **changes)
+    found = messages(lines).get(0, "\n".join(lines[-3:]))
+    check(f"a card swapped during {name} is noticed", status != 0 and "was swapped" in found, found)
+    check(f"and nothing is written to the new card after {name}", head_digest(card["path"], CARD_SIZE) == marked)
+check("no file is made from two cards", not (home / "two cards.img").exists() and not leftovers(), str(leftovers()))
+
+card, slow = fake_drives(dev_size_mb=128)[0], attach(0, GIB // 2)
+status, lines = swap_midway(
+    "Testing", raw, [target(card), target(slow)], is_finished=True, surface_passes=1, max_bytes_per_second=60_000_000
+)
+check("a card swapped while it waits for a slower drive is noticed", "was swapped" in messages(lines).get(0, ""), "\n".join(lines[-4:]))
+check("and the new card is left alone", head_digest(card["path"], CARD_SIZE) == marked)
+check("while the slower drive is written", '"succeeded":1,"failed":1' in lines[-1] and head_digest(slow["path"], IMAGE_SIZE) == expected)
+detach(slow)
+
+card = fake_drives(dev_size_mb=128)[0]
+status, lines = swap_midway("Writing", raw, [target(card)], is_noticed=False, max_bytes_per_second=30_000_000)
+found = messages(lines).get(0, "nothing was reported")
+check("a swap that Linux has not noticed yet is noticed", status != 0 and "was swapped" in found, found)
+check("and the new card is not blanked", head_digest(card["path"], 4096) == hashlib.sha256(raw.read_bytes()[:4096]).hexdigest())
 
 run("modprobe", "target_core_mod")
 run("modprobe", "target_core_iblock")

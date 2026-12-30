@@ -186,13 +186,15 @@ priv fn short_text(entry: [u8]) -> Option<str> {
 priv fn audit_split(stick: Stick, index: u64, volume: Volume, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
     let split = stick.contents.splits[index]
     let missing: Map<str, Vec<u64>> = Map.new()
-    for i in 0..split.originals.len() {
+    for back in 1..=split.originals.len() {
+        let i = split.originals.len() - back
         let key = fingerprint(split.originals[i].entry)
         let same = missing.remove(key) ?? []
         same.push(i)
         missing.insert(key, move same)
     }
     let in_image = Seeker { index: 0, passed: 0 }
+    let left = Allowance { steps: 4 * MOST_WIM_STEPS }
     for i in 0..stick.contents.items.len() {
         let .Piece { split: owner, part } = stick.contents.items[i].body else { continue }
         if owner != index { continue }
@@ -208,12 +210,13 @@ priv fn audit_split(stick: Stick, index: u64, volume: Volume, read: (u64, u64) -
             let entry = table[e * WIM_RESOURCE..(e + 1) * WIM_RESOURCE]
             let place = Slot.read(entry, 0)
             let key = fingerprint(entry)
-            let .Some(same) = missing.remove(key) else { fail failed_audit() }
-            let original = split.originals[same[0]]
+            let same = missing.remove(key) ?? []
+            let next = same.pop() catch { std.NotFound { .. } => fail failed_audit() }
+            let original = split.originals[next]
             expect(place.at >= WIM_HEADER && u16_at(entry, 24) == part + 1)?
-            let here = in_part.find(written.content, place.at - WIM_HEADER, place.len)?
-            expect(here == in_image.find(split.image_runs, original.at, original.len)?)?
-            if same.len() > 1 { missing.insert(key, same[1..].to_vec()) }
+            let here = in_part.find(written.content, place.at - WIM_HEADER, place.len, mut left)?
+            expect(here == in_image.find(split.image_runs, original.at, original.len, mut left)?)?
+            if !same.is_empty() { missing.insert(key, move same) }
         }
     }
     expect(missing.is_empty())?

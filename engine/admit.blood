@@ -5,11 +5,12 @@ priv const MAX_TARGETS: u64 = 32
 priv const LONE_PATIENCE_NS: u64 = 300 * NS_PER_SECOND
 /// The same while other drives wait for it.
 priv const SHARED_PATIENCE_NS: u64 = 20 * NS_PER_SECOND
+/// Has every write reach the drive before the next check, so that nothing is left over for a card that comes later.
+priv const WITHOUT_DELAY: i32 = 0x1000
 priv const FILE_TYPE_MASK: u16 = 0xf000
 priv const BLOCK_DEVICE: u16 = 0x6000
 priv const UNREADABLE_JOB: str = "The request did not arrive in one piece. Start again."
 priv const OTHER_DRIVE: str = "A different drive is connected now. Pick the drive again."
-priv const ASK_DISK_SEQUENCE: u64 = 0x8008_1280
 priv const NO_ROOT_PRACTICE: str = "Practice mode does not run as administrator. Start the app normally."
 priv const NOT_A_DRIVE: str = "This is not a drive that can be used. Pick the drive again."
 
@@ -75,7 +76,7 @@ priv fn objection(concern: etch.Concern) -> str {
 }
 
 priv fn admit(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.Fd -> Result<Option<Grip>, str>, open: etch.Drive -> Result<Handle, str>) -> Admitted
-    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.os.Libc } fails { Refused }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.os.Libc, Media } fails { Refused }
 {
     let listed = list_drives(job)?
     let held = hold_image(job, caller, keep)?
@@ -89,9 +90,9 @@ priv fn admit(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.Fd ->
     Admitted { held: move held, opened: open_guests(move guests, desk, open) }
 }
 
-/// Unmounts the drives and opens each one for this job alone.
+/// Unmounts the drives and opens each one for this job alone. From here on a drive has to keep the count it was opened with.
 priv fn open_guests(move guests: Vec<Guest>, desk: Desk, open: etch.Drive -> Result<Handle, str>) -> Vec<Opened>
-    needs { std.sys.Process, std.sys.Threads }
+    needs { std.sys.Process, std.sys.Threads, Media }
 {
     let opened: Vec<Opened> = Vec.new_linear()
     for guest in unmount_all(move guests, desk) {
@@ -99,7 +100,8 @@ priv fn open_guests(move guests: Vec<Guest>, desk: Desk, open: etch.Drive -> Res
         match open(guest.drive) {
             .Ok(handle) => {
                 let Handle { fd, is_direct, sector } = move handle
-                opened.push_linear(Opened { index: guest.index, drive: guest.drive.clone(), fd: move fd, is_direct, sector })
+                let counted = if guest.drive.sequence == 0 { Media.sequence(fd) ?? 0 } else { guest.drive.sequence }
+                opened.push_linear(Opened { index: guest.index, drive: etch.Drive { sequence: counted, ..guest.drive.clone() }, fd: move fd, is_direct, sector })
             }
             .Err(message) => desk.turn_away(guest.index, message)
         }
@@ -144,22 +146,12 @@ priv fn open_practice(drive: etch.Drive, task: etch.Task = .Write) -> Result<Han
     keep_if(Handle { fd: move fd, is_direct: false }) { stat => stat.kind is .File && stat.len == drive.size }
 }
 
-priv fn open_device(drive: etch.Drive, task: etch.Task = .Write) -> Result<Handle, str> needs { std.sys.Fs, std.os.Libc } {
+priv fn open_device(drive: etch.Drive, task: etch.Task = .Write) -> Result<Handle, str> needs { std.sys.Fs, std.os.Libc, Media } {
     let handle = open_uncached(drive.path, if task is .Save { std.os.O_RDONLY } else { std.os.O_RDWR }) catch { std.os.Errno { code } => return .Err(open_problem(std.sys.io_of(code, "").kind)) }
     let capacity = handle.fd.lseek(0, std.os.SEEK_END) catch { std.os.Errno { .. } => 0 }
     let is_same = is_same_disk(handle.fd, drive.sequence)
     let kept = keep_if(move handle) { stat => is_same && (stat.mode & FILE_TYPE_MASK) == BLOCK_DEVICE && capacity == drive.size }
     if is_same { kept } else { kept.map_err { move _ => OTHER_DRIVE } }
-}
-
-/// Compares the kernel's count for the opened disk, which changes on every re-plug. Kernels before 5.15 keep none.
-priv fn is_same_disk(fd: std.os.Fd, expected: u64) -> bool needs { std.os.Libc } {
-    if expected == 0 { return true }
-    let answer = std.os.SockValue { bytes: [0; 128] }
-    match try std.os.Libc.ioctl(fd.borrow().raw_fd(), ASK_DISK_SEQUENCE, mut answer) {
-        .Ok(_) => std.bytes.load_u64_le(answer.bytes, 0) == expected
-        .Err(std.os.Errno { code }) => code == std.os.ENOTTY || code == std.os.EINVAL
-    }
 }
 
 priv fn open_uncached(path: str, access: i32) -> Handle needs { std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
@@ -168,7 +160,7 @@ priv fn open_uncached(path: str, access: i32) -> Handle needs { std.sys.Fs, std.
         if ReadBuffer.fitting(fd).is_some() { return Handle { fd: move fd, is_direct: true } }
         std.sys.Fs.close_quiet(move fd)
     }
-    Handle { fd: std.os.open(path, flags, 0)?, is_direct: false }
+    Handle { fd: std.os.open(path, flags | WITHOUT_DELAY, 0)?, is_direct: false }
 }
 
 priv fn uncached_flag() -> i32 {

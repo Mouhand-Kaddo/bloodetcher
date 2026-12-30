@@ -134,7 +134,7 @@ priv fn watch(move events: std.sync.Channel<etch.Event>, stop: Flag, cancel_at: 
 }
 
 priv fn pour_through(job: etch.Job, image: [u8], total: u64, cancel_at: Option<etch.Stage>) -> Outcome
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc, Media } fails { std.sys.IoError }
 {
     let opened = open_all(job)?
     let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
@@ -163,7 +163,7 @@ priv fn pour_through(job: etch.Job, image: [u8], total: u64, cancel_at: Option<e
 }
 
 priv fn run_job(job: etch.Job, cancel_at: Option<etch.Stage>) -> (bool, Witnessed)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc, Media } fails { std.sys.IoError }
 {
     let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
     let stop = Flag.new()
@@ -214,7 +214,7 @@ priv fn holds_image(path: str, image: [u8], size: u64) -> bool needs { std.sys.F
 }
 
 priv fn copies_to(count: u64, image_bytes: u64, total: u64) -> bool
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc, Media } fails { std.sys.IoError }
 {
     let dir = std.test.TempDir.with_prefix("etch")?
     defer std.test.TempDir.close_quiet(move dir)
@@ -230,13 +230,13 @@ priv fn copies_to(count: u64, image_bytes: u64, total: u64) -> bool
 }
 
 test "one, four and eight drives end up identical to the image" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         for count in [1u64, 4, 8] { assert copies_to(count, 9 * MEBIBYTE + 77, 9 * MEBIBYTE + 77)? }
     }
 }
 
 test "sizes around the chunk edges and an unknown total" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         for size in [0u64, 1, CHUNK_BYTES - 1, CHUNK_BYTES, CHUNK_BYTES + 1, DRIVE_BYTES] {
             assert copies_to(2, size, size)?
             assert copies_to(2, size, 0)?
@@ -245,7 +245,7 @@ test "sizes around the chunk edges and an unknown total" {
 }
 
 test "a drive that is too small fails alone" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES, 5 * MEBIBYTE, DRIVE_BYTES])?
@@ -260,7 +260,7 @@ test "a drive that is too small fails alone" {
 }
 
 test "a drive that breaks midway does not stop the others" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [60 * MEBIBYTE, FAILING_DRIVE_BYTES])?
@@ -276,7 +276,7 @@ test "a drive that breaks midway does not stop the others" {
 }
 
 test "damage between writing and verifying is found at the right place" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
@@ -292,7 +292,7 @@ test "damage between writing and verifying is found at the right place" {
 }
 
 test "cancelling while writing or verifying ends quickly" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
@@ -311,7 +311,7 @@ test "cancelling while writing or verifying ends quickly" {
 }
 
 test "a drive that nothing was written to stays as it was" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES])?
@@ -333,7 +333,7 @@ test "a drive that nothing was written to stays as it was" {
 }
 
 test "cancelling is answered on time while a drive is stuck" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES])?
@@ -349,7 +349,7 @@ test "cancelling is answered on time while a drive is stuck" {
 }
 
 test "a whole practice job runs from the image file" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES, 2 * MEBIBYTE, DRIVE_BYTES])?
@@ -365,7 +365,7 @@ test "a whole practice job runs from the image file" {
 }
 
 test "a write-protected practice drive fails alone" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
@@ -397,7 +397,7 @@ priv fn link_to(target: str, link: str) -> bool needs { std.sys.Process } fails 
 }
 
 test "drives outside the practice folder, links and repeats are refused" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         let outside = std.test.TempDir.with_prefix("etch-outside")?
@@ -515,7 +515,7 @@ test "the quickest transfer size is kept" {
 }
 
 test "cancelling before anything starts reports every drive as cancelled" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES, MEBIBYTE])?
@@ -564,7 +564,7 @@ test "a stop while a verified drive is ejected does not call the job cancelled" 
 }
 
 test "an image that is not the one that was picked is refused before any drive is touched" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES])?
@@ -597,7 +597,7 @@ priv layer RewritesImageOnFirstWrite: std.sys.Fs needs { std.sys.Fs } {
 
 @target(os: "linux")
 test "an image that changes while it is written never ends in success" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES])?
@@ -613,7 +613,7 @@ test "an image that changes while it is written never ends in success" {
 }
 
 test "a checksum is checked against the file as downloaded" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES, DRIVE_BYTES])?
@@ -636,7 +636,7 @@ test "a checksum is checked against the file as downloaded" {
 }
 
 test "stopping before the checksum is known never confirms the image" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES])?
@@ -656,7 +656,7 @@ test "stopping before the checksum is known never confirms the image" {
 
 @target(os: "linux")
 test "a packed image that the xz and bzip2 tools unpack is read through the held file" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [DRIVE_BYTES])?

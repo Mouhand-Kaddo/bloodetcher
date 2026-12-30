@@ -13,6 +13,9 @@ priv const MAX_DISKS: u64 = 256
 priv const PATH_BYTES: u64 = 131_072
 priv const ERROR_CANCELLED: u32 = 1223
 priv const ERROR_TIMEOUT: u32 = 1460
+priv const ERROR_NOT_READY: u32 = 21
+priv const ERROR_MEDIA_CHANGED: u32 = 1110
+priv const ERROR_NO_MEDIA: u32 = 1112
 
 @repr(C)
 priv struct Facts {
@@ -50,6 +53,8 @@ pub shareable extern service Win32 {
     priv fn write(slot: u32, at: u64, bytes: [u8], mut moved: u32) -> u32 = "bloodetcher_write"
     @target(os: "windows")
     priv fn flush(slot: u32) -> u32 = "bloodetcher_flush"
+    @target(os: "windows")
+    priv fn media(slot: u32, mut arrival: u64, mut changes: u32) -> u32 = "bloodetcher_media"
     @target(os: "windows")
     priv fn close(slot: u32) -> u32 = "bloodetcher_close"
     @target(os: "windows")
@@ -165,6 +170,21 @@ pub fn hold_volumes(fd: std.os.Fd) needs { Win32 } fails { std.sys.IoError } {
         if status == ERROR_TIMEOUT { fail std.sys.io(.TimedOut, "") }
         if status != 0 { fail refused(status) }
     } else { fail not_here() }
+}
+
+/// What `drives.Disk` counts for the disk open as `fd`, asked anew. A card that is out or was just changed counts as another disk.
+/// Nothing when the disk does not say.
+pub fn disk_sequence(fd: std.os.Fd) -> Option<u64> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let slot = slot_in(fd)?
+        let arrival: u64 = 0
+        let changes: u32 = 0
+        match Win32.media(slot, mut arrival, mut changes) {
+            0 => .Some(drives.sequence_of(arrival, changes))
+            ERROR_NOT_READY | ERROR_MEDIA_CHANGED | ERROR_NO_MEDIA => .Some(std.u64.MAX)
+            _ => .None
+        }
+    } else { .None }
 }
 
 /// Keeps everybody from changing, moving or deleting the file open as `fd` until the answer is closed. A loose pin only keeps it from changing.

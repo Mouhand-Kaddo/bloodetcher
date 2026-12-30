@@ -31,30 +31,39 @@ pub fn stream_fast(image: etch.Image, sink: |[u8]| -> bool from {}) -> u64 needs
     }
 }
 
-/// `.None` when the file has to be unpacked from start to end by the xz tool.
+/// `.None` when the file has to be unpacked from start to end.
 priv fn xz_plan(fd: std.os.Fd, image: etch.Image) -> Option<XzPlan> needs { std.sys.Fs } fails { Unreadable } {
     let size = size_of(fd, image.name)?
     if size != image.packed_size { fail changed(image.name) }
+    let .Some(layout) = xz_layout(fd, size, image.name)? else { return .None }
+    let largest: u64 = 0
+    for record in layout.records {
+        if !xz_is_plain_block(fd, record.at, image.name)? { return .None }
+        largest = std.num.max(largest, record.unpadded + 2 * std.num.min(record.unpacked, XZ_MAX_WORK_BYTES))
+    }
+    let workers = std.num.min(std.num.min(XZ_WORKERS, layout.records.len()), XZ_MAX_WORK_BYTES / std.num.max(largest, 1))
+    if workers < 2 { return .None }
+    let XzLayout { header, records } = move layout
+    .Some(XzPlan { header: move header, records: move records, workers })
+}
+
+/// Where the blocks of an xz file are.
+struct XzLayout { header: Vec<u8>, records: Vec<XzRecord> }
+
+/// `.None` when the file does not hold exactly one stream, or its index is too large to read quickly.
+fn xz_layout(fd: std.os.Fd, size: u64, name: str) -> Option<XzLayout> needs { std.sys.Fs } fails { Unreadable } {
     if size < 3 * XZ_FRAME_LEN { return .None }
-    let header = read_range(fd, 0, XZ_FRAME_LEN, image.name)?
-    let footer = read_range(fd, size - XZ_FRAME_LEN, XZ_FRAME_LEN, image.name)?
+    let header = read_range(fd, 0, XZ_FRAME_LEN, name)?
+    let footer = read_range(fd, size - XZ_FRAME_LEN, XZ_FRAME_LEN, name)?
     if !has(footer.view_of(), 10, b"YZ") || std.bytes.load_u32_le(footer.view_of(), 0) != std.hash.crc32(footer.view_of()[4..10]) { return .None }
     if header.len() != XZ_FRAME_LEN || header.view_of()[6..8] != footer.view_of()[8..10] { return .None }
     let index_len = (std.bytes.load_u32_le(footer.view_of(), 4).to_u64() + 1) * 4
     if index_len > XZ_MAX_INDEX || index_len > size - 2 * XZ_FRAME_LEN { return .None }
     let index_at = size - XZ_FRAME_LEN - index_len
-    let index = read_range(fd, index_at, index_len, image.name)?
-    let .Some(totals) = xz_parse_index(index.view_of(), index_at - XZ_FRAME_LEN) else { fail damaged(image.name) }
+    let index = read_range(fd, index_at, index_len, name)?
+    let .Some(totals) = xz_parse_index(index.view_of(), index_at - XZ_FRAME_LEN) else { fail damaged(name) }
     if totals.packed != index_at - XZ_FRAME_LEN { return .None }
-    let records = xz_records(index.view_of())
-    let largest: u64 = 0
-    for record in records {
-        if !xz_is_plain_block(fd, record.at, image.name)? { return .None }
-        largest = std.num.max(largest, record.unpadded + 2 * std.num.min(record.unpacked, XZ_MAX_WORK_BYTES))
-    }
-    let workers = std.num.min(std.num.min(XZ_WORKERS, records.len()), XZ_MAX_WORK_BYTES / std.num.max(largest, 1))
-    if workers < 2 { return .None }
-    .Some(XzPlan { header: header.into_vec(), records: move records, workers })
+    .Some(XzLayout { header: header.into_vec(), records: xz_records(index.view_of()) })
 }
 
 priv fn xz_records(index: [u8]) -> Vec<XzRecord> {

@@ -18,7 +18,7 @@ priv fn bytes_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } f
 }
 
 test "drives of different sizes are formatted together, and one that is too small fails alone" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [64 * MEBIBYTE, 4 * MEBIBYTE, if std.os.target() is .Windows { 20 * MEBIBYTE } else { 40 * 1024 * MEBIBYTE }])?
@@ -35,7 +35,7 @@ test "drives of different sizes are formatted together, and one that is too smal
 }
 
 test "a full format leaves nothing of what was there" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [64 * MEBIBYTE])?
@@ -50,7 +50,7 @@ test "a full format leaves nothing of what was there" {
 }
 
 test "damage to a formatted drive is found" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [64 * MEBIBYTE])?
@@ -63,7 +63,7 @@ test "damage to a formatted drive is found" {
 }
 
 test "wishes that cannot be met leave the drive as it was" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [64 * MEBIBYTE])?
@@ -79,7 +79,7 @@ test "wishes that cannot be met leave the drive as it was" {
 }
 
 test "cancelling a full format ends quickly" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [64 * MEBIBYTE])?
@@ -97,7 +97,7 @@ test "parts that touch are written once" {
 }
 
 test "a drive that fails its test is not formatted, and the others are" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [64 * MEBIBYTE, FAKE_BYTES, 4 * MEBIBYTE])?

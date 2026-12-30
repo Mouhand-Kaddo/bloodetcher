@@ -17,7 +17,8 @@ priv const WIM_IS_METADATA: u8 = 0x02
 priv const WIM_IS_PACKED: u8 = 0x04
 priv const WIM_IS_SOLID: u8 = 0x10
 priv const MOST_PARTS: u64 = 99
-priv const WIM_MAX_TABLE: u64 = 268_435_456
+priv const MOST_WIM_STEPS: u64 = 4_194_304
+priv const MOST_WIM_LISTED: u64 = 67_108_864
 priv const SHA1_LEN: u64 = 20
 priv const INTEGRITY_HEAD: u64 = 12
 priv const USUAL_SPAN: u64 = 10_485_760
@@ -55,28 +56,32 @@ fn Part.packed_len(part: Part) -> u64 {
     total
 }
 
-priv fn read_slot(fd: std.os.Fd, runs: [Run], size: u64, slot: Slot) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
-    if slot.at > size || slot.len > size - slot.at || slot.len > WIM_MAX_TABLE { fail damaged() }
+/// What dividing every WIM of one disc may take.
+priv fn wim_allowance() -> Allowance { Allowance { steps: MOST_WIM_STEPS, bytes: MOST_WIM_LISTED } }
+
+priv fn read_slot(fd: std.os.Fd, runs: [Run], size: u64, slot: Slot, mut left: Allowance) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    if slot.at > size || slot.len > size - slot.at { fail damaged() }
     if (slot.flags & (WIM_IS_PACKED | WIM_IS_SOLID)) != 0 { fail damaged() }
-    read_runs(fd, cut(runs, slot.at, slot.len)?)?
+    left.spend(0, slot.len)?
+    read_runs(fd, cut(runs, slot.at, slot.len, mut left)?)?
 }
 
 /// Divides a WIM without unpacking anything: every resource keeps its stored bytes and its SHA-1.
-priv fn split_wim(fd: std.os.Fd, runs: [Run], size: u64, limits: Limits) -> Split needs { std.sys.Fs } fails { Unusable } {
+priv fn split_wim(fd: std.os.Fd, runs: [Run], size: u64, limits: Limits, mut left: Allowance) -> Split needs { std.sys.Fs } fails { Unusable } {
     if size < WIM_HEADER { fail damaged() }
-    let header = read_runs(fd, cut(runs, 0, WIM_HEADER)?)?
+    let header = read_runs(fd, cut(runs, 0, WIM_HEADER, mut left)?)?
     let flags = std.bytes.load_u32_le(header, WIM_HEAD_FLAGS)
     if !std.bytes.starts_with(header, b"MSWIM\0\0\0") || u32_at(header, 8) != WIM_HEADER || (flags & WIM_UNFINISHED) != 0 { fail damaged() }
     if u32_at(header, 12) != WIM_VERSION { fail Unusable { message: TOO_SOLID } }
     if u16_at(header, WIM_HEAD_PARTS) != 1 { fail damaged() }
-    let originals = read_resources(read_slot(fd, runs, size, Slot.read(header, WIM_HEAD_TABLE))?, size)?
-    let xml = read_slot(fd, runs, size, Slot.read(header, WIM_HEAD_XML))?
-    let span = read_span(fd, runs, size, Slot.read(header, WIM_HEAD_INTEGRITY))?
+    let originals = read_resources(read_slot(fd, runs, size, Slot.read(header, WIM_HEAD_TABLE), mut left)?, size)?
+    let xml = read_slot(fd, runs, size, Slot.read(header, WIM_HEAD_XML), mut left)?
+    let span = read_span(fd, runs, size, Slot.read(header, WIM_HEAD_INTEGRITY), mut left)?
     let groups = share_out(originals, limits.part.saturating_sub(WIM_HEADER + xml.len()))?
     if groups.len() > MOST_PARTS { fail damaged() }
     let parts: Vec<Part> = []
     for i in 0..groups.len() {
-        let part = build_part(header, originals, groups[i], runs, xml, span)?
+        let part = build_part(header, originals, groups[i], runs, xml, span, mut left)?
         number_part(mut part, i + 1, groups.len())
         if part.len() > limits.whole { fail Unusable { message: TOO_SOLID } }
         parts.push(move part)
@@ -85,9 +90,9 @@ priv fn split_wim(fd: std.os.Fd, runs: [Run], size: u64, limits: Limits) -> Spli
 }
 
 /// How many bytes each integrity hash covers, or 0 when the WIM has none.
-priv fn read_span(fd: std.os.Fd, runs: [Run], size: u64, slot: Slot) -> u64 needs { std.sys.Fs } fails { Unusable } {
+priv fn read_span(fd: std.os.Fd, runs: [Run], size: u64, slot: Slot, mut left: Allowance) -> u64 needs { std.sys.Fs } fails { Unusable } {
     if slot.len == 0 { return 0 }
-    let table = read_slot(fd, runs, size, slot)?
+    let table = read_slot(fd, runs, size, slot, mut left)?
     if table.len() < INTEGRITY_HEAD { fail damaged() }
     let span = u32_at(table, 8)
     if span < SMALLEST_SPAN { USUAL_SPAN } else { span }
@@ -126,14 +131,15 @@ priv fn share_out(originals: [Resource], room: u64) -> Vec<Vec<u64>> fails { Unu
     groups
 }
 
-priv fn build_part(header: [u8], originals: [Resource], members: [u64], runs: [Run], xml: [u8], span: u64) -> Part fails { Unusable } {
+priv fn build_part(header: [u8], originals: [Resource], members: [u64], runs: [Run], xml: [u8], span: u64, mut left: Allowance) -> Part fails { Unusable } {
+    left.spend(members.len(), xml.len())?
     let content: Vec<Run> = []
     let table = std.bytes.Bytes.with_capacity(members.len() * WIM_RESOURCE)
     let at = WIM_HEADER
     let in_image = Seeker { index: 0, passed: 0 }
     for i in members {
         let original = originals[i]
-        for run in in_image.find(runs, original.at, original.len)? { add_run(mut content, run) }
+        for run in in_image.find(runs, original.at, original.len, mut left)? { add_run(mut content, run) }
         let entry_at = table.len()
         table.push_bytes(original.entry)
         table.put_u64_le(entry_at + 8, at)
@@ -155,16 +161,17 @@ priv fn build_part(header: [u8], originals: [Resource], members: [u64], runs: [R
 @derive(Copy)
 struct Seeker { index: u64, passed: u64 }
 
-fn Seeker.find(mut seeker: Seeker, runs: [Run], at: u64, len: u64) -> Vec<Run> fails { Unusable } {
+fn Seeker.find(mut seeker: Seeker, runs: [Run], at: u64, len: u64, mut left: Allowance) -> Vec<Run> fails { Unusable } {
     if at < seeker.passed {
         seeker.index = 0
         seeker.passed = 0
     }
     while seeker.index < runs.len() && seeker.passed + runs[seeker.index].len <= at {
+        left.spend(1, 0)?
         seeker.passed += runs[seeker.index].len
         seeker.index += 1
     }
-    cut(runs[seeker.index..], at - seeker.passed, len)?
+    cut(runs[seeker.index..], at - seeker.passed, len, mut left)?
 }
 
 priv fn put_slot(mut head: std.bytes.Bytes, slot_at: u64, len: u64, at: u64) {

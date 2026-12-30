@@ -87,11 +87,13 @@ priv fn last_kept(probes: [Probe], limit: u64) -> u64 {
 
 /// Writes a probe at every place from the end of the drive to its start, so that on a drive that wraps the lower one
 /// overwrites the higher one, then reads them all.
-priv fn survey(bench: Bench, places: Vec<u64>, key: PatternKey, mut gauge: Gauge) -> Vec<Probe> needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn survey(bench: Bench, places: Vec<u64>, key: PatternKey, mut gauge: Gauge) -> Vec<Probe> needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
     let pattern = Pattern.new(key)
+    confront(bench.fd, bench.drive.sequence)?
     for i in 0..places.len() {
         let at = places[places.len() - 1 - i]
-        let _seen_when_read = bench.fd.with { fd => try write_at(fd, at, pattern.expected(at, PROBE_BYTES)) }
+        let written = bench.fd.with { fd => try write_at(fd, bench.drive.sequence, at, pattern.expected(at, PROBE_BYTES)) }
+        if written is .Err(.Swapped) { fail Setback.Swapped }
         gauge.tick(bench.desk)?
     }
     let _seen_when_read = try flush(bench.fd, .Stable, 0)
@@ -124,7 +126,7 @@ priv fn look_up(bench: Bench, places: Vec<u64>, key: PatternKey, mut gauge: Gaug
 }
 
 /// The size a drive really has, found with a few small writes over its whole range. Its claimed size when nothing looks wrong.
-priv fn measure(bench: Bench, seed: u64, mut gauge: Gauge) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn measure(bench: Bench, seed: u64, mut gauge: Gauge) -> u64 needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
     let claimed = bench.drive.size
     if claimed < PROBE_BYTES { return claimed }
     let limit = claimed

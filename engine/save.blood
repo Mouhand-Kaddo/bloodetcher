@@ -10,7 +10,7 @@ priv struct Part { at: u64, len: u64, digest: u64 }
 
 /// Copies one drive into a new file that belongs to the caller. The drive is unmounted first, never by force, and then only read.
 priv fn save_job(job: etch.Job, desk: Desk, caller: Option<str>, open: etch.Drive -> Result<Handle, str>) -> str
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc } fails { Refused }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media } fails { Refused }
 {
     if job.targets.len() != 1 { fail Refused { message: ONE_AT_A_TIME } }
     let wrapping = wrapping_for(job.image)?
@@ -26,7 +26,7 @@ priv fn save_job(job: etch.Job, desk: Desk, caller: Option<str>, open: etch.Driv
         fail refusal
     }
     let opened = open_guests([Guest { index: 0, drive: etch.Drive { sequence: job.targets[0].sequence, ..drive } }], desk, open)
-    let plan = Plan { total: size, verify: job.verify, eject: job.eject, rate: job.max_bytes_per_second, readers: 1 }
+    let plan = Plan { total: size, verify: job.verify, eject: job.eject, rate: job.max_bytes_per_second, readers: 1, is_saving: true }
     let digest = ""
     Vec.drain_with(move opened) { move one =>
         see_through(lone_lane(move one, plan, desk)) { (at_work: Lane, mut gauge: Gauge) -> Result<(), Setback> => try copy_out(at_work, mut file, wrapping, mut digest, mut gauge) }
@@ -36,7 +36,7 @@ priv fn save_job(job: etch.Job, desk: Desk, caller: Option<str>, open: etch.Driv
 }
 
 priv fn copy_out(lane: Lane, mut file: NewFile, wrapping: Wrapping, mut digest: str, mut gauge: Gauge)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.os.Libc } fails { Setback }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Threads, std.os.Libc, Media } fails { Setback }
 {
     let crew = Packers.start(wrapping)?
     defer crew.dismiss()
@@ -57,13 +57,14 @@ priv fn copy_out(lane: Lane, mut file: NewFile, wrapping: Wrapping, mut digest: 
         check_file(lane, file, mut crew, parts, mut gauge)?
     }
     if lane.desk.is_stopped() { fail Setback.Stopped }
+    confront(lane.fd, lane.drive.sequence)?
     file.keep() catch { Refused { message } => fail Setback.Broken { message } }
     digest = std.enc.hex_str(hasher.finish())
 }
 
 /// Reads the drive once from start to end and puts every piece into the file in the same order.
 priv fn fill_file(lane: Lane, file: NewFile, mut crew: Packers, mut hasher: std.hash.Blake3, mut gauge: Gauge) -> Vec<Part>
-    needs { std.sys.Fs, std.sys.Clock } fails { Setback }
+    needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback }
 {
     let fitting = lane.fd.with { fd => ReadBuffer.fitting(fd) }
     let .Some(reading) = fitting else { fail lost_sector(0) }
@@ -90,7 +91,8 @@ priv fn fill_file(lane: Lane, file: NewFile, mut crew: Packers, mut hasher: std.
     parts
 }
 
-priv fn read_piece(lane: Lane, mut reading: ReadBuffer, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn read_piece(lane: Lane, mut reading: ReadBuffer, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    if !(lane.fd.with { fd => is_same_disk(fd, lane.drive.sequence) }) { fail Setback.Swapped }
     let found = lane.fd.with { fd => reading.fetch(fd, at, len, lane.drive.size) }
     if move found is .Some(bytes) { return bytes }
     let sector = blank.sector_of(lane.drive)

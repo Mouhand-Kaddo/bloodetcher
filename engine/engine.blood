@@ -34,28 +34,30 @@ priv fn obey(job: etch.Job, desk: Desk) -> bool
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Env, std.os.Libc, win.Win32, Rights }
 {
     if std.os.target() is .Windows {
-        if job.practice_dir.is_empty() {
-            conduct(job, desk, find_caller(), { fd => pin_image(fd) }, { drive => open_windows_disk(drive, job.task) })
-        } else {
-            conduct(job, desk, find_caller(), { fd => pin_image(fd) }, { drive => open_practice(drive, job.task) })
+        provide { WindowsMedia } {
+            if job.practice_dir.is_empty() {
+                conduct(job, desk, find_caller(), { fd => pin_image(fd) }, { drive => open_windows_disk(drive, job.task) })
+            } else {
+                conduct(job, desk, find_caller(), { fd => pin_image(fd) }, { drive => open_practice(drive, job.task) })
+            }
         }
     } else if job.practice_dir.is_empty() {
         if job.task is .Save { obey_disk_quotas() }
-        conduct(job, desk, find_caller(), { _ => .Ok(.None) }, { drive => open_device(drive, job.task) })
+        provide { LinuxMedia } { conduct(job, desk, find_caller(), { _ => .Ok(.None) }, { drive => open_device(drive, job.task) }) }
     } else {
-        run(job, desk)
+        provide { Uncounted } { run(job, desk) }
     }
 }
 
 /// Runs a practice job, sending its events to `desk`, and answers whether every drive succeeded.
 pub fn run(job: etch.Job, desk: Desk) -> bool
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media }
 {
     conduct(job, desk, .None, { _ => .Ok(.None) }, { drive => open_practice(drive, job.task) })
 }
 
 priv fn conduct(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.Fd -> Result<Option<Grip>, str>, open: etch.Drive -> Result<Handle, str>) -> bool
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media }
 {
     let started_ns = std.sys.Clock.now()
     let done = Flag.new()
@@ -100,7 +102,7 @@ priv fn send_chaperone(desk: Desk, done: Flag, targets: u64, started_ns: u64) ->
 }
 
 priv fn write_job(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.Fd -> Result<Option<Grip>, str>, open: etch.Drive -> Result<Handle, str>) -> str
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc } fails { Refused }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media } fails { Refused }
 {
     let Admitted { held, opened } = admit(job, desk, caller, keep, open)?
     let stick = match try plan_stick(held, job.layout, job.setup, opened.view_linear()) {

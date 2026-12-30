@@ -2,10 +2,10 @@ namespace winstick
 
 priv const ODD_BYTES: [u8; 8] = [0, 1, 2, 0x20, 0x7f, 0x80, 0xfe, 0xff]
 
-priv struct Dice { state: u64 }
+struct Dice { state: u64 }
 
 /// The next number below `limit`.
-priv fn Dice.below(mut dice: Dice, limit: u64) -> u64 {
+fn Dice.below(mut dice: Dice, limit: u64) -> u64 {
     dice.state += 1
     std.hash.mix64(dice.state) % limit
 }
@@ -129,7 +129,7 @@ test "no damage to the head or the lists of a WIM crashes what divides it" (seed
             }
             let fd = save(dir.path(), hurt)?
             defer std.sys.Fs.close_quiet(move fd)
-            let _ = try split_wim(fd, [Run { at: .Some(0), len: hurt.len() }], hurt.len(), Limits { whole: 3_000, part: 2_500 })
+            let _ = try split_wim(fd, [Run { at: .Some(0), len: hurt.len() }], hurt.len(), Limits { whole: 3_000, part: 2_500 }, mut wim_allowance())
         }
     }
 }

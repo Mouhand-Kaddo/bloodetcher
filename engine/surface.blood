@@ -35,7 +35,7 @@ priv fn Bench.pass_on(move bench: Bench) -> Vec<Opened> needs { std.sys.Fs } {
 
 /// Fills every drive with random data and reads it back, `job.surface_passes` times, all drives at once.
 /// Answers the drives that kept everything. The others are closed and reported.
-priv fn test_surfaces(move opened: Vec<Opened>, job: etch.Job, is_install_stick: bool, desk: Desk) -> Vec<Opened> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+priv fn test_surfaces(move opened: Vec<Opened>, job: etch.Job, is_install_stick: bool, desk: Desk) -> Vec<Opened> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } {
     if job.surface_passes == 0 { return move opened }
     let readers = readers_per_drive(job, opened.len_linear())
     let threads: Vec<std.sys.Thread<Vec<Opened>>> = Vec.new_linear()
@@ -61,15 +61,21 @@ priv fn test_surfaces(move opened: Vec<Opened>, job: etch.Job, is_install_stick:
     passed
 }
 
-priv fn put_to_test(move bench: Bench) -> Vec<Opened> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+priv fn put_to_test(move bench: Bench) -> Vec<Opened> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } {
     let gauge = Gauge { target: bench.index, total: bench.drive.size * bench.passes * 2, rate: bench.rate }
-    match try test_drive(bench, mut gauge) {
-        .Ok(_) => return bench.pass_on()
-        .Err(.Broken { message }) => {
+    let setback = (try test_drive(bench, mut gauge)).err()
+    if setback is .Some(first) { setback = .Some(cause_of(first, bench.fd, bench.drive.sequence)) }
+    match setback {
+        .None => return bench.pass_on()
+        .Some(.Swapped) => {
+            gauge.enter(.Failed, gauge.bytes, bench.desk)
+            bench.desk.fail_target(bench.index, SWAPPED)
+        }
+        .Some(.Broken { message }) => {
             gauge.enter(.Failed, gauge.bytes, bench.desk)
             bench.desk.fail_target(bench.index, message)
         }
-        .Err(.Stopped | .Abandoned) => {
+        .Some(.Stopped | .Abandoned) => {
             bench.desk.settle(bench.index, .Cancelled)
             gauge.enter(.Cancelled, gauge.bytes, bench.desk)
         }
@@ -78,7 +84,7 @@ priv fn put_to_test(move bench: Bench) -> Vec<Opened> needs { std.sys.Fs, std.sy
     Vec.new_linear()
 }
 
-priv fn test_drive(bench: Bench, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { Setback } {
+priv fn test_drive(bench: Bench, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } fails { Setback } {
     check_sectors(bench.drive, bench.sector, bench.is_install_stick)?
     gauge.enter(.Testing, 0, bench.desk)
     let origin = "${bench.drive.path} ${bench.drive.serial} ${bench.drive.sequence} ${std.sys.Clock.wall().ns} ${std.sys.Clock.now()}"
@@ -93,18 +99,20 @@ priv fn test_drive(bench: Bench, mut gauge: Gauge) needs { std.sys.Fs, std.sys.C
             fail explain(bench, pin_down(bench, fault, key, mut gauge)?, key, mut gauge)?
         }
     }
+    confront(bench.fd, bench.drive.sequence)?
     gauge.enter(.Testing, gauge.total, bench.desk)
 }
 
-priv fn fill_drive(bench: Bench, key: PatternKey, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn fill_drive(bench: Bench, key: PatternKey, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
     let pattern = Pattern.new(key)
     let settling = Settling {}
     let tuner = Tuner {}
     let size = bench.drive.size
     let at: u64 = 0
+    confront(bench.fd, bench.drive.sequence)?
     while at < size {
         let len = std.num.min(CHUNK_BYTES, size - at)
-        let is_kept: Result<(), Setback> = try write_body(bench.fd, at, pattern.expected(at, len), len, mut tuner, mut gauge, bench.desk)
+        let is_kept: Result<(), Setback> = try write_body(bench.fd, bench.drive.sequence, at, pattern.expected(at, len), len, mut tuner, mut gauge, bench.desk)
         if is_kept is .Err(.Broken { .. }) { fail refused_at(bench, at, key, mut gauge)? }
         is_kept?
         at += len

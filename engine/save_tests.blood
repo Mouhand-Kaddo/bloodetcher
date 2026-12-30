@@ -38,7 +38,7 @@ priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoEr
 
 @target(os: "linux")
 test "a drive saved in any way comes back the same" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         let original = make_source(dir.path())?
@@ -58,7 +58,7 @@ test "a drive saved in any way comes back the same" {
 
 @target(os: "linux")
 test "a file or link that is already there is never touched" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         let _original = make_source(dir.path())?
@@ -75,7 +75,7 @@ test "a file or link that is already there is never touched" {
 
 @target(os: "linux")
 test "a sector that cannot be read is named and no file is left" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         let _original = make_source(dir.path())?
@@ -89,7 +89,7 @@ test "a sector that cannot be read is named and no file is left" {
 
 @target(os: "linux")
 test "a full disk, a damaged file and a cancel leave no file" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         let _original = make_source(dir.path())?
@@ -109,7 +109,7 @@ test "a full disk, a damaged file and a cancel leave no file" {
 }
 
 test "names that no saved drive can have are refused" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         let _original = make_source(dir.path())?

@@ -39,7 +39,7 @@ priv fn failures(witnessed: Witnessed) -> Vec<(u64, str)> {
 }
 
 test "a Windows image becomes an install stick on drives of different sizes at once" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let job = windows_job(dir.path())?
@@ -59,7 +59,7 @@ test "a Windows image becomes an install stick on drives of different sizes at o
 }
 
 test "left automatic, a Windows stick starts new and old computers, and a full format leaves nothing behind" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let job = windows_job(dir.path())?
@@ -81,7 +81,7 @@ test "left automatic, a Windows stick starts new and old computers, and a full f
 }
 
 test "a chosen name is in the start of the drive and in the file Windows reads, and Microsoft's file stays without one" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let job = windows_job(dir.path())?
@@ -102,7 +102,7 @@ test "a chosen name is in the start of the drive and in the file Windows reads, 
 }
 
 test "layouts that cannot work are refused in plain words" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let job = windows_job(dir.path())?
@@ -124,7 +124,7 @@ test "layouts that cannot work are refused in plain words" {
 }
 
 test "a stick that changed a byte fails alone and gets no partition table" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, BendsAByteOfAFile } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, BendsAByteOfAFile } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
@@ -137,7 +137,7 @@ test "a stick that changed a byte fails alone and gets no partition table" {
 }
 
 test "a stick without its partition table never counts as done" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LosesThePartitionTable } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, LosesThePartitionTable } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
@@ -160,7 +160,7 @@ priv layer LosesTheSpareTable: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "a drive that drops what is written near its end loses its partition table again" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LosesTheSpareTable } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, LosesTheSpareTable } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
@@ -188,7 +188,7 @@ priv fn is_sealed(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
 }
 
 test "a drive that dies right after its partition table is called unsafe to use" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, DiesAfterThePartitionTable } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, DiesAfterThePartitionTable } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
@@ -229,7 +229,7 @@ priv fn has_table(path: str) -> bool needs { std.sys.Fs } {
 }
 
 test "a Windows stick cancelled during the last check loses its partition table again" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, LingersOnceSealed } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, LingersOnceSealed } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let job = windows_job(dir.path())?
@@ -256,7 +256,7 @@ test "a Windows stick cancelled during the last check loses its partition table 
 }
 
 test "a cancelled Windows stick gets no partition table" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let job = etch.Job { max_bytes_per_second: 2 * MEBIBYTE, ..windows_job(dir.path())? }
@@ -278,7 +278,7 @@ priv fn refusals(witnessed: Witnessed) -> Vec<str> {
 }
 
 test "answers for Windows Setup end up on the stick, on FAT32 and on NTFS, and only when asked for" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         for file_system in [etch.FileSystem.Fat32, .Ntfs] {
@@ -298,7 +298,7 @@ test "answers for Windows Setup end up on the stick, on FAT32 and on NTFS, and o
 }
 
 test "answers for Windows Setup are refused for any other image, and for one that brings its own" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let job = with_answers(windows_job(dir.path())?)
@@ -316,7 +316,7 @@ test "answers for Windows Setup are refused for any other image, and for one tha
 
 @target(os: "linux")
 test "an NTFS stick on a drive past the reach of an MBR gets a GPT that covers it, and an MBR is refused" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.r#test.TempDir.with_prefix("engine")?
         defer std.r#test.TempDir.close(move dir)?
         let base = windows_job(dir.path())?

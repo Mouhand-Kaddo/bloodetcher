@@ -70,7 +70,7 @@ pub linear struct Pipeline { priv ring: Ring, priv crew: Crew }
 
 /// Starts one writer thread per opened drive and one thread that digests the whole image.
 pub fn Pipeline.start(move opened: Vec<Opened>, job: etch.Job, total: u64, stick: Shared<Option<winstick.Stick>>, desk: Desk) -> Pipeline
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, Media }
 {
     let empties = fresh_buffers()
     let plan = Plan { total, verify: job.verify, eject: job.eject, rate: job.max_bytes_per_second, readers: readers_per_drive(job, opened.len_linear()), is_full: job.layout.full_format }

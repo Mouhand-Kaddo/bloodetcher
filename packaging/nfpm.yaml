@@ -40,7 +40,6 @@ overrides:
       - fonts-dejavu-core
       - zenity | kdialog
       - xz-utils
-      - bzip2
       - e2fsprogs
     suggests:
       - ntfs-3g
@@ -68,7 +67,6 @@ overrides:
       - dejavu-fonts
       - zenity
       - xz
-      - bzip2
       - e2fsprogs
 rpm:
   group: Applications/System

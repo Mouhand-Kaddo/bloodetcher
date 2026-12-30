@@ -108,13 +108,13 @@ priv fn walk_rebuilt(fd: std.os.Fd, size: u64, root: Run, spelling: Spelling) ->
     let next: u64 = 0
     while next < nodes.len() {
         if nodes[next].is_folder {
-            check_depth(nodes, next)?
+            let path_len = check_depth(nodes, next)?
             let run = nodes[next].runs[0]
             if !enter(mut entered, [run]) { fail damaged() }
             let is_unfinished = false
             left.spend(0, run.len)?
             for record in records_of(read_run(fd, size, run)?)? {
-                left.spend(1, 0)?
+                left.spend(1, path_len)?
                 if is_self_or_parent(record) { continue }
                 let .Some(name) = spell_name(fd, size, record, spelling, mut left)? else { return .None }
                 let content = record_run(record)

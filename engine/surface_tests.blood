@@ -81,7 +81,7 @@ priv layer Flawed: std.sys.Fs needs { std.sys.Fs } {
 
 /// Tests an honest drive and a drive of `size` bytes together and answers what was said about the second one.
 priv fn verdict_on(size: u64, passes: u64) -> str
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc, Media } fails { std.sys.IoError }
 {
     let dir = std.test.TempDir.with_prefix("etch")?
     defer std.test.TempDir.close_quiet(move dir)
@@ -159,7 +159,7 @@ test "a little lost at the end is no proof of a fake" {
 }
 
 test "good drives pass one to four tests and are then written" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         for passes in [1u64, 4] {
             let dir = std.test.TempDir.with_prefix("etch")?
             defer std.test.TempDir.close_quiet(move dir)
@@ -182,7 +182,7 @@ test "good drives pass one to four tests and are then written" {
 }
 
 test "a drive that wraps or drops writes is called a fake with its real size" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         provide { Flawed } {
             for (claimed, real) in [(FAKE_BYTES, REAL_BYTES), (FAKE_BYTES + 1, 32 * MEBIBYTE), (FAKE_BYTES + 2, ODD_REAL_BYTES), (FAKE_BYTES + 3, REAL_BYTES)] {
                 assert verdict_on(claimed, 1)? == fake_words(claimed, real)
@@ -193,7 +193,7 @@ test "a drive that wraps or drops writes is called a fake with its real size" {
 
 @target(os: "linux")
 test "a fake drive of two terabytes is found within seconds" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let began = std.sys.Clock.now()
         provide { Flawed } {
             for claimed in [HUGE_BYTES, HUGE_BYTES + 1] { assert verdict_on(claimed, 1)? == fake_words(claimed, REAL_BYTES) }
@@ -203,7 +203,7 @@ test "a fake drive of two terabytes is found within seconds" {
 }
 
 test "a bad block is reported where it is" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         provide { Flawed } {
             for (claimed, place) in [(FAKE_BYTES + 4, "7 MB"), (FAKE_BYTES + 5, "7 MB"), (FAKE_BYTES + 6, "89 MB"), (FAKE_BYTES + 7, "7 MB")] {
                 assert verdict_on(claimed, 2)?.contains("does not keep data at $place")
@@ -213,13 +213,13 @@ test "a bad block is reported where it is" {
 }
 
 test "a drive pulled out during the test is not called a fake" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         provide { Flawed } { assert verdict_on(FAKE_BYTES + 8, 1)?.contains("Plug it in again") }
     }
 }
 
 test "a test can be stopped and nothing is written afterwards" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [HONEST_BYTES, HONEST_BYTES])?
@@ -235,7 +235,7 @@ test "a test can be stopped and nothing is written afterwards" {
 }
 
 test "a good block that failed together with a bad one is not blamed" {
-    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
         make_drives(dir.path(), [HONEST_BYTES])?
@@ -250,7 +250,7 @@ test "a good block that failed together with a bad one is not blamed" {
 }
 
 /// Where the fault is said to be when the block before `BAD_AT` failed, first on a whole drive and then on a damaged one.
-priv fn blame_after_damage(move one: Opened, desk: Desk) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } {
+priv fn blame_after_damage(move one: Opened, desk: Desk) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, Media } {
     let Opened { index, drive, fd, is_direct, sector } = move one
     let bench = Bench { index, drive: move drive, fd: Shared.new(move fd), is_direct, sector, is_install_stick: false, passes: 1, rate: 0, readers: 1, desk: desk.share() }
     let gauge = Gauge { target: 0, total: 0, rate: 0 }

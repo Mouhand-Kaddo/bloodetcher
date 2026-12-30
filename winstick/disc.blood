@@ -71,7 +71,7 @@ priv fn list_disc(fd: std.os.Fd, size: u64) -> Option<Vec<Node>> needs { std.sys
     let .Some(volume) = find_volume(fd, size)? else { return .None }
     let disc = Disc { size, zones: [] }
     let .Some(file_set) = open_volume(fd, volume, mut disc)? else { return .None }
-    let set = read_place(fd, disc, file_set)?
+    let set = read_place(fd, disc, file_set, mut Allowance {})?
     if tag_of(set) != FILE_SET { fail damaged() }
     .Some(walk(fd, disc, place_at(set, 400))?)
 }
@@ -126,23 +126,24 @@ priv fn open_volume(fd: std.os.Fd, volume: [u8], mut disc: Disc) -> Option<Place
 priv fn place_at(bytes: [u8], at: u64) -> Place { Place { partition: u16_at(bytes, at + 8), block: u32_at(bytes, at + 4) } }
 
 /// Where `len` bytes from the start of a block are in the image file.
-priv fn locate(disc: Disc, place: Place, len: u64) -> Vec<Run> fails { Unusable } {
+priv fn locate(disc: Disc, place: Place, len: u64, mut left: Allowance) -> Vec<Run> fails { Unusable } {
     if place.partition >= disc.zones.len() { fail damaged() }
     let zone = disc.zones[place.partition]
     let offset = place.block * BLOCK
-    if zone.inner is .Some(runs) { return cut(runs, offset, len)? }
+    if zone.inner is .Some(runs) { return cut(runs, offset, len, mut left)? }
     let at = zone.start + offset
     if at + len > disc.size { fail damaged() }
     [Run { at: .Some(at), len }]
 }
 
-/// The part of `runs` that holds `len` bytes from `from`.
-priv fn cut(runs: [Run], from: u64, len: u64) -> Vec<Run> fails { Unusable } {
+/// The part of `runs` that holds `len` bytes from `from`. Every run it looks at counts against what is left.
+priv fn cut(runs: [Run], from: u64, len: u64, mut left: Allowance) -> Vec<Run> fails { Unusable } {
     let found: Vec<Run> = []
     let skipped = from
     let missing = len
     for run in runs {
         if missing == 0 { break }
+        left.spend(1, 0)?
         if skipped >= run.len {
             skipped -= run.len
             continue
@@ -183,8 +184,8 @@ priv fn read_runs(fd: std.os.Fd, runs: [Run]) -> Vec<u8> needs { std.sys.Fs } fa
     bytes
 }
 
-priv fn read_place(fd: std.os.Fd, disc: Disc, place: Place) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
-    read_runs(fd, locate(disc, place, BLOCK)?)?
+priv fn read_place(fd: std.os.Fd, disc: Disc, place: Place, mut left: Allowance) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    read_runs(fd, locate(disc, place, BLOCK, mut left)?)?
 }
 
 priv fn stamp_at(bytes: [u8], at: u64) -> Stamp {
@@ -194,7 +195,8 @@ priv fn stamp_at(bytes: [u8], at: u64) -> Stamp {
     }
 }
 
-/// What reading the folders of one disc may still take, however its files share or repeat their parts.
+/// What reading one disc may still take, however its files share or repeat their parts. Every part that is looked at
+/// is a step, so the time and the memory that follow from two large counts are bounded too.
 struct Allowance { steps: u64 = MOST_STEPS, bytes: u64 = MOST_LISTED }
 
 fn Allowance.spend(mut left: Allowance, steps: u64, bytes: u64) fails { Unusable } {
@@ -204,7 +206,7 @@ fn Allowance.spend(mut left: Allowance, steps: u64, bytes: u64) fails { Unusable
 }
 
 priv fn read_record(fd: std.os.Fd, disc: Disc, place: Place, mut left: Allowance) -> Record needs { std.sys.Fs } fails { Unusable } {
-    let bytes = read_place(fd, disc, place)?
+    let bytes = read_place(fd, disc, place, mut left)?
     let tag = tag_of(bytes)
     if tag != FILE_ENTRY && tag != EXTENDED_FILE_ENTRY { fail damaged() }
     let is_extended = tag == EXTENDED_FILE_ENTRY
@@ -217,7 +219,7 @@ priv fn read_record(fd: std.os.Fd, disc: Disc, place: Place, mut left: Allowance
     let form = bytes[34] & 7
     let runs = match form {
         0 | 1 => read_run_table(fd, disc, place.partition, bytes[table_at..table_at + table_len], form == 1, size, mut left)?
-        3 => cut(locate(disc, place, BLOCK)?, table_at, std.num.min(size, table_len))?
+        3 => cut(locate(disc, place, BLOCK, mut left)?, table_at, std.num.min(size, table_len), mut left)?
         _ => fail damaged()
     }
     let held: u64 = 0
@@ -244,7 +246,7 @@ priv fn read_run_table(fd: std.os.Fd, disc: Disc, partition: u64, first: [u8], i
         if len == 0 { break }
         at += width
         if kind == 3 {
-            let more = read_place(fd, disc, place)?
+            let more = read_place(fd, disc, place, mut left)?
             let more_len = u32_at(more, 20)
             if tag_of(more) != MORE_RUNS || 24 + more_len > BLOCK { fail damaged() }
             table = more[24..24 + more_len].to_vec()
@@ -257,9 +259,7 @@ priv fn read_run_table(fd: std.os.Fd, disc: Disc, partition: u64, first: [u8], i
             add_run(mut runs, Run { at: .None, len: taken })
             continue
         }
-        let found = locate(disc, place, taken)?
-        left.spend(found.len(), 0)?
-        for run in found { add_run(mut runs, run) }
+        for run in locate(disc, place, taken, mut left)? { add_run(mut runs, run) }
     }
     if missing > 0 { fail damaged() }
     runs
@@ -274,20 +274,23 @@ priv fn walk(fd: std.os.Fd, disc: Disc, root: Place) -> Vec<Node> needs { std.sy
     let next: u64 = 0
     while next < nodes.len() {
         if nodes[next].is_folder {
-            check_depth(nodes, next)?
+            let path_len = check_depth(nodes, next)?
             let runs = nodes[next].runs.clone()
             if nodes[next].size > MAX_FOLDER_BYTES || !enter(mut entered, runs) { fail damaged() }
             left.spend(0, nodes[next].size)?
             let listing = read_runs(fd, runs)?
+            let first = nodes.len()
             read_folder(fd, disc, listing, next, mut nodes, mut left)?
+            left.spend(0, (nodes.len() - first) * path_len)?
         }
         next += 1
     }
     nodes
 }
 
-/// Refuses folders nested so deep, or under names so long, that only a damaged or hostile disc has them.
-priv fn check_depth(nodes: [Node], folder: u64) fails { Unusable } {
+/// The length of a folder's path. Refuses folders nested so deep, or under names so long, that only a damaged or
+/// hostile disc has them.
+priv fn check_depth(nodes: [Node], folder: u64) -> u64 fails { Unusable } {
     let at = folder
     let depth: u64 = 0
     let len: u64 = 0
@@ -297,6 +300,7 @@ priv fn check_depth(nodes: [Node], folder: u64) fails { Unusable } {
         if depth > MAX_DEPTH || len > MAX_PATH { fail damaged() }
         at = nodes[at].parent
     }
+    len
 }
 
 /// Notes a folder by where it starts. Answers false when a damaged disc leads back to it.

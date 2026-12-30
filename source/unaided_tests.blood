@@ -46,6 +46,29 @@ test "xz and bzip2 files unpack without any tool" {
     }
 }
 
+test "only xz files with rare features are left to the xz tool" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        run_tool(dir.path(), "largest.xz", "xz", ["-9c", IMAGE_NAME])?
+        run_tool(dir.path(), "jumps.xz", "xz", ["--x86", "--lzma2", "-c", IMAGE_NAME])?
+        run_tool(dir.path(), "delta.xz", "xz", ["--delta", "--lzma2", "-c", IMAGE_NAME])?
+        run_tool(dir.path(), "huge.xz", "xz", ["--lzma2=preset=0,dict=128MiB", "-c", IMAGE_NAME])?
+        for file in ["image.xz", "blocks.xz", "largest.xz", "jumps.xz"] { assert is_unpacked_here(dir.join(file)?)? }
+        for file in ["two.xz", "delta.xz", "huge.xz"] { assert !is_unpacked_here(dir.join(file)?)? }
+        let sample = sample_image()
+        for file in ["largest.xz", "jumps.xz", "delta.xz", "huge.xz"] { assert drain(inspect(dir.join(file)?)?)?.view_of() == sample.view_of() }
+    }
+}
+
+priv fn is_unpacked_here(path: str) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let fd = open_image(path, "image")?
+    defer std.sys.Fs.close_quiet(move fd)
+    can_unpack_xz(fd, size_of(fd, "image")?, "image")?
+}
+
 test "runs of every length survive bzip2" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("source-runs")?

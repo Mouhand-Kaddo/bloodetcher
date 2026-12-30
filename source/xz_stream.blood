@@ -1,7 +1,8 @@
-/// Unpacks an xz file from start to end without the xz tool, for systems that have none.
+/// Unpacks an xz file from start to end without the xz tool. That is faster than reading what the tool writes to a pipe.
 namespace source
 
 priv const XZ_MAX_WINDOW: u64 = 536_870_912
+priv const XZ_USUAL_WINDOW: u64 = 67_108_864
 priv const XZ_HAND_OVER: u64 = 1_048_576
 priv const XZ_X86: u64 = 4
 
@@ -67,6 +68,22 @@ priv fn xz_block_head(head: [u8]) -> XzHead {
 }
 
 priv fn is_zeros(bytes: [u8]) -> bool { bytes.all { byte => byte == 0 } }
+
+/// Whether `stream_xz` can do the whole file. Files with other filters, unusual checksums, a huge dictionary or several
+/// streams are left to the xz tool where there is one.
+fn can_unpack_xz(fd: std.os.Fd, size: u64, name: str) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    if HAS_NO_TOOLS { return true }
+    let .Some(layout) = xz_layout(fd, size, name)? else { return false }
+    if !XzSeal.is_known(layout.header[7]) { return false }
+    for record in layout.records {
+        let first = read_range(fd, record.at, 1, name)?
+        if first.is_empty() || first.view_of()[0] == 0 { return false }
+        let head = read_range(fd, record.at, (first.view_of()[0].to_u64() + 1) * 4, name)?
+        if head.len() < 8 { return false }
+        if !(xz_block_head(head.view_of()) is .Plain(found) && found.dictionary <= XZ_USUAL_WINDOW) { return false }
+    }
+    true
+}
 
 fn stream_xz(fd: std.os.Fd, size: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unreadable } {
     let _ = hint_sequential(fd)

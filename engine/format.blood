@@ -29,7 +29,7 @@ priv linear struct FormatDuty { lane: Lane, shape: blank.Shape, is_full: bool, o
 
 /// Formats every drive of the job at the same time. Whatever can be refused is refused before a drive is touched.
 priv fn format_job(job: etch.Job, desk: Desk, caller: Option<str>, open: etch.Drive -> Result<Handle, str>) -> str
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc } fails { Refused }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media } fails { Refused }
 {
     blank.check_wishes(job.layout) catch { blank.Unfit { message } => fail Refused { message } }
     let wished = job.layout.file_system
@@ -79,7 +79,7 @@ priv fn confirm_blank(job: etch.Job, i: u64, listed: [etch.Drive]) -> (etch.Driv
     (etch.Drive { sequence: target.sequence, ..drive }, shape)
 }
 
-priv fn format_drive(move duty: FormatDuty) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn format_drive(move duty: FormatDuty) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc, Media } {
     let FormatDuty { lane, shape, is_full, owner } = move duty
     let written = shape.stand_in()
     see_through_and(
@@ -90,7 +90,7 @@ priv fn format_drive(move duty: FormatDuty) needs { std.sys.Fs, std.sys.Clock, s
 }
 
 priv fn put_blank(lane: Lane, shape: blank.Shape, is_full: bool, owner: Option<Account>, mut gauge: Gauge)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc } fails { Setback }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.os.Libc, Media } fails { Setback }
 {
     gauge.enter(.Writing, 0, lane.desk)
     let canvas = prepare(lane, shape, is_full, owner)?
@@ -245,9 +245,10 @@ priv fn Canvas.compose(canvas: Canvas, at: u64, len: u64, mut buffer: Buffer) ->
     true
 }
 
-priv fn paint(lane: Lane, canvas: Canvas, spans: [Span], mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+priv fn paint(lane: Lane, canvas: Canvas, spans: [Span], mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
     let buffer = Buffer.new()
     let settling = Settling { from: gauge.bytes }
+    confront(lane.fd, lane.drive.sequence)?
     let stride = if gauge.rate > 0 { paced_stride(gauge.rate) } else { CHUNK_BYTES }
     for span in spans {
         let at = span.at
@@ -255,7 +256,7 @@ priv fn paint(lane: Lane, canvas: Canvas, spans: [Span], mut gauge: Gauge) needs
             let len = std.num.min(stride, span.at + span.len - at)
             if !canvas.compose(at, len, mut buffer) { fail Setback.Broken { message: TOOL_FAILED } }
             gauge.has_touched = true
-            (lane.fd.with { fd => try write_at(fd, at, buffer.view_to(len)) })?
+            (lane.fd.with { fd => try write_at(fd, lane.drive.sequence, at, buffer.view_to(len)) })?
             gauge.advance(len, lane.desk)?
             at += len
             if !lane.is_direct && gauge.bytes - settling.from >= MAX_SETTLE_BYTES {

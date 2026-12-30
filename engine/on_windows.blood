@@ -107,7 +107,7 @@ priv fn blank_disk(drive: etch.Drive) -> bool needs { std.sys.Fs, win.Win32 } {
     match open_windows_disk(drive, .Format) {
         .Ok(handle) => {
             let Handle { fd, .. } = move handle
-            let is_blank = blank_ends(fd, drive.size)
+            let is_blank = provide { WindowsMedia } { blank_ends(fd, drive.sequence, drive.size) }
             std.sys.Fs.close_quiet(move fd)
             is_blank
         }
@@ -133,7 +133,7 @@ priv fn carry_out(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
             std.sys.Fs.write("${folder}autorun.inf", order.autorun)?
             std.sys.Fs.write("${folder}DRIVE.ICO", blank.icon_file())?
         }
-        win.flush_volume(fd)
+        win.flush_volume(fd) && win.disk_sequence(fd) is .Some(counted) && counted == order.target.sequence
     } catch { std.json.Bad { .. } | std.sys.IoError { .. } | drives.Unavailable { .. } => false }
 }
 

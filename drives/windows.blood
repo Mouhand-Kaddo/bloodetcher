@@ -68,9 +68,12 @@ pub fn to_windows_drive(disk: Disk) -> etch.Drive {
         mounts: disk.mounts.clone()
         volumes: disk.volumes.clone()
         sector: disk.sector.to_u64()
-        sequence: disk.arrival + disk.media_changes.to_u64()
+        sequence: sequence_of(disk.arrival, disk.media_changes)
     }
 }
+
+/// The count that changes on every re-plug and with every card.
+pub fn sequence_of(arrival: u64, media_changes: u32) -> u64 { arrival + media_changes.to_u64() }
 
 priv fn bus_name(bus: u32) -> str {
     match bus {

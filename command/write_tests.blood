@@ -539,7 +539,7 @@ priv layer IdleProcess: std.sys.Process {
 }
 
 priv fn events_of(job: etch.Job) -> Vec<str>
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, engine.Media }
 {
     let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
     let desk = engine.Desk.new(events.sink(), engine.Flag.new())
@@ -574,7 +574,7 @@ test "a practice run from plan to verified bytes" {
         let sent = play(write_words, Script { chunks: [] }, false)?.diary
         assert sent.started == ["/opt/bloodetcher --writer"]
         let job = std.json.decode<etch.Job>(sent.jobs[0])?
-        let chunks = provide { std.sys.Stdio.Null, IdleProcess, std.sys.Clock.Live, std.sys.Threads.Live, std.os.Libc } { events_of(job) }
+        let chunks = provide { std.sys.Stdio.Null, IdleProcess, std.sys.Clock.Live, std.sys.Threads.Live, std.os.Libc, engine.Uncounted } { events_of(job) }
         let heard = play(write_words, Script { chunks }, false)?
         assert heard.exit == EXIT_OK
         let lines = json_lines(heard)?
