@@ -501,14 +501,14 @@ test "checksums are worked out once, and only for the image that is open" {
     update(mut s, .Show(.Checksums))
     update(mut s, .Show(.Drives))
     update(mut s, .Show(.Checksums))
-    assert s.orders == [Order.WorkOutChecksums("/tmp/a.img")]
-    update(mut s, .ChecksumsReading { path: "/tmp/old.img", bytes: 9 })
+    assert s.orders == [Order.WorkOutChecksums(Reading { path: "/tmp/a.img", round: 1 })]
+    update(mut s, .ChecksumsReading { round: 0, bytes: 9 })
     assert s.checksums_bytes == 0
-    update(mut s, .ChecksumsReading { path: "/tmp/a.img", bytes: 7 })
+    update(mut s, .ChecksumsReading { round: 1, bytes: 7 })
     assert s.checksums_bytes == 7
-    update(mut s, .ChecksumsRead { path: "/tmp/old.img", checksums: sample_checksums() })
+    update(mut s, .ChecksumsRead { round: 0, checksums: sample_checksums() })
     assert s.checksums.is_none()
-    update(mut s, .ChecksumsRead { path: "/tmp/a.img", checksums: sample_checksums() })
+    update(mut s, .ChecksumsRead { round: 1, checksums: sample_checksums() })
     assert s.checksums.is_some() && !checksum_verdict(s).is_wrong
     update(mut s, .ChecksumPasted("nonsense <b>"))
     assert checksum_verdict(s).is_wrong
@@ -524,7 +524,7 @@ priv fn with_checksum(typed: str) -> State {
     s
 }
 
-priv fn read_all(mut s: State) { update(mut s, .ChecksumsRead { path: "/tmp/a.img", checksums: sample_checksums() }) }
+priv fn read_all(mut s: State) { let round = s.checksum_round; update(mut s, .ChecksumsRead { round, checksums: sample_checksums() }) }
 
 priv fn try_to_write(mut s: State) -> Option<etch.Job> {
     s.orders = []
@@ -552,7 +552,7 @@ test "writing waits while the image is still read for its checksum, and the writ
     let all = sample_checksums()
     for (typed, handed) in [(all.md5.clone(), "sha256:${all.sha256}"), (all.sha1.clone(), "sha256:${all.sha256}"), ("${all.sha256}  a.img", "sha256:${all.sha256}"), (all.sha512.clone(), "sha512:${all.sha512}")] {
         let s = with_checksum(typed)
-        update(mut s, .ChecksumsReading { path: "/tmp/a.img", bytes: 7 })
+        update(mut s, .ChecksumsReading { round: 1, bytes: 7 })
         assert try_to_write(mut s).is_none()
         read_all(mut s)
         assert try_to_write(mut s) is .Some(job) && job.checksum == handed
@@ -561,7 +561,7 @@ test "writing waits while the image is still read for its checksum, and the writ
 
 test "a checksum that could not be compared holds the image back" {
     let s = with_checksum(sample_checksums().sha256)
-    update(mut s, .ChecksumsFailed { path: "/tmp/a.img", message: "Unreadable." })
+    update(mut s, .ChecksumsFailed { round: 1, message: "Unreadable." })
     assert try_to_write(mut s).is_none() && s.comparison() == .Unreadable("Unreadable.")
 }
 
@@ -577,14 +577,77 @@ test "a question already open does not get past a checksum" {
     assert s.orders.is_empty()
 }
 
-test "a new image forgets the checksum, and a late answer about the old one is not believed" {
-    let s = with_checksum(sample_checksums().sha256)
-    update(mut s, .ImageChosen("/tmp/a.img"))
-    update(mut s, .ChecksumPasted("typed for the old image"))
-    assert s.pasted_checksum == sample_checksums().sha256
-    update(mut s, .ImageRead { path: "/tmp/a.img", image: an_image(4 * GIGABYTE) })
+priv fn choose(mut s: State, path: str) {
+    update(mut s, .ImageChosen(path.clone()))
+    update(mut s, .ImageRead { path: path.clone(), image: etch.Image { path: path.clone(), ..an_image(4 * GIGABYTE) } })
+}
+
+test "a pasted checksum stays for the next image, and only clearing drops it" {
+    let other = "0000${sample_checksums().sha256[4..64]}"
+    let s = with_checksum(other)
     read_all(mut s)
-    assert s.pasted_checksum.is_empty() && s.checksums.is_none() && s.can_ask()
+    for path in ["/tmp/b.img", "/tmp/a.img"] {
+        s.orders = []
+        choose(mut s, path)
+        assert s.pasted_checksum == other && s.comparison() == .Reading && !s.can_ask()
+        assert s.orders.any { order => order is .WorkOutChecksums(reading) && reading.path == path }
+        read_all(mut s)
+        assert s.comparison() == .Differs && try_to_write(mut s).is_none()
+    }
+    update(mut s, .ImageChosen("/tmp/c.img"))
+    update(mut s, .ImageUnreadable { path: "/tmp/c.img", message: "No." })
+    choose(mut s, "/tmp/d.img")
+    assert !s.can_ask()
+    update(mut s, .ClearChecksum)
+    assert s.can_ask()
+}
+
+test "choosing the same file again while it is compared waits for the new answer" {
+    let s = with_checksum(sample_checksums().sha256)
+    let late = s.checksum_round
+    choose(mut s, "/tmp/a.img")
+    update(mut s, .ChecksumsRead { round: late, checksums: sample_checksums() })
+    assert s.comparison() == .Reading && try_to_write(mut s).is_none()
+    read_all(mut s)
+    assert try_to_write(mut s) is .Some(job) && !job.checksum.is_empty()
+}
+
+test "a name keeps its outer spaces and quotes unless it was typed or pasted" {
+    for odd in ["/tmp/big.img ", "/tmp/ big.img\t", "/tmp/'big.img'"] {
+        let s = State {}
+        update(mut s, .ParcelArrived(Parcel { text: "$odd\r\n" }))
+        assert s.orders == [Order.Inspect(odd.clone())]
+        for msg in [Msg.ImageChosen(odd.clone()), .PickRecent(odd.clone()), .PortalAnswered { files: [odd.clone()], parcel: Parcel {} }] {
+            let other = State {}
+            update(mut other, msg.clone())
+            assert other.orders == [Order.Inspect(odd.clone())]
+        }
+        let save = State { task: .Save }
+        update(mut save, .PlacePicked(odd.clone()))
+        assert save.orders == [Order.CheckPlace(odd.clone())]
+        update(mut save, .PlaceChecked { typed: odd.clone(), answer: .Ok(odd.clone()) })
+        assert save.place == odd
+    }
+    let s = State {}
+    update(mut s, .ParcelArrived(Parcel { text: "file:///tmp/big.img%20\r\n" }))
+    assert s.orders == [Order.Inspect("/tmp/big.img ")]
+    let typed = State { path_text: " '/tmp/big.img' " }
+    update(mut typed, .PathEntered)
+    assert typed.orders == [Order.Inspect("/tmp/big.img")]
+    let pasted = State {}
+    update(mut pasted, .ParcelArrived(Parcel { text: " /tmp/big.img ", is_pasted: true }))
+    assert pasted.orders == [Order.Inspect("/tmp/big.img")]
+}
+
+test "two sticks of one kind are told apart by what is on them, and by their letters on Windows" {
+    let one = etch.Drive { volumes: ["HOLIDAY"], ..stick("/dev/sdx", "A", 8 * GIGABYTE) }
+    assert "${place_text(one)}${holds_text(contents_text(one))}" == "/dev/sdx, holds “HOLIDAY”"
+    let disk = etch.Drive { path: r#"\\.\PhysicalDrive2"#, ..one.clone() }
+    assert place_text(disk) == "Disk 2"
+    assert place_text(etch.Drive { mounts: [r#"E:\"#, r#"F:\"#, r#"C:\mnt\stick\"#], ..disk.clone() }) == "E: F:"
+    let many = etch.Drive { volumes: ["a\u{202e}b\u{7}", "\u{200b}", "2", "3", "4", "5"], ..one.clone() }
+    assert !contents_text(many).contains("\u{202e}") && !contents_text(many).contains("\u{7}") && contents_text(many).ends_with("+2")
+    assert holds_text(contents_text(etch.Drive { volumes: [], ..one.clone() })).is_empty()
 }
 
 test "a checksum pasted beside its field counts, and a file pasted there is still a file" {
@@ -618,15 +681,15 @@ test "the crew checks a place and works out checksums in the background" {
         std.sys.write_text(image, "0123456789")?
         let news = std.sync.Channel.unbounded<Msg>()
         let questions = std.sync.Channel.unbounded<Question>()
-        let paths = std.sync.Channel.unbounded<str>()
+        let paths = std.sync.Channel.unbounded<Reading>()
         for typed in [image.clone(), "stick.img", fresh.clone()] { let _ = questions.try_send(.Place(typed.clone())) }
         questions.close()
         look_up(dir.path(), questions, news)
         assert news.try_recv() is .Ok(Msg.PlaceChecked { answer: .Err(_), .. })
         assert news.try_recv() is .Ok(Msg.PlaceChecked { answer: .Err(_), .. })
         assert news.try_recv() is .Ok(Msg.PlaceChecked { answer: .Ok(_), .. })
-        let _ = paths.try_send(image.clone())
-        let _ = paths.try_send("/no/such.img")
+        let _ = paths.try_send(Reading { path: image.clone(), round: 1 })
+        let _ = paths.try_send(Reading { path: "/no/such.img", round: 2 })
         paths.close()
         work_out_checksums(paths, news)
         assert news.try_recv() is .Ok(Msg.ChecksumsFailed { .. })
@@ -722,6 +785,27 @@ test "the pointer opens an explanation and leaving closes it" {
     assert s.tip.is_none()
 }
 
+priv fn check_abouts(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box {}) { mut v =>
+        for i in 0..s.drives.len() {
+            for width in [180.0f32, 274.0f32, 330.0f32, 700.0f32] {
+                let line = about_drive(s, s.drives[i], width, mut v)
+                assert width_of(mut v, line, BODY) <= width + 1.0
+                assert s.drives[i].size < 1000 * GIGABYTE || width < 270.0 || line.contains("Very large")
+                assert width < 300.0 || line.contains("holds “")
+            }
+        }
+    }
+}
+
+test "a drive's line keeps its warning and says what is on it, however long the names are" {
+    let s = scene("volumes-hostile") ?? State {}
+    let w = ui.Scene.open<Msg>(512, 480.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, check_abouts)
+    assert s.drives.len() == 4
+}
+
 test "a file link becomes the path it means" {
     let cases: [(str, Handed); 18] = [
         ("file:///home/sam/a.iso\r\n", .File("/home/sam/a.iso"))
@@ -743,7 +827,7 @@ test "a file link becomes the path it means" {
         ("some words\nand more", .Nothing)
         ("", .Nothing)
     ]
-    for (text, wanted) in cases { assert handed_file(text, "/home/sam", "mybox") == wanted }
+    for (text, wanted) in cases { assert handed_file(Parcel { text: text.clone(), is_pasted: true }, "/home/sam", "mybox") == wanted }
 }
 
 @target(os: "windows")
@@ -751,7 +835,7 @@ test "paths and links from Windows become the path they mean" {
     for (text, wanted) in [
         (r#"C:\Users\Sam\my os.iso"#, Handed.File(r#"C:\Users\Sam\my os.iso"#)), (r#""D:\a & b.iso""#, .File(r#"D:\a & b.iso"#)), (r#"\\nas\share\a.iso"#, .File(r#"\\nas\share\a.iso"#))
         ("file:///C:/My%20images/a.iso", .File(r#"C:\My images\a.iso"#)), ("C:\\a.iso\nC:\\b.iso\n", .Refused(ONE_AT_A_TIME)), ("C:", .Nothing)
-    ] { assert handed_file(text, r#"C:\Users\Sam"#, "mybox") == wanted }
+    ] { assert handed_file(Parcel { text: text.clone(), is_pasted: true }, r#"C:\Users\Sam"#, "mybox") == wanted }
 }
 
 test "a dropped file becomes the image, and one that is none leaves things as they were" {
@@ -816,11 +900,23 @@ test "a place to save is suggested for the picked drive until the user chooses o
     assert s.place_text == "/tmp/mine.img" && s.orders == [Order.CheckPlace("/tmp/mine.img")]
 }
 
+priv fn card_text(s: State) -> str { if s.image is .Some(img) { makes_text(img, s.subject(), s.wishes()).0 } else { "" } }
+
 test "the image card says which computers a Windows stick starts, and nothing while that is not known" {
     let any = etch.Image { windows: true, starts_on: .UefiAndBios, ..an_image(4 * GIGABYTE) }
-    let automatic = command.Wishes {}
-    let new_only = command.Wishes { layout: etch.Layout { firmware: .Uefi, ..etch.Layout {} }, ..command.Wishes {} }
-    assert makes_text(any, automatic).0 == "Installs Windows on UEFI and old BIOS"
-    assert makes_text(any, new_only).0 == "Installs Windows on UEFI computers"
-    assert makes_text(etch.Image { starts_on: .Automatic, ..any.clone() }, automatic).0 == "Installs Windows"
+    let s = ready()
+    s.image = .Some(any.clone())
+    assert card_text(s) == "Installs Windows. ${etch.ANY_FIRMWARE}"
+    s.write_wishes.set(.Computers(.Uefi))
+    assert card_text(s) == "Installs Windows. ${etch.UEFI_ONLY}"
+    s.write_wishes = command.Wishes { layout: etch.Layout { file_system: .Ntfs } }
+    s.drives = [stick("/dev/sdx", "A", 4000 * GIGABYTE), stick("/dev/sdy", "B", 16 * GIGABYTE)]
+    assert card_text(s) == "Installs Windows. ${etch.ANY_FIRMWARE}"
+    update(mut s, .ToggleDrive(target_of(s.drives[0])))
+    assert card_text(s) == "Installs Windows. ${etch.UEFI_ONLY}"
+    update(mut s, .ToggleDrive(target_of(s.drives[1])))
+    assert card_text(s) == "Installs Windows. ${etch.ANY_FIRMWARE}"
+    s.write_wishes = command.Wishes {}
+    s.image = .Some(etch.Image { starts_on: .Automatic, ..any })
+    assert card_text(s) == "Installs Windows."
 }

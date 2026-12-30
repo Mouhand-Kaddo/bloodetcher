@@ -137,12 +137,11 @@ priv fn packing_name(packing: etch.Packing) -> str {
     }
 }
 
-priv fn view_image(image: etch.Image, layout: etch.Layout) -> ImageView {
-    let starts = etch.starts_text(image, layout)
+priv fn view_image(image: etch.Image, starts: str) -> ImageView {
     ImageView {
         path: image.path.clone(), name: image.name.clone(), packing: packing_name(image.packing)
         packed_size: image.packed_size, unpacked_size: image.unpacked_size, bootable: image.bootable
-        windows_install_stick: image.windows, starts: if starts.is_empty() { .None } else { .Some(starts) }
+        windows_install_stick: image.windows, starts: if starts.is_empty() { .None } else { .Some(starts.clone()) }
     }
 }
 
@@ -199,7 +198,7 @@ priv fn run_inspect(request: Request) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
     if digests.is_none() && checksum is .Some(known) { check_image(image.path, known, request.json)? }
     let beside: Option<str> = if checksum.is_none() { checksum_beside(request.operand) } else { .None }
     if request.json {
-        print_json(ImageLine { ok: true, image: view_image(image, etch.Layout {}), checksum: view_checksum(checksum), checksum_file_beside: beside, checksums: digests })
+        print_json(ImageLine { ok: true, image: view_image(image, etch.starts_text(image, etch.Layout {})), checksum: view_checksum(checksum), checksum_file_beside: beside, checksums: digests })
         return EXIT_OK
     }
     if report_columns() is .Some(columns) {

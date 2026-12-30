@@ -34,6 +34,13 @@ pub struct Subject {
     pub largest_drive: u64 = 0
 }
 
+/// Which computers the stick starts, in one sentence, or nothing while that is not known. All drives of a job get
+/// the same stick, made for the smallest one, so this holds for each of them.
+pub fn Subject.starts(subject: Subject, layout: etch.Layout) -> str {
+    let .Some(image) = subject.image else { return "" }
+    etch.starts_text(image, layout, subject.smallest_drive)
+}
+
 pub fn Subject.about(task: etch.Task, image: Option<etch.Image>, drives: [etch.Drive]) -> Subject {
     let smallest: u64 = 0
     let largest: u64 = 0

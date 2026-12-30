@@ -69,21 +69,21 @@ priv fn portal_files(key: str) -> Vec<str> needs { std.sys.Process } {
 }
 
 /// Works out the checksums of each image that arrives, dropping one as soon as another is asked for.
-pub fn work_out_checksums(paths: std.sync.Channel<str>, news: std.sync.Channel<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
+pub fn work_out_checksums(images: std.sync.Channel<Reading>, news: std.sync.Channel<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
     while true {
-        let path = try { paths.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let Reading { path, round } = try { images.recv()? } catch { std.sync.ChannelClosed {} => return }
         let told: u64 = 0
         let answer: Msg = try {
             let checksums = command.digests_of(path, { bytes =>
                 if bytes >= told + CHECKSUM_STEP {
                     told = bytes
-                    tell(news, .ChecksumsReading { path: path.clone(), bytes })
+                    tell(news, .ChecksumsReading { round, bytes })
                 }
-                !paths.is_closed() && paths.len() == 0
+                !images.is_closed() && images.len() == 0
             })?
-            .ChecksumsRead { path: path.clone(), checksums }
-        } catch { command.Undigested { message } => .ChecksumsFailed { path: path.clone(), message } }
-        if paths.len() == 0 { tell(news, move answer) }
+            .ChecksumsRead { round, checksums }
+        } catch { command.Undigested { message } => .ChecksumsFailed { round, message } }
+        if images.len() == 0 { tell(news, move answer) }
     }
 }
 
@@ -148,7 +148,7 @@ pub fn pick_files(asks: std.sync.Channel<Pickup>, news: std.sync.Channel<Msg>) n
                 let ended = try std.sys.IoChild.wait(move child)
                 let path = without_newline(std.text.from_utf8_lossy(said.view_of()))
                 if ended is .Ok(.Code { code: 0 }) && !path.is_empty() {
-                    tell(news, if pickup is .Image(_) { .ImageChosen(path) } else { .PlaceTyped(path) })
+                    tell(news, if pickup is .Image(_) { .ImageChosen(path) } else { .PlacePicked(path) })
                 } else if std.os.target() is .Windows && ended is .Ok(.Code { code: 2 }) {
                     tell(news, .PickerMissing)
                 } else {

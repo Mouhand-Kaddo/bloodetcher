@@ -138,7 +138,7 @@ test "a paste is never read as keys, however slow or long it is" {
 priv fn answer_to(typed: str) -> Option<Move> {
     let review = review_panel(sample_plan(["Bone Stick"]), true, true)
     for c in "..$typed".chars() {
-        let answer = review.press(if c == 0x2e { Press.Idle } else { .Char { c } })
+        let answer = review.press(if c == 0x2e { Press.Idle } else if c == 0x0d { .Enter } else { .Char { c } })
         if answer.is_some() { return answer }
     }
     .None
@@ -146,7 +146,8 @@ priv fn answer_to(typed: str) -> Option<Move> {
 
 test "yes answers only when it stands alone" {
     assert answer_to("y.") == .Some(.Next) && answer_to("d..Y.") == .Some(.Next) && answer_to("n") == .Some(.Leave)
-    for burst in ["y", "ye...", "my...", "m.y...", "yy...", "http://x/my file..."] { assert answer_to(burst).is_none() }
+    assert answer_to("y\r.") == .Some(.Next) && answer_to("..\r") == .Some(.Leave) && answer_to("y\r").is_none()
+    for burst in ["y", "ye...", "my...", "m.y...", "yy...", "y\rx...", "http://x/my file..."] { assert answer_to(burst).is_none() }
 }
 
 test "keys, pastes and answers are told apart, and garbage does nothing" {

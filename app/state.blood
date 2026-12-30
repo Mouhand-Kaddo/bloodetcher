@@ -26,7 +26,7 @@ pub enum Order {
     SuggestPlace(str)
     Paste
     AskPortal(Parcel)
-    WorkOutChecksums(str)
+    WorkOutChecksums(Reading)
     Write(Assignment)
     StopWriter
     Copy(str)
@@ -68,11 +68,12 @@ pub enum Msg {
     Unexplain(str)
     OpenPlacePicker
     PlaceTyped(str)
+    PlacePicked(str)
     PlaceSuggested(str)
     PlaceChecked { typed: str, answer: Result<str, str> }
-    ChecksumsReading { path: str, bytes: u64 }
-    ChecksumsRead { path: str, checksums: command.Digests }
-    ChecksumsFailed { path: str, message: str }
+    ChecksumsReading { round: u64, bytes: u64 }
+    ChecksumsRead { round: u64, checksums: command.Digests }
+    ChecksumsFailed { round: u64, message: str }
     ChecksumPasted(str)
     ClearChecksum
     CopyChecksum { name: str, value: str }
@@ -125,6 +126,10 @@ pub enum Comparison {
     Matches(command.Printed)
 }
 
+/// An image to read for its checksums, and which reading it is.
+@derive(Eq, Show)
+pub struct Reading { pub path: str, pub round: u64 }
+
 /// A short explanation beside the control it belongs to, whose place in the window is given.
 @derive(Eq, Show)
 pub struct Tip { pub key: str, pub text: str, pub id: ui.Id = ui.Id.none(), pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
@@ -143,6 +148,8 @@ pub struct State {
     pub hushed: str = ""
     pub own_region: command.Region = command.Region {}
     pub place_text: str = ""
+    /// Whether `place_text` was typed, so that quotes and outer spaces around it mean nothing.
+    pub is_place_typed: bool = false
     pub place: str = ""
     pub place_error: str = ""
     /// Whether the user chose the place, so that picking another drive leaves it alone.
@@ -152,6 +159,8 @@ pub struct State {
     /// How much of the image was read for its checksums so far.
     pub checksums_bytes: u64 = 0
     pub is_checksumming: bool = false
+    /// Counts the times an image was read for its checksums, to tell a late answer from the one awaited.
+    pub checksum_round: u64 = 0
     pub pasted_checksum: str = ""
     pub copied_name: str = ""
     pub phase: Phase = .Choosing
@@ -359,8 +368,9 @@ priv fn drop_unusable_picks(mut s: State) {
 /// Linux opens nothing with a longer path.
 priv const LONGEST_REAL_PATH: u64 = 4095
 
+/// Reads exactly the file at `path`. Only what was typed is tidied first, because a real name may end in a space.
 priv fn begin_reading(mut s: State, path: str) {
-    let wanted = clean_path(path)
+    let wanted: str = path.clone()
     if wanted.is_empty() || !(s.phase == .Choosing) { return }
     if wanted.len() > LONGEST_REAL_PATH { return refuse_file(mut s, "This file's name is too long. Shorten it, then try again.") }
     s.path_text = wanted.clone()
@@ -542,7 +552,7 @@ priv fn return_to_choosing(mut s: State, notice: str) {
     s.stopping = false
     s.asking_to_close = false
     s.notice = notice.clone()
-    if s.task is .Save { s.orders.push(.CheckPlace(clean_path(s.place_text))) }
+    if s.task is .Save { s.orders.push(.CheckPlace(s.wanted_place())) }
 }
 
 priv fn writer_ended(mut s: State, end: WriterEnd) {
@@ -615,16 +625,27 @@ priv fn go_back(mut s: State) {
     }
 }
 
+/// The chosen place, without what only typing adds around it.
+pub fn State.wanted_place(s: State) -> str { if s.is_place_typed { clean_path(s.place_text) } else { s.place_text.clone() } }
+
+priv fn work_out(mut s: State, img: etch.Image) {
+    s.checksum_round += 1
+    s.is_checksumming = true
+    s.checksums_error = ""
+    s.checksums_bytes = 0
+    s.orders.push(.WorkOutChecksums(Reading { path: img.path.clone(), round: s.checksum_round }))
+}
+
+/// Forgets what the old image's checksums were. The pasted one stays, and the next image is compared with it.
 priv fn forget_checksums(mut s: State) {
     s.checksums = .None
     s.checksums_error = ""
     s.is_checksumming = false
-    s.pasted_checksum = ""
 }
 
 /// Keeps the start of what was pasted, which is enough to see that it is no checksum when it is longer.
 priv fn paste_checksum(mut s: State, text: str) {
-    if !(s.phase == .Choosing) || !s.reading.is_empty() { return }
+    if !(s.phase == .Choosing) { return }
     let kept = ""
     for c in text.chars() {
         if kept.len() >= LONGEST_REAL_PATH { break }
@@ -652,12 +673,7 @@ priv fn show_side(mut s: State, side: Side) {
     if side is .Options && !s.has_options() { return }
     if side is .Checksums {
         let .Some(img) = s.image.clone() else { return }
-        if s.checksums.is_none() && !s.is_checksumming {
-            s.is_checksumming = true
-            s.checksums_error = ""
-            s.checksums_bytes = 0
-            s.orders.push(.WorkOutChecksums(img.path.clone()))
-        }
+        if s.checksums.is_none() && !s.is_checksumming { work_out(mut s, img) }
     }
     s.side = side
     s.tip = .None
@@ -691,6 +707,16 @@ pub fn State.follow_tip(mut s: State, place: Option<ui.Rect>) -> bool {
     true
 }
 
+priv fn take_place(mut s: State, text: str, is_typed: bool) {
+    s.is_own_place = true
+    s.place = ""
+    s.place_error = ""
+    s.place_text = text.clone()
+    s.is_place_typed = is_typed
+    let wanted = s.wanted_place()
+    if !wanted.is_empty() { s.orders.push(.CheckPlace(move wanted)) }
+}
+
 /// Every state change in the app: takes a message, edits the state, and queues orders for the crew.
 pub fn update(mut s: State, move msg: Msg) {
     match move msg {
@@ -706,7 +732,7 @@ pub fn update(mut s: State, move msg: Msg) {
         .Paste => if s.takes_files() { s.orders.push(.Paste) }
         .ParcelArrived(parcel) => if s.takes_files() {
             if parcel.portal_key.is_empty() {
-                let handed = handed_file(parcel.text, s.home, s.host)
+                let handed = handed_file(parcel, s.home, s.host)
                 if handed is .Nothing && parcel.is_pasted && s.side is .Checksums && !parcel.text.trim().is_empty() {
                     paste_checksum(mut s, parcel.text.trim())
                 } else {
@@ -717,13 +743,13 @@ pub fn update(mut s: State, move msg: Msg) {
             }
         }
         .PortalAnswered { files, parcel } => {
-            let handed: Handed = if files.len() == 1 { .File(files[0].clone()) } else if files.is_empty() { handed_file(parcel.text, s.home, s.host) } else { .Refused(ONE_AT_A_TIME) }
+            let handed: Handed = if files.len() == 1 { .File(files[0].clone()) } else if files.is_empty() { handed_file(parcel, s.home, s.host) } else { .Refused(ONE_AT_A_TIME) }
             take_handed(mut s, handed)
         }
         .RecentFound(found) => s.recent = move found
         .PickRecent(path) => begin_reading(mut s, path)
         .PathTyped(text) => s.path_text = move text
-        .PathEntered => { let typed = s.path_text.clone(); begin_reading(mut s, typed) }
+        .PathEntered => { let typed = clean_path(s.path_text); begin_reading(mut s, typed) }
         .ImageChosen(path) => { s.picker_open = false; begin_reading(mut s, path) }
         .ImageRead { path, image } => {
             if !(path == s.reading) { return }
@@ -733,8 +759,9 @@ pub fn update(mut s: State, move msg: Msg) {
                 return
             }
             s.path_text = ""
-            s.image = .Some(move image)
             forget_checksums(mut s)
+            if !(s.comparison() is .NotAsked) { work_out(mut s, image) }
+            s.image = .Some(move image)
             if s.side is .Checksums { s.side = .Drives }
             drop_unusable_picks(mut s)
         }
@@ -821,36 +848,33 @@ pub fn update(mut s: State, move msg: Msg) {
             if !(s.phase == .Choosing) || s.picker_open { return }
             s.picker_open = true
             let chosen = s.picked_drives()
-            s.orders.push(.OpenPlacePicker(if !s.place_text.is_empty() { clean_path(s.place_text) } else { file_name_for(if chosen.is_empty() { "drive" } else { drive_name(chosen[0]) }) }))
+            s.orders.push(.OpenPlacePicker(if !s.place_text.is_empty() { s.wanted_place() } else { file_name_for(if chosen.is_empty() { "drive" } else { drive_name(chosen[0]) }) }))
         }
-        .PlaceTyped(text) => {
+        .PlacePicked(path) => {
             s.picker_open = false
-            s.is_own_place = true
-            s.place = ""
-            s.place_error = ""
-            s.place_text = text.clone()
-            let wanted = clean_path(text)
-            if !wanted.is_empty() { s.orders.push(.CheckPlace(move wanted)) }
+            take_place(mut s, path, false)
         }
+        .PlaceTyped(text) => take_place(mut s, text, true)
         .PlaceSuggested(path) => if s.task is .Save && !s.is_own_place && !s.picked.is_empty() {
             if path.is_empty() { s.place_error = "Choose where to save it." }
             s.place_text = path.clone()
+            s.is_place_typed = false
             s.place = move path
             drop_unusable_picks(mut s)
         }
         .PlaceChecked { typed, answer } => {
-            if typed != clean_path(s.place_text) { return }
+            if typed != s.wanted_place() { return }
             match answer {
                 .Ok(path) => { s.place = path; s.place_error = ""; drop_unusable_picks(mut s) }
                 .Err(message) => { s.place = ""; s.place_error = plain(message) }
             }
         }
-        .ChecksumsReading { path, bytes } => if s.image is .Some(img) && img.path == path { s.checksums_bytes = bytes }
-        .ChecksumsRead { path, checksums } => if s.is_checksumming && s.image is .Some(img) && img.path == path {
+        .ChecksumsReading { round, bytes } => if s.is_checksumming && round == s.checksum_round { s.checksums_bytes = bytes }
+        .ChecksumsRead { round, checksums } => if s.is_checksumming && round == s.checksum_round {
             s.checksums = .Some(move checksums)
             s.is_checksumming = false
         }
-        .ChecksumsFailed { path, message } => if s.is_checksumming && s.image is .Some(img) && img.path == path {
+        .ChecksumsFailed { round, message } => if s.is_checksumming && round == s.checksum_round {
             s.checksums_error = plain(message)
             s.is_checksumming = false
         }

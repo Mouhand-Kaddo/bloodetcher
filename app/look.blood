@@ -113,7 +113,7 @@ priv fn strand_nodes(mut v: ui.View<Msg>, pieces: Vec<Strand>, font: ui.Font, in
     }
 }
 
-priv fn width_of(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f32 {
+pub fn width_of(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f32 {
     if !needs_order(text) { return v.measure_text(text, font_for(text, font)) }
     let wide: f32 = 0.0
     for piece in strands(text, starts_rtl(text)) { wide += v.measure_text(drawn_text(piece), strand_font(piece, font)) }

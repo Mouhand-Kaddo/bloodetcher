@@ -73,8 +73,21 @@ pub fn same_words(a: str, b: str) -> bool {
     left == right
 }
 
-/// Where a drive is, in few words.
-pub fn place_text(d: etch.Drive) -> str { if d.practice { "Practice file" } else { plain(d.path) } }
+/// Where a drive is, in few words. Windows knows drives by their letters.
+pub fn place_text(d: etch.Drive) -> str {
+    if d.practice { return "Practice file" }
+    let .Some(number) = drives.disk_number(d.path) else { return plain(d.path) }
+    let letters = [mount[0..2].clone() for mount in d.mounts if mount.len() == 3 && mount.ends_with(r#":\"#)]
+    if letters.is_empty() { "Disk $number" } else { std.text.join(letters, " ") }
+}
+
+/// The names of what is on a drive, or empty.
+pub fn contents_text(d: etch.Drive) -> str {
+    let names = [apart(plain(name)) for name in d.volumes if !plain(name).trim().is_empty()]
+    if names.is_empty() { return "" }
+    let more = if names.len() > 3 { " +${names.len() - 3}" } else { "" }
+    "${std.text.join(names[0..std.num.min(names.len(), 3)].to_vec(), ", ")}$more"
+}
 
 priv fn one_decimal(value: u64, unit: u64) -> str {
     let tenths = (value / (unit / 10) + (if value % (unit / 10) >= unit / 20 { 1u64 } else { 0u64 }))
@@ -148,6 +161,18 @@ pub fn warning(c: etch.Concern) -> str {
     }
 }
 
+/// `, holds “HOLIDAY”`, in quotes so that a name never reads as something the app says, or empty.
+pub fn holds_text(contents: str) -> str { if contents.is_empty() { "" } else { ", holds “$contents”" } }
+
+/// The warning in two words, for where the whole one leaves no room to say what is on the drive.
+pub fn short_warning(c: etch.Concern) -> str {
+    match c {
+        .NotRemovable => "Built in"
+        .VeryLarge => "Very large"
+        _ => why_blocked(c)
+    }
+}
+
 /// The button that opens or closes the drives that belong to this computer.
 pub fn tucked_label(tucked: Vec<etch.Drive>, open: bool) -> str {
     let system = tucked.count { d => d.system }
@@ -202,17 +227,11 @@ pub fn task_label(task: etch.Task) -> (str, str, str) {
     }
 }
 
-/// What a drive becomes when `img` is written to it, and whether that is doubtful.
-pub fn makes_text(img: etch.Image, wishes: command.Wishes, capacity: u64 = 0) -> (str, bool) {
+/// What the drives become when `img` is written to them, and whether that is doubtful.
+pub fn makes_text(img: etch.Image, subject: command.Subject, wishes: command.Wishes) -> (str, bool) {
     if !img.windows { return if img.bootable { ("Bootable drive", false) } else { ("May not start a computer", true) } }
-    let kind = if wishes.layout.windows_use is .Portable { "Runs Windows" } else { "Installs Windows" }
-    let computers = match etch.firmware_of(img, wishes.layout, capacity) {
-        .Automatic => ""
-        .Uefi => " on UEFI computers"
-        .Bios => " on old BIOS computers"
-        .UefiAndBios => " on UEFI and old BIOS"
-    }
-    ("$kind$computers", false)
+    let kind = if wishes.layout.windows_use is .Portable { "Runs Windows." } else { "Installs Windows." }
+    ("$kind ${subject.starts(wishes.layout)}".trim(), false)
 }
 
 /// The size of an image, and of what is in it when it is packed.

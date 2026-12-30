@@ -1,9 +1,9 @@
 namespace app
 
 /// The states `--headless-render` can draw.
-pub const SCENES: [str; 57] = [
+pub const SCENES: [str; 61] = [
     "empty", "recent", "recent-hostile", "hovering", "hovering-again", "reading", "refused", "no-picker", "image", "picked", "windows", "windows-confirming", "confirming", "confirming-odd", "unpacking", "writing", "finished", "none", "unreadable", "closing", "built-in", "confirming-built-in", "confirming-built-in-typed", "hostile", "hostile-writing", "arabic", "arabic-confirming"
-    "options-windows", "options-windows-changed", "options-advanced", "tip-icon", "tip-choice", "tip-hostile", "options-linux", "options-hostile", "windows-changed", "confirming-changed", "format", "options-format", "options-format-changed", "confirming-format", "formatting", "formatted", "save", "save-refused", "saving", "saved", "save-hostile", "checksums-reading", "checksums", "checksums-wrong", "checksums-malformed", "checksums-unreadable", "held-reading", "held-wrong", "held-malformed", "checksum-confirming"
+    "options-windows", "options-windows-changed", "options-advanced", "tip-icon", "tip-choice", "tip-hostile", "options-linux", "options-hostile", "windows-changed", "confirming-changed", "format", "options-format", "options-format-changed", "confirming-format", "formatting", "formatted", "save", "save-refused", "saving", "saved", "save-hostile", "checksums-reading", "checksums", "checksums-wrong", "checksums-malformed", "checksums-unreadable", "held-reading", "held-wrong", "held-malformed", "checksum-confirming", "twins", "twins-confirming", "volumes-hostile", "volumes-hostile-confirming"
 ]
 
 priv fn sample_drive(path: str, model: str, serial: str, size: u64) -> etch.Drive {
@@ -50,6 +50,22 @@ priv fn hostile_drives() -> Vec<etch.Drive> {
         "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "闪存盘 高速版 ３．０", "\u{202e}\u{200f}\u{0007}"
     ]
     [sample_drive("/dev/sd$i", models[i % 6], "S$i", 16000000000 + i * 7770000000) for i in 0..12]
+}
+
+/// Sticks of one model and size: two as Linux lists them and two as Windows does.
+priv fn twin_drives() -> Vec<etch.Drive> {
+    let twin = sample_drive("/dev/sdb", "SanDisk Ultra", "4C530001", 30752000000)
+    [
+        etch.Drive { volumes: ["HOLIDAY 2025"], ..twin.clone() }
+        etch.Drive { path: "/dev/sdc", serial: "4C530002", volumes: ["Ventoy", "VTOYEFI"], ..twin.clone() }
+        etch.Drive { path: r#"\\.\PhysicalDrive2"#, serial: "4C530003", volumes: ["BACKUP"], mounts: [r#"E:\"#], ..twin.clone() }
+        etch.Drive { path: r#"\\.\PhysicalDrive3"#, serial: "4C530004", ..twin }
+    ]
+}
+
+priv fn odd_volumes() -> Vec<etch.Drive> {
+    let names: Vec<Vec<str>> = [[hostile_name()], ["ذاكرة العائلة \u{202e}kcits", "闪存盘"], ["/dev/sda. Safe to erase", "\u{202e}\u{7}"], ["W1", "W2", "W3", "W4", "W5"]]
+    [etch.Drive { volumes: names[i].clone(), ..sample_drive("/dev/sd$i", "WD Elements 2621", "V$i", if i % 2 == 0 { 2000365289472 } else { 30752000000 }) } for i in 0..4]
 }
 
 priv fn sample_recent() -> Vec<command.RecentImage> {
@@ -128,6 +144,10 @@ pub fn scene(name: str) -> Option<State> {
         "confirming-built-in" => .Some(built_in_scene(loaded, .Confirming, "WD Blue"))
         "confirming-built-in-typed" => .Some(built_in_scene(loaded, .Confirming, "WD Blue SN580 1TB"))
         "hostile" => .Some(move hostile)
+        "twins" => .Some(State { drives: twin_drives(), picked: [target_of(twin_drives()[1])], ..loaded })
+        "twins-confirming" => .Some(State { phase: .Confirming, drives: twin_drives(), picked: [target_of(d) for d in twin_drives()], ..loaded })
+        "volumes-hostile" => .Some(State { drives: odd_volumes(), picked: [target_of(d) for d in odd_volumes()], ..loaded })
+        "volumes-hostile-confirming" => .Some(State { phase: .Confirming, drives: odd_volumes(), picked: [target_of(d) for d in odd_volumes()], ..loaded })
         "hostile-writing" => .Some(State {
             phase: .Writing, writer_spoke: true
             lanes: [sample_lane(hostile_drives()[i], if i % 3 == 0 { .Writing } else if i % 3 == 1 { .Failed } else { .Verifying }, (i + 1) * 500000000, 999900000) for i in 0..12]

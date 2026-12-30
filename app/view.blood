@@ -170,7 +170,7 @@ priv fn more_button(mut v: ui.View<Msg>, label: str, is_changed: bool, is_open: 
 /// Where the copy of a drive goes: a file that does not exist yet.
 priv fn place_choosing(s: State, inner: f32, is_explained_below: bool, mut v: ui.View<Msg>) {
     let p = palette()
-    let path = clean_path(s.place_text)
+    let path = s.wanted_place()
     if !s.has_picker {
         line_field(mut v, "path", "Path of the new file", s.place_text, "Type a new path", !s.place_error.is_empty()) { move t => .PlaceTyped(move t) }
     } else if !path.is_empty() {
@@ -193,7 +193,7 @@ priv fn place_choosing(s: State, inner: f32, is_explained_below: bool, mut v: ui
 
 priv fn place_note(s: State, inner: f32, mut v: ui.View<Msg>) {
     let p = palette()
-    let path = wrapped(mut v, plain(clean_path(s.place_text)), STRONG, inner, 5, .Middle)
+    let path = wrapped(mut v, plain(s.wanted_place()), STRONG, inner, 5, .Middle)
     v.col("place", ui.Box { gap: 4.0 }) { mut v =>
         words(mut v, "label", "New file", BODY, p.quiet)
         lines_of(mut v, "path", path, STRONG, p.text, 0.0)
@@ -309,11 +309,11 @@ priv fn recent_list(s: State, f: Frame, inner: f32, mut v: ui.View<Msg>) {
 priv fn image_card(s: State, img: etch.Image, inner: f32, mut v: ui.View<Msg>) {
     let p = palette()
     let room = inner - CARD_INSET * 2.0
-    let (makes, is_doubtful) = makes_text(img, s.wishes(), s.subject().smallest_drive)
+    let (makes, is_doubtful) = makes_text(img, s.subject(), s.wishes())
     card(mut v, "chosen") { mut v =>
         lines_of(mut v, "name", wrapped(mut v, plain(img.name), NAME, room, 3, .Middle), NAME, p.text, 0.0)
         lines_of(mut v, "size", wrapped(mut v, image_size_text(img), BODY, room, 2, .End), BODY, p.quiet, 0.0)
-        lines_of(mut v, "makes", wrapped(mut v, makes, BODY, room, 2, .End), BODY, if is_doubtful { p.caution } else { p.quiet }, 0.0)
+        lines_of(mut v, "makes", wrapped(mut v, makes, BODY, room, 4, .End), BODY, if is_doubtful { p.caution } else { p.quiet }, 0.0)
         if s.phase == .Choosing {
             v.row("actions", ui.Box { gap: 4.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
                 if s.has_picker { button(mut v, "browse", if s.picker_open { "Choosing…" } else { "Change" }, ButtonSpec { enabled: !s.picker_open, h: 32.0 }, .OpenPicker) }
@@ -413,19 +413,30 @@ priv fn no_drives(s: State, row_w: f32, mut v: ui.View<Msg>) {
     }
 }
 
+/// Where a drive is, what is on it and what to beware of, in one line. Only what is on it gives way when space runs out.
+priv fn about_drive(s: State, d: etch.Drive, width: f32, mut v: ui.View<Msg>) -> str {
+    let odd = s.concerns(d)
+    let place = place_text(d)
+    let contents = contents_text(d)
+    let bewares: Vec<str> = if odd.is_empty() { [""] } else { [". ${warning(odd[0])}", ". ${short_warning(odd[0])}"] }
+    for beware in bewares {
+        let left = width - width_of(mut v, "$place${holds_text(" ")}$beware", BODY)
+        if contents.is_empty() { break }
+        if left < std.num.min(LEAST_FOR_CONTENTS, width_of(mut v, contents, BODY)) { continue }
+        return "$place${holds_text(fitted(mut v, contents, BODY, left, .End))}$beware"
+    }
+    fitted(mut v, if odd.is_empty() { place } else { "$place. ${warning(odd[0])}" }, BODY, width, .End)
+}
+
+priv const LEAST_FOR_CONTENTS: f32 = 48.0
+
 priv fn drive_row(s: State, d: etch.Drive, ix: u64, row_w: f32, mut v: ui.View<Msg>) {
     let p = palette()
     let target = target_of(d)
     let on = s.is_picked(target)
     let blocked = s.blocker(d)
     let open = blocked.is_none()
-    let under = if blocked is .Some(c) {
-        why_blocked(c)
-    } else {
-        let extra = ""
-        for c in s.concerns(d) { if extra.is_empty() { extra = ". ${warning(c)}" } }
-        "${place_text(d)}$extra"
-    }
+    let under = if blocked is .Some(c) { fitted(mut v, why_blocked(c), BODY, row_w - 176.0, .End) } else { about_drive(s, d, row_w - 176.0, mut v) }
     let style = v.style(ui.Style {
         focus_for: v.id_at("drive", ix), radius: 10.0, border_w: if on { 1.5 } else { 1.0 }, border: .Some(if on { p.text } else { p.line })
         bg: .Some(if open { p.row } else { p.ground })
@@ -434,11 +445,10 @@ priv fn drive_row(s: State, d: etch.Drive, ix: u64, row_w: f32, mut v: ui.View<M
         clip_children: true
     })
     let name = fitted(mut v, drive_name(d), NAME, row_w - 176.0, .Middle)
-    let line = fitted(mut v, under, BODY, row_w - 176.0, .End)
     v.row_at("drive", ix, ui.Box { h: .Fixed { pt: 68.0 }, align: .Center, gap: 14.0, style, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
         if open {
             v.on_click(.ToggleDrive(target.clone()))
-            v.describe_label("${drive_name(d)}, ${size_text(d.size)}")
+            v.describe_label("${drive_name(d)}, ${size_text(d.size)}, ${place_text(d)}${holds_text(contents_text(d))}")
             v.describe_switch(on)
             tick_box(mut v, "box", on)
         } else {
@@ -446,7 +456,7 @@ priv fn drive_row(s: State, d: etch.Drive, ix: u64, row_w: f32, mut v: ui.View<M
         }
         v.col("words", ui.Box { gap: 2.0 }) { mut v =>
             words(mut v, "name", name, NAME, if open { p.text } else { p.quiet })
-            words(mut v, "under", line, BODY, p.quiet)
+            words(mut v, "under", under, BODY, p.quiet)
         }
         words(mut v, "size", if d.size == 0 { "" } else { size_text(d.size) }, LEAD, if open { p.text } else { p.quiet })
     }
@@ -654,9 +664,8 @@ priv fn changes_block(changes: Vec<Vec<str>>, mut v: ui.View<Msg>) {
 priv fn confirm_line(s: State, d: etch.Drive, ix: u64, inner: f32, mut v: ui.View<Msg>) {
     let p = palette()
     let odd = s.concerns(d)
-    let under = if odd.is_empty() { place_text(d) } else { "${place_text(d)}. ${warning(odd[0])}" }
     let name = fitted(mut v, drive_name(d), NAME, inner - 110.0, .Middle)
-    let line = fitted(mut v, under, BODY, inner - 110.0, .End)
+    let line = about_drive(s, d, inner - 110.0, mut v)
     v.row_at("line", ix, ui.Box { h: .Fixed { pt: DRIVE_LINE_H }, align: .Center, gap: 12.0 }) { mut v =>
         v.col("words", ui.Box { gap: 2.0 }) { mut v =>
             words(mut v, "name", name, NAME, p.text)

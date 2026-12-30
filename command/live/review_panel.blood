@@ -66,6 +66,7 @@ impl Panel for ReviewPanel {
             return if panel.is_yes { .Some(.Next) } else { .None }
         }
         if press is .Backdrop { .. } { return .None }
+        if panel.is_yes && press is .Enter { return .None }
         let stands_alone = panel.pause >= CALM_TICKS
         panel.pause = 0
         panel.is_yes = false
@@ -275,7 +276,7 @@ pub fn Plan.facts(plan: Plan, has_details: bool) -> Vec<Pair> {
     }
     facts.push(Pair { what: "Then", keys: if plan.task is .Format { if plan.eject { "eject" } else { "leave the drive connected" } } else { after } })
     if plan.checksum is .Some(known) { facts.push(Pair { what: "Checksum", keys: "matches ${algorithm_name(known.algorithm)}" }) }
-    let (starts, is_bootable): (str, bool) = if plan.image is .Some(image) { (etch.starts_text(image, plan.wishes.layout), image.bootable) } else { ("", true) }
+    let (starts, is_bootable): (str, bool) = if plan.image is .Some(image) { (plan.starts(), image.bootable) } else { ("", true) }
     if !starts.is_empty() { facts.push(Pair { what: "Note", keys: starts }) }
     if !is_bootable { facts.push(Pair { what: "", keys: "A computer may not start from this image." }) }
     if has_details {

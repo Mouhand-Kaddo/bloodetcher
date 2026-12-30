@@ -45,9 +45,9 @@ priv fn is_portal_key(key: str) -> bool {
     key.len() <= 128 && std.bytes.of_str(key).all { b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' }
 }
 
-/// The one file that `text` names. `home` and `host` are this user's folder and this computer's name.
-pub fn handed_file(text: str, home: str, host: str) -> Handed {
-    let lines = [unquoted(line) for line in text.replace("\0", "\n").lines() if !line.trim().is_empty() && !line.starts_with("#")]
+/// The one file that `parcel` names, exactly as it was dropped, or without the quotes and spaces that a paste can add. `home` and `host` are this user's folder and this computer's name.
+pub fn handed_file(parcel: Parcel, home: str, host: str) -> Handed {
+    let lines = [if parcel.is_pasted { unquoted(line) } else { (line.strip_suffix("\r") ?? line).clone() } for line in parcel.text.replace("\0", "\n").lines() if !line.trim().is_empty() && !line.starts_with("#")]
     if lines.is_empty() || !is_file_like(lines[0]) { return .Nothing }
     if lines.len() > 1 { return .Refused(ONE_AT_A_TIME) }
     let line = lines[0].clone()

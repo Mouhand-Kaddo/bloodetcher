@@ -11,6 +11,8 @@ priv struct Script {
     is_missing: bool = false
     typed: Vec<str> = []
     columns: u64 = 80
+    /// What is plugged in once "SWAP" is typed.
+    later: str = ""
 }
 
 priv struct Diary { script: Script, ran: Vec<str>, started: Vec<str>, jobs: Vec<str>, replies: Vec<Reply>, unlocks: u64, entered: u64, left: u64 }
@@ -22,6 +24,7 @@ priv shareable service Backstage {
     fn started(line: str, job: str)
     fn replied(reply: Reply)
     fn unlocked()
+    fn swap()
     fn next_typed() -> Option<str>
     fn entered()
     fn left()
@@ -41,6 +44,7 @@ priv layer Rehearsal: Backstage {
     }
     fn replied(reply: Reply) { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.replies.push(reply) } }
     fn unlocked() { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.unlocks += 1 } }
+    fn swap() { std.sync.Shared.with_mutex<Diary, ()>(state) { mut d => d.script.listing = d.script.later.clone() } }
     fn next_typed() -> Option<str> {
         std.sync.Shared.with_mutex<Diary, Option<str>>(state) { mut d =>
             if d.script.typed.is_empty() { return .None }
@@ -65,7 +69,8 @@ priv layer FakeTerminal: Terminal needs { Backstage, std.sys.Signals.TestControl
         std.sys.Clock.Test.advance(std.time.millis(1100))
         let .Some(piece) = Backstage.next_typed() else { return .Some(0) }
         if piece == "SIGTERM" { std.sys.Signals.Test.inject(.Term) }
-        if piece.is_empty() || piece == "SIGTERM" { return .None }
+        if piece == "SWAP" { Backstage.swap() }
+        if piece.is_empty() || piece == "SIGTERM" || piece == "SWAP" { return .None }
         into.push_str(piece)
         .Some(piece.len())
     }

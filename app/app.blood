@@ -85,7 +85,8 @@ priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn absolute(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    if path.is_empty() || std.path.is_abs_in(std.path.host_flavor(), path) || is_file_link(path) { return path.clone() }
+    if is_file_link(path) { return clean_path(path) }
+    if path.is_empty() || std.path.is_abs_in(std.path.host_flavor(), path) { return path.clone() }
     if std.os.target() is .Windows { return std.sys.Fs.resolve(path) ?? path.clone() }
     let full = answer_of("realpath", ["--canonicalize-missing", "--no-symlinks", "--", path.clone()])
     if full.is_empty() { path.clone() } else { full }

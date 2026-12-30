@@ -65,7 +65,7 @@ pub fn open_window(move state: State) -> u8 needs { ui.WindowHost, win.Win32, st
     let news = std.sync.Channel.unbounded<Msg>()
     let ticks = std.sync.Channel.unbounded<bool>()
     let questions = std.sync.Channel.unbounded<Question>()
-    let images = std.sync.Channel.unbounded<str>()
+    let images = std.sync.Channel.unbounded<Reading>()
     let asks = std.sync.Channel.unbounded<Pickup>()
     let jobs = std.sync.Channel.unbounded<Assignment>()
     let stops = std.sync.Channel.unbounded<bool>()
@@ -157,7 +157,7 @@ priv fn keep_window(
     move state: State,
     news: std.sync.Channel<Msg>,
     questions: std.sync.Channel<Question>,
-    images: std.sync.Channel<str>,
+    images: std.sync.Channel<Reading>,
     asks: std.sync.Channel<Pickup>,
     jobs: std.sync.Channel<Assignment>,
     stops: std.sync.Channel<bool>,
@@ -213,7 +213,7 @@ priv fn keep_window(
                     let parcel = Parcel { text: copied_text(mut r), is_pasted: true }
                     let _ = r.send(mut s, ui.app.MAIN, .ParcelArrived(move parcel), on)
                 }
-                .WorkOutChecksums(path) => { let _ = images.try_send(move path) }
+                .WorkOutChecksums(reading) => { let _ = images.try_send(move reading) }
                 .Write(job) => { let _ = jobs.try_send(move job) }
                 .StopWriter => { let _ = stops.try_send(true) }
                 .Copy(text) => { let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) } }

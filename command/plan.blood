@@ -150,13 +150,15 @@ priv fn refuse_unsafe(drive: etch.Drive, task: etch.Task, image: Option<etch.Ima
     fail failure(EXIT_UNSAFE, "drive_unsafe", "${shown_path(drive.path)} cannot be written: ${std.text.join(blocking, "; ")}. Pick another drive.")
 }
 
+pub fn Plan.starts(plan: Plan) -> str { Subject.about(plan.task, plan.image, plan.drives).starts(plan.wishes.layout) }
+
 pub fn Plan.is_unusual(plan: Plan) -> bool {
     plan.drives.any { drive => !concerns_for(plan.task, drive, plan.image, plan.file).is_empty() }
 }
 
 pub fn Plan.view(plan: Plan) -> PlanView {
     PlanView {
-        id: plan.id.clone(), task: task_name(plan.task), image: if plan.image is .Some(known) { .Some(view_image(known, plan.wishes.layout)) } else { .None }
+        id: plan.id.clone(), task: task_name(plan.task), image: if plan.image is .Some(known) { .Some(view_image(known, plan.starts())) } else { .None }
         erases: if plan.task is .Save { [] } else { [view_drive(drive, plan.image) for drive in plan.drives] }
         reads: if plan.task is .Save { [view_drive(drive, .None) for drive in plan.drives] } else { [] }
         saves_to: if plan.task is .Save { .Some(plan.file.clone()) } else { .None }
@@ -171,7 +173,7 @@ pub fn Plan.describe(plan: Plan) -> str {
     let text = ""
     if plan.image is .Some(image) {
         text.push("Image: ${describe_image(image)}\n    ${shown_path(image.path)}\n")
-        let starts = etch.starts_text(image, plan.wishes.layout, Subject.about(plan.task, plan.image, plan.drives).smallest_drive)
+        let starts = plan.starts()
         if !starts.is_empty() { text.push("    $starts\n") }
     }
     let these = if plan.drives.len() == 1 { "this drive" } else { "these ${plan.drives.len()} drives" }

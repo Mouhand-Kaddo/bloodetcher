@@ -63,9 +63,16 @@ test "a plan says when it makes a Windows install stick and which computers it s
         let notes = [fact.keys.clone() for fact in known.facts(false) if fact.what == "Note"]
         let report = std.text.join([line.words().trim() for line in image_report(one, .None, .None, .None, 200)], "\n")
         assert (known.view().image is .Some(told) && told.starts == starts)
-        assert view_image(one, etch.Layout {}).starts == starts
+        assert view_image(one, etch.starts_text(one, etch.Layout {})).starts == starts
         if starts is .Some(sentence) { assert notes == [sentence.clone()] && known.describe().contains(sentence) && report.contains("Windows install stick. $sentence") }
         if starts.is_none() { assert notes.is_empty() && !report.contains("Starts") }
+    }
+    let ntfs = Wishes { layout: etch.Layout { file_system: .Ntfs } }
+    let (small, large) = (etch.Drive { size: 32_000_000_000, ..sample_drive(0, "S") }, etch.Drive { size: 5_400_000_000_000, ..sample_drive(3, "L") })
+    for (picked_drives, starts) in [([large.clone()].to_vec(), etch.UEFI_ONLY), ([small.clone()].to_vec(), etch.ANY_FIRMWARE), ([large, small].to_vec(), etch.ANY_FIRMWARE)] {
+        let known = Plan { image: .Some(etch.Image { starts_on: .UefiAndBios, ..image.clone() }), wishes: ntfs.clone(), drives: picked_drives.clone(), ..plan.clone() }
+        assert known.describe().contains(starts) && known.facts(false).any({ fact => fact.what == "Note" && fact.keys == starts })
+        assert (known.view().image is .Some(told) && told.starts == .Some(starts.clone()))
     }
     let other = Plan { image: .Some(etch.Image { windows: false, starts_on: .Automatic, ..image }), ..plan }
     assert !other.describe().contains("Windows")

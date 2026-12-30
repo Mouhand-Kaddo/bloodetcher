@@ -8,8 +8,9 @@ priv const RENEW_NS: u64 = 1_000_000_000
 priv enum Step { Image, Drives, File, Review, Work }
 
 /// The way to a side screen and back is `Options` and `Checksum`; the rest go along the steps.
+/// `Swapped` goes back to the drives, because a chosen one is no longer the same.
 @derive(Copy, Eq, Show)
-priv enum Move { Next, Back, Leave, Options, Checksum }
+priv enum Move { Next, Back, Leave, Options, Checksum, Swapped }
 
 /// The steps in the order a person takes them. A new one needs a name below and a panel in `walk_through`.
 priv fn steps_of(task: etch.Task) -> Vec<Step> {

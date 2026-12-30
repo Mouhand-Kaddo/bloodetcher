@@ -59,6 +59,32 @@ test "a paste that comes in pieces cannot answer the question" {
     }
 }
 
+test "a drive that takes over the path of a chosen one is never written" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("swap")?
+        defer dir.close()?
+        let file = dir.join("copy.img")?
+        let other = STICK.replace("8000000", "8000000000000").replace("\"S1\"", "\"S9\"")
+        let replugged = STICK.replace("{\"path\"", "{\"disk-seq\":9,\"path\"")
+        let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("0123456789").view_of())[0..32])
+        for later in [listing_of([other, SECOND_STICK]), listing_of([replugged, SECOND_STICK]), listing_of([SECOND_STICK])] {
+            for (args, typed) in [
+                (["write", "IMAGE"].to_vec(), [" ", "\r", "", "", "o", "SWAP", "\u{1b}", "", "", "", "y"].to_vec())
+                (["write", "IMAGE"].to_vec(), [" ", "\r", "", "", "c", digest.clone(), "SWAP", "\r", "", "", "", "y"].to_vec())
+                (["write", "IMAGE"].to_vec(), [" ", "\r", "", "", "SWAP", "", "y", "", "", "", "y"].to_vec())
+                (["format"].to_vec(), [" ", "\r", "", "", "o", "SWAP", "\u{1b}", "", "", "", "y"].to_vec())
+                (["save"].to_vec(), ["\r", "SWAP", file.clone(), "\r", "", "", "y"].to_vec())
+            ] {
+                let quiet_first: Vec<str> = [""]
+                quiet_first.append_cloned(typed)
+                let heard = play(args, Script { listing: all_devices(), later: later.clone(), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true, typed: quiet_first }, true)?
+                assert heard.diary.started.is_empty() && heard.exit == EXIT_CANCELLED
+                assert heard.out.contains(SWAPPED)
+            }
+        }
+    }
+}
+
 test "a built-in drive needs its name typed before the question" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
         let to_built_in = "$DOWN$DOWN \r"

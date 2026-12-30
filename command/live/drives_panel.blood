@@ -40,7 +40,7 @@ priv fn renew(mut panel: DrivesPanel, move rows: Vec<DriveRow>) {
     panel.ticked = [key.clone() for key in panel.ticked if open_keys.contains(key)]
 }
 
-priv fn picked(panel: DrivesPanel) -> Vec<str> { [row.drive.path.clone() for row in panel.rows if panel.ticked.contains(row.key)] }
+priv fn picked(panel: DrivesPanel) -> Vec<etch.Target> { [target_of(row.drive) for row in panel.rows if panel.ticked.contains(row.key)] }
 
 priv fn tick(mut panel: DrivesPanel) {
     if panel.rows.is_empty() { return }
