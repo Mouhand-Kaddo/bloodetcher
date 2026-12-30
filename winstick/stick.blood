@@ -24,7 +24,7 @@ priv fn plan_pair(move contents: Contents, capacity: u64, recipe: Recipe) -> Sti
     let .Some(layout) = lay_out(starters, starters.needed_bytes()) else { fail Unusable { message: NO_ROOM } }
     let first_sector = PARTITION_AT / SECTOR + layout.sectors
     if recipe.is_mbr && capacity > MBR_REACH { fail Unusable { message: MBR_TOO_SHORT } }
-    let .Some(annex) = plan_annex(move contents, first_sector, capacity, recipe) else { fail Unusable { message: if recipe.cluster_bytes == 0 { NO_ROOM } else { ODD_CLUSTER } } }
+    let .Some(annex) = plan_annex(move contents, first_sector, capacity, recipe)? else { fail Unusable { message: if recipe.cluster_bytes == 0 { NO_ROOM } else { ODD_CLUSTER } } }
     Stick { contents: move starters, layout: move layout, recipe: recipe.clone(), annex: .Some(move annex) }
 }
 

@@ -1,4 +1,5 @@
 #include "bloodetcher.h"
+#include <aclapi.h>
 #include <bcrypt.h>
 #include <objbase.h>
 #include <sddl.h>
@@ -54,6 +55,40 @@ uint32_t bloodetcher_is_elevated(void) {
     return is_known && elevation.TokenIsElevated ? 1 : 0;
 }
 
+static BOOL needs_other_admin(HANDLE token) {
+    TOKEN_ELEVATION_TYPE *split = read_token(token, TokenElevationType);
+    BOOL has_no_own_rights = split && *split == TokenElevationTypeDefault;
+    free(split);
+    return has_no_own_rights;
+}
+
+static BOOL let_administrators(HANDLE object, DWORD rights) {
+    SID_IDENTIFIER_AUTHORITY windows = SECURITY_NT_AUTHORITY;
+    PSID administrators = NULL;
+    PSECURITY_DESCRIPTOR before = NULL;
+    PACL old = NULL;
+    PACL wider = NULL;
+    BOOL is_done = FALSE;
+    if (!AllocateAndInitializeSid(&windows, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &administrators)) return FALSE;
+    EXPLICIT_ACCESSW rule = {.grfAccessPermissions = rights, .grfAccessMode = GRANT_ACCESS, .grfInheritance = NO_INHERITANCE};
+    BuildTrusteeWithSidW(&rule.Trustee, administrators);
+    if (!GetSecurityInfo(object, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &old, NULL, &before) && !SetEntriesInAclW(1, &rule, old, &wider)) {
+        is_done = !SetSecurityInfo(object, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, wider, NULL);
+    }
+    LocalFree(wider);
+    LocalFree(before);
+    FreeSid(administrators);
+    return is_done;
+}
+
+static BOOL let_administrators_know_us(void) {
+    HANDLE token = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), READ_CONTROL | WRITE_DAC, &token)) return FALSE;
+    BOOL is_done = let_administrators(token, TOKEN_QUERY | TOKEN_DUPLICATE) && let_administrators(GetCurrentProcess(), PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE);
+    CloseHandle(token);
+    return is_done;
+}
+
 static PSECURITY_DESCRIPTOR only_this_user(void) {
     HANDLE token = NULL;
     PSECURITY_DESCRIPTOR guard = NULL;
@@ -61,14 +96,13 @@ static PSECURITY_DESCRIPTOR only_this_user(void) {
     wchar_t rule[512] = {0};
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return NULL;
     TOKEN_USER *user = read_token(token, TokenUser);
-    TOKEN_ELEVATION_TYPE *split = read_token(token, TokenElevationType);
-    BOOL needs_other_admin = split && *split == TokenElevationTypeDefault;
-    const wchar_t *shape = needs_other_admin ? L"D:P(A;;GA;;;%s)(A;;GA;;;BA)" : L"D:P(A;;GA;;;%s)";
-    if (user && split && ConvertSidToStringSidW(user->User.Sid, &sid) && swprintf_s(rule, ARRAYSIZE(rule), shape, sid) > 0) {
+    BOOL is_other_admin = needs_other_admin(token);
+    const wchar_t *shape = is_other_admin ? L"D:P(A;;GA;;;%s)(A;;GA;;;BA)" : L"D:P(A;;GA;;;%s)";
+    BOOL is_ready = !is_other_admin || let_administrators_know_us();
+    if (user && is_ready && ConvertSidToStringSidW(user->User.Sid, &sid) && swprintf_s(rule, ARRAYSIZE(rule), shape, sid) > 0) {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(rule, SDDL_REVISION_1, &guard, NULL);
     }
     LocalFree(sid);
-    free(split);
     free(user);
     CloseHandle(token);
     return guard;

@@ -699,6 +699,7 @@ test "the crew checks a place and works out checksums in the background" {
     }
 }
 
+@target(os: "linux")
 test "a packed image is compared as it was downloaded, before the writer is asked for" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("packed")?
@@ -919,4 +920,10 @@ test "the image card says which computers a Windows stick starts, and nothing wh
     s.write_wishes = command.Wishes {}
     s.image = .Some(etch.Image { starts_on: .Automatic, ..any })
     assert card_text(s) == "Installs Windows."
+}
+
+test "a drive letter is said once, and a name that only looks like one is kept" {
+    let one = etch.Drive { path: r#"\\.\PhysicalDrive2"#, volumes: ["BACKUP (E:)", "NOTES (Z:)"], mounts: [r#"E:\"#], ..stick("/dev/sdb", "A", 8 * GIGABYTE) }
+    assert place_text(one) == "E:"
+    assert contents_text(one) == "BACKUP, NOTES (Z:)"
 }

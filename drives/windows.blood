@@ -21,7 +21,7 @@ pub struct Disk {
     pub read_only: bool
     pub system: bool
     pub mounts: Vec<str>
-    /// The names of the file systems on it, or their kinds when they have no name.
+    /// The names of the file systems on it, or their kinds when they have no name, with a letter as in "HOLIDAY (E:)".
     pub volumes: Vec<str> = []
     /// When Windows last saw the device arrive, which changes on every re-plug.
     pub arrival: u64

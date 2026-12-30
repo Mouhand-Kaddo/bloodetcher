@@ -21,7 +21,7 @@ pub struct Volume { pub front: std.bytes.Bytes, pub runs: Vec<Run>, pub cluster:
 priv struct Shelf { boot: Run, records: Run, record_bits: Run, spare_records: Run, log: Run, kinds: Run, bits: Run, capitals: Run, security: Run, folders: Vec<Run>, end: u64 }
 
 /// Plans a volume, or answers nothing when the entries do not fit.
-pub fn Volume.plan(entries: [Entry], partition: Partition) -> Option<Volume> {
+pub fn Volume.plan(entries: [Entry], partition: Partition) -> Option<Volume> fails { Crowded } {
     let cluster = partition.cluster
     let clusters = (partition.sectors - 1) * SECTOR / cluster
     if clusters > MOST_CLUSTERS { return .None }
@@ -43,7 +43,7 @@ pub fn Volume.plan(entries: [Entry], partition: Partition) -> Option<Volume> {
     let front = std.bytes.Bytes.zeroed(shelf.end * cluster)
     let boot = boot_sector(partition, shelf)
     put(mut front, 0, boot)
-    let written = write_records(entries, names, trees, shelf, runs, partition, records, clusters)
+    let written = write_records(entries, names, trees, shelf, runs, partition, records, clusters)?
     put(mut front, shelf.records.first * cluster, written.view_of())
     put(mut front, shelf.spare_records.first * cluster, written.view_range(0, 4 * RECORD))
     put(mut front, shelf.record_bits.first * cluster, record_bits(records, entries.len()))
@@ -154,9 +154,9 @@ priv fn folder_attributes(tree: Tree, run: Run, cluster: u64) -> Vec<Vec<u8>> {
     parts
 }
 
-priv fn write_records(entries: [Entry], names: [Vec<u8>], trees: [Tree], shelf: Shelf, runs: [Run], partition: Partition, records: u64, clusters: u64) -> std.bytes.Bytes {
+priv fn write_records(entries: [Entry], names: [Vec<u8>], trees: [Tree], shelf: Shelf, runs: [Run], partition: Partition, records: u64, clusters: u64) -> std.bytes.Bytes fails { Crowded } {
     let out = std.bytes.Bytes.with_capacity(records * RECORD)
-    for record in 0..FIRST_OWN_RECORD + 1 { out.push_bytes(system_record(record, trees[0], shelf, partition, records, clusters).view_of()) }
+    for record in 0..FIRST_OWN_RECORD + 1 { out.push_bytes(system_record(record, trees[0], shelf, partition, records, clusters)?.view_of()) }
     for i in 1..entries.len() {
         let entry = entries[i]
         let parts: Vec<Vec<u8>> = [times_and_rights(entry.ticks, if entry.is_folder { 0 } else { ARCHIVED }), resident(0x30, "", names[i], true)]
@@ -167,21 +167,21 @@ priv fn write_records(entries: [Entry], names: [Vec<u8>], trees: [Tree], shelf: 
         } else {
             parts.push(nonresident(0x80, "", outside(runs[i], entry.size), partition.cluster))
         }
-        out.push_bytes(file_record(record_of(i), if entry.is_folder { 3 } else { 1 }, 1, parts).view_of())
+        out.push_bytes(file_record(record_of(i), if entry.is_folder { 3 } else { 1 }, 1, parts)?.view_of())
     }
-    for record in FIRST_OWN_RECORD + entries.len()..records { out.push_bytes(file_record(record, 0, 0, []).view_of()) }
+    for record in FIRST_OWN_RECORD + entries.len()..records { out.push_bytes(file_record(record, 0, 0, [])?.view_of()) }
     out
 }
 
 priv fn data(run: Run, bytes: u64, cluster: u64) -> Vec<u8> { nonresident(0x80, "", outside(run, bytes), cluster) }
 
-priv fn system_record(record: u64, root: Tree, shelf: Shelf, partition: Partition, records: u64, clusters: u64) -> std.bytes.Bytes {
-    if record >= 16 { return file_record(record, 0, 0, []) }
+priv fn system_record(record: u64, root: Tree, shelf: Shelf, partition: Partition, records: u64, clusters: u64) -> std.bytes.Bytes fails { Crowded } {
+    if record >= 16 { return file_record(record, 0, 0, [])? }
     let cluster = partition.cluster
     let parts: Vec<Vec<u8>> = [times_and_rights(partition.ticks, HIDDEN_SYSTEM)]
     if record >= 12 {
         parts.push(resident(0x80, "", []))
-        return file_record(record, 1, 0, parts)
+        return file_record(record, 1, 0, parts)?
     }
     parts.push(resident(0x30, "", system_name(record, partition), true))
     match record {
@@ -215,7 +215,7 @@ priv fn system_record(record: u64, root: Tree, shelf: Shelf, partition: Partitio
         9 => 9
         _ => 1
     }
-    file_record(record, flags, 1, parts)
+    file_record(record, flags, 1, parts)?
 }
 
 priv fn boot_sector(partition: Partition, shelf: Shelf) -> Vec<u8> {

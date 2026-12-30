@@ -159,7 +159,7 @@ priv fn spell_name(fd: std.os.Fd, size: u64, record: [u8], spelling: Spelling, m
 /// The name that Rock Ridge keeps behind the ISO 9660 one. Nothing without one, or for a folder moved elsewhere.
 priv fn rock_ridge_name(fd: std.os.Fd, size: u64, record: [u8], mut left: Allowance) -> Option<str> needs { std.sys.Fs } fails { Unusable } {
     let name_len = record[32].to_u64()
-    let area = record[RECORD_HEAD + name_len + (name_len + 1) % 2..].to_vec()
+    let area = record[std.num.min(RECORD_HEAD + name_len + (name_len + 1) % 2, record.len())..].to_vec()
     let name = std.bytes.Bytes.new()
     for _ in 0..MOST_CONTINUATIONS {
         let more: Option<Run> = .None

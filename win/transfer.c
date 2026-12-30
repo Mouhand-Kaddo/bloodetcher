@@ -18,6 +18,7 @@ typedef struct Slot {
     volatile LONG is_taken;
     HANDLE handle;
     BOOL is_disk;
+    volatile LONG is_written;
     uint32_t number;
     uint32_t held_count;
     HANDLE held[MAX_VOLUMES];
@@ -33,6 +34,7 @@ static uint32_t take_slot(HANDLE handle, BOOL is_disk, uint32_t number, uint32_t
         slots[i].is_disk = is_disk;
         slots[i].number = number;
         slots[i].held_count = 0;
+        slots[i].is_written = 0;
         *taken = i;
         return 0;
     }
@@ -53,11 +55,28 @@ static uint32_t finish_transfer(HANDLE disk, BOOL is_started, OVERLAPPED *order,
     return 0;
 }
 
-uint32_t bloodetcher_open_disk(uint32_t number, uint32_t *slot, Facts *facts) {
+static uint32_t command_disk(HANDLE disk, DWORD command, void *answer, DWORD room) {
+    OVERLAPPED order = {.hEvent = event_of_thread()};
+    DWORD got = 0;
+    if (!order.hEvent) return ERROR_INVALID_HANDLE;
+    BOOL is_done = DeviceIoControl(disk, command, NULL, 0, answer, room, NULL, &order);
+    if (!is_done && GetLastError() != ERROR_IO_PENDING) return GetLastError();
+    return GetOverlappedResult(disk, &order, &got, TRUE) ? 0 : GetLastError();
+}
+
+uint32_t number_of_open_disk(uint32_t slot, uint32_t *number) {
+    STORAGE_DEVICE_NUMBER found = {0};
+    if (slot >= SLOTS || !slots[slot].is_disk) return ERROR_INVALID_HANDLE;
+    uint32_t status = command_disk(slots[slot].handle, IOCTL_STORAGE_GET_DEVICE_NUMBER, &found, sizeof found);
+    *number = found.DeviceNumber;
+    return status;
+}
+
+uint32_t bloodetcher_open_disk(uint32_t number, uint32_t is_read_only, uint32_t *slot, Facts *facts) {
     wchar_t path[40] = {0};
     swprintf_s(path, ARRAYSIZE(path), L"\\\\.\\PhysicalDrive%u", number);
     DWORD flags = FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED;
-    HANDLE disk = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, flags, NULL);
+    HANDLE disk = CreateFileW(path, GENERIC_READ | (is_read_only ? 0 : GENERIC_WRITE), FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, flags, NULL);
     if (disk == INVALID_HANDLE_VALUE) return GetLastError();
     uint32_t status = bloodetcher_describe(number, facts);
     if (status) {
@@ -115,6 +134,7 @@ uint32_t bloodetcher_write(uint32_t slot, uint64_t at, const uint8_t *bytes, siz
     *moved = 0;
     if (slot >= SLOTS || !slots[slot].is_disk || !order.hEvent || len > MAXDWORD) return ERROR_INVALID_HANDLE;
     HANDLE disk = slots[slot].handle;
+    InterlockedExchange(&slots[slot].is_written, 1);
     return finish_transfer(disk, WriteFile(disk, bytes, (DWORD)len, NULL, &order), &order, moved);
 }
 
@@ -123,18 +143,10 @@ uint32_t bloodetcher_flush(uint32_t slot) {
     return FlushFileBuffers(slots[slot].handle) ? 0 : GetLastError();
 }
 
-static void announce_new_layout(HANDLE disk) {
-    OVERLAPPED order = {.hEvent = event_of_thread()};
-    DWORD got = 0;
-    if (!order.hEvent) return;
-    BOOL is_done = DeviceIoControl(disk, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0, NULL, 0, NULL, &order);
-    if (is_done || GetLastError() == ERROR_IO_PENDING) GetOverlappedResult(disk, &order, &got, TRUE);
-}
-
 uint32_t bloodetcher_close(uint32_t slot) {
     if (slot >= SLOTS || !slots[slot].is_taken) return ERROR_INVALID_HANDLE;
     Slot *own = &slots[slot];
-    if (own->is_disk && own->held_count) announce_new_layout(own->handle);
+    if (own->is_disk && (own->held_count || own->is_written)) command_disk(own->handle, IOCTL_DISK_UPDATE_PROPERTIES, NULL, 0);
     CloseHandle(own->handle);
     for (uint32_t i = 0; i < own->held_count; i++) CloseHandle(own->held[i]);
     own->handle = NULL;

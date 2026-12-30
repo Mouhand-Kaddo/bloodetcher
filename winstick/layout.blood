@@ -42,8 +42,12 @@ fn Layout.place_of(layout: Layout, cluster: u64) -> u64 {
 /// Where the last file ends, counted from the start of the drive.
 fn Layout.end(layout: Layout) -> u64 { layout.place_of(FIRST_CLUSTER + layout.used) }
 
-/// Lays the contents out on a drive of `capacity` bytes, or answers nothing when they do not fit.
-priv fn lay_out(contents: Contents, capacity: u64, cluster_bytes: u64 = 0) -> Option<Layout> {
+/// The measures of a FAT32 partition before anything is in it.
+@derive(Copy)
+priv struct Measures { sectors: u64, per_cluster: u64, front: u64, table: u64, clusters: u64 }
+
+/// Measures the partition for a drive of `capacity` bytes, or answers nothing when FAT32 does not suit it.
+priv fn measure(capacity: u64, cluster_bytes: u64 = 0) -> Option<Measures> {
     let tail = TABLE_SECTORS * SECTOR
     if capacity < 2 * PARTITION_AT + tail { return .None }
     let bytes = std.num.min((capacity - tail) / MEBIBYTE * MEBIBYTE - PARTITION_AT, MAX_PARTITION)
@@ -56,11 +60,23 @@ priv fn lay_out(contents: Contents, capacity: u64, cluster_bytes: u64 = 0) -> Op
     if front >= sectors { return .None }
     let clusters = (sectors - front) / per_cluster
     if clusters < FEWEST_CLUSTERS { return .None }
+    .Some(Measures { sectors, per_cluster, front, table, clusters })
+}
+
+/// Lays the contents out on a drive of `capacity` bytes, or answers nothing when they do not fit.
+priv fn lay_out(contents: Contents, capacity: u64, cluster_bytes: u64 = 0) -> Option<Layout> {
+    let .Some(measures) = measure(capacity, cluster_bytes) else { return .None }
+    let Measures { sectors, per_cluster, front, table, clusters } = measures
     let extents = place_items(contents, per_cluster * SECTOR)
-    let used: u64 = 0
-    for extent in extents { used += extent.count }
+    let used = clusters_in(extents)
     if used > clusters { return .None }
     .Some(Layout { sectors, per_cluster, reserved: front - 2 * table, table, clusters, used, extents })
+}
+
+priv fn clusters_in(extents: [Extent]) -> u64 {
+    let count: u64 = 0
+    for extent in extents { count += extent.count }
+    count
 }
 
 /// Folders first, so that a computer finds them quickly, then the files in disc order.
@@ -96,8 +112,18 @@ pub fn Contents.needed_bytes(contents: Contents) -> u64 {
     let files: u64 = 0
     for item in contents.items { files += item.size }
     let capacity = (std.num.max(files, FEWEST_CLUSTERS * SECTOR) + MEBIBYTE - 1) / MEBIBYTE * MEBIBYTE
-    while lay_out(contents, capacity).is_none() { capacity += MEBIBYTE }
-    capacity
+    let per_cluster: u64 = 0
+    let used: u64 = 0
+    loop {
+        if measure(capacity) is .Some(measures) {
+            if measures.per_cluster != per_cluster {
+                per_cluster = measures.per_cluster
+                used = clusters_in(place_items(contents, per_cluster * SECTOR))
+            }
+            if used <= measures.clusters { return capacity }
+        }
+        capacity += MEBIBYTE
+    }
 }
 
 /// The listing of every folder, by the folder's place among the items.

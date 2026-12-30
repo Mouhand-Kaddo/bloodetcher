@@ -4,13 +4,23 @@
 #define VOLUME_WAIT_MS 30000
 #define FORMAT_WAIT_MS 600000
 
-static uint32_t find_volume_of(uint32_t number, wchar_t *path) {
+static uint32_t find_volume_now(uint32_t slot, wchar_t *path) {
+    uint32_t number = 0;
+    uint32_t number_after = 0;
+    uint32_t status = number_of_open_disk(slot, &number);
+    if (!status) status = find_only_volume(number, path);
+    if (!status) status = number_of_open_disk(slot, &number_after);
+    return status ? status : number_after == number ? 0 : ERROR_NOT_FOUND;
+}
+
+static uint32_t find_volume_of(uint32_t slot, wchar_t *path) {
     ULONGLONG deadline = GetTickCount64() + VOLUME_WAIT_MS;
-    while (find_only_volume(number, path)) {
-        if (GetTickCount64() >= deadline) return ERROR_NOT_FOUND;
+    uint32_t status = find_volume_now(slot, path);
+    while (status == ERROR_NOT_FOUND && GetTickCount64() < deadline) {
         Sleep(200);
+        status = find_volume_now(slot, path);
     }
-    return 0;
+    return status;
 }
 
 static uint32_t run_format(wchar_t *volume, const wchar_t *kind, uint32_t cluster) {
@@ -47,12 +57,12 @@ static BOOL take_text(const uint8_t *text, size_t len, wchar_t *wide, int room) 
     return got || !len;
 }
 
-uint32_t bloodetcher_format_volume(uint32_t number, uint32_t is_ntfs, uint32_t cluster, const uint8_t *label, size_t label_len, uint8_t *into, size_t room, uint32_t *len) {
+uint32_t bloodetcher_format_volume(uint32_t slot, uint32_t is_ntfs, uint32_t cluster, const uint8_t *label, size_t label_len, uint8_t *into, size_t room, uint32_t *len) {
     wchar_t volume[VOLUME_NAME_CHARS] = {0};
     wchar_t name[64] = {0};
     *len = 0;
     if (!take_text(label, label_len, name, ARRAYSIZE(name))) return ERROR_INVALID_NAME;
-    uint32_t status = find_volume_of(number, volume);
+    uint32_t status = find_volume_of(slot, volume);
     if (!status) status = run_format(volume, is_ntfs ? L"NTFS" : L"UDF /R:2.01", cluster);
     if (status) return status;
     if (wcscat_s(volume, ARRAYSIZE(volume), L"\\")) return ERROR_INVALID_NAME;
@@ -63,9 +73,9 @@ uint32_t bloodetcher_format_volume(uint32_t number, uint32_t is_ntfs, uint32_t c
     return 0;
 }
 
-uint32_t bloodetcher_flush_volume(uint32_t number) {
+uint32_t bloodetcher_flush_volume(uint32_t slot) {
     wchar_t path[VOLUME_NAME_CHARS] = {0};
-    uint32_t status = find_only_volume(number, path);
+    uint32_t status = find_volume_now(slot, path);
     if (status) return status;
     HANDLE volume = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (volume == INVALID_HANDLE_VALUE) return GetLastError();

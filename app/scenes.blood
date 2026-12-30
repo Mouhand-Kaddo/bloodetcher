@@ -58,7 +58,7 @@ priv fn twin_drives() -> Vec<etch.Drive> {
     [
         etch.Drive { volumes: ["HOLIDAY 2025"], ..twin.clone() }
         etch.Drive { path: "/dev/sdc", serial: "4C530002", volumes: ["Ventoy", "VTOYEFI"], ..twin.clone() }
-        etch.Drive { path: r#"\\.\PhysicalDrive2"#, serial: "4C530003", volumes: ["BACKUP"], mounts: [r#"E:\"#], ..twin.clone() }
+        etch.Drive { path: r#"\\.\PhysicalDrive2"#, serial: "4C530003", volumes: ["BACKUP (E:)"], mounts: [r#"E:\"#], ..twin.clone() }
         etch.Drive { path: r#"\\.\PhysicalDrive3"#, serial: "4C530004", ..twin }
     ]
 }

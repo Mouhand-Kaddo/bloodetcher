@@ -21,9 +21,10 @@ priv struct FormatOrder { target: etch.Target, is_ntfs: bool, cluster: u64, labe
 
 /// Opens the disk past every cache, checks that it is the confirmed one, and locks its volumes until it is closed.
 priv fn open_windows_disk(drive: etch.Drive, task: etch.Task) -> Result<Handle, str> needs { std.sys.Fs, win.Win32 } {
-    let (fd, disk) = win.open_disk(drive.path) catch { std.sys.IoError { kind, .. } => return .Err(if win.is_elevated() { open_problem(kind) } else { NEEDS_RIGHTS }) }
+    let (fd, disk) = win.open_disk(drive.path, task is .Save) catch { std.sys.IoError { kind, .. } => return .Err(if win.is_elevated() { open_problem(kind) } else { NEEDS_RIGHTS }) }
     let expected = etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
-    let checked = try drives.confirm(expected, [drives.to_windows_drive(disk)])
+    let found = [drives.to_windows_drive(disk)]
+    let checked = if task is .Save { try drives.confirm_reading(expected, found, "") } else { try drives.confirm(expected, found) }
     if checked is .Err(refusal) {
         std.sys.Fs.close_quiet(move fd)
         return .Err(refusal.message)
@@ -116,17 +117,23 @@ priv fn blank_disk(drive: etch.Drive) -> bool needs { std.sys.Fs, win.Win32 } {
 
 /// Carries out a `FormatOrder`, unless another disk has taken the place of the one it names.
 pub fn format_disk(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
+    provide { win.Disks } { carry_out(order_text) }
+}
+
+/// The disk stays open from before it is confirmed until the end. Once it is gone the descriptor fails, also when another disk has its number by then.
+priv fn carry_out(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
     try {
         let order = std.json.decode<FormatOrder>(order_text)?
-        let listed = [drives.to_windows_drive(disk) for disk in win.list_disks()?]
-        let drive = drives.confirm(order.target, listed)?
-        if order.is_undo { return provide { win.Disks } { blank_disk(drive) } }
-        let folder = win.format_volume(drive.path, order.is_ntfs, order.cluster, order.label)?
+        let (fd, disk) = win.open_disk(order.target.path, false)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let drive = drives.confirm(order.target, [drives.to_windows_drive(disk)])?
+        if order.is_undo { return blank_disk(drive) }
+        let folder = win.format_volume(fd, order.is_ntfs, order.cluster, order.label)?
         if !order.autorun.is_empty() {
             std.sys.Fs.write("${folder}autorun.inf", order.autorun)?
             std.sys.Fs.write("${folder}DRIVE.ICO", blank.icon_file())?
         }
-        win.flush_volume(drive.path)
+        win.flush_volume(fd)
     } catch { std.json.Bad { .. } | std.sys.IoError { .. } | drives.Unavailable { .. } => false }
 }
 

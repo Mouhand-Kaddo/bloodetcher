@@ -307,6 +307,30 @@ test "the smallest drive an image asks for holds it, and one a megabyte smaller 
     }
 }
 
+test "the smallest drive for a hundred thousand files is found without laying them out again and again" {
+    let items = [Item { size: 33_000, naming: Naming { short: Vec.filled(SHORT_LEN, 'A'), long: [] }, body: .Copied([]), ..folder_item("a") } for _ in 0..100_000u64]
+    items[0] = folder_item("")
+    let contents = Contents { items: move items, splits: [] }
+    provide { std.sys.Host } {
+        let begun = std.sys.Clock.now()
+        let needed = contents.needed_bytes()
+        assert std.sys.Clock.now() - begun < 3_000_000_000
+        assert lay_out(contents, needed).is_some() && lay_out(contents, needed - MEBIBYTE).is_none()
+    }
+}
+
+test "a file name without the byte that evens it out is read, not cut past its end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let fd = save(dir.path(), [0])?
+        defer std.sys.Fs.close_quiet(move fd)
+        let record: Vec<u8> = Vec.filled(RECORD_HEAD + 4, 'A')
+        record[32] = 4
+        assert rock_ridge_name(fd, 1, record, mut Allowance {})?.is_none()
+    }
+}
+
 test "big drives get big clusters and a partition that fills them" {
     let contents = Contents { items: [folder_item("")], splits: [] }
     let gibibyte = 1024 * MEBIBYTE

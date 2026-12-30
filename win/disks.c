@@ -271,7 +271,14 @@ static void add_volume_name(Facts *facts, const wchar_t *volume) {
     wchar_t name[MAX_PATH + 1] = {0};
     wchar_t kind[MAX_PATH + 1] = {0};
     if (!GetVolumeInformationW(volume, name, ARRAYSIZE(name), NULL, NULL, NULL, kind, ARRAYSIZE(kind))) return;
-    if (*name || *kind) add_line(facts->volumes, sizeof facts->volumes, *name ? name : kind);
+    if (!*name && !*kind) return;
+    wchar_t line[MAX_PATH + 8] = {0};
+    wchar_t folders[MAX_PATH] = {0};
+    DWORD chars = 0;
+    GetVolumePathNamesForVolumeNameW(volume, folders, ARRAYSIZE(folders), &chars);
+    BOOL has_letter = folders[0] && folders[1] == L':' && !folders[3];
+    swprintf_s(line, ARRAYSIZE(line), has_letter ? L"%ls (%lc:)" : L"%ls", *name ? name : kind, folders[0]);
+    add_line(facts->volumes, sizeof facts->volumes, line);
 }
 
 static uint32_t add_mounts(Facts *facts, const wchar_t *volume) {

@@ -121,7 +121,16 @@ priv fn reference(record: u64) -> u64 { record | (reuse(record) << 48) }
 
 priv fn reuse(record: u64) -> u64 { if record > 0 && record < 16 { record } else { 1 } }
 
-priv fn file_record(record: u64, flags: u16, links: u16, attributes: [Vec<u8>]) -> std.bytes.Bytes {
+/// A file or folder needs more room for its lists than its record has, as a crowded folder with a very long name does.
+@derive(Eq, Show)
+pub struct Crowded {}
+
+priv const RECORD_END: u64 = 8
+
+priv fn file_record(record: u64, flags: u16, links: u16, attributes: [Vec<u8>]) -> std.bytes.Bytes fails { Crowded } {
+    let needed = RECORD_ATTRIBUTES + RECORD_END
+    for attribute in attributes { needed += attribute.len() }
+    if needed > RECORD { fail Crowded {} }
     let out = std.bytes.Bytes.zeroed(RECORD)
     put(mut out, 0, b"FILE")
     out.put_u16_le(4, RECORD_GUARD.to_u16())
@@ -140,7 +149,7 @@ priv fn file_record(record: u64, flags: u16, links: u16, attributes: [Vec<u8>]) 
         at += attributes[i].len()
     }
     out.put_u32_le(at, 0xffff_ffff)
-    out.put_u32_le(24, (at + 8).to_u32())
+    out.put_u32_le(24, (at + RECORD_END).to_u32())
     guard(mut out, RECORD_GUARD)
     out
 }

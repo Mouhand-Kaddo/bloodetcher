@@ -314,6 +314,7 @@ test "answers for Windows Setup are refused for any other image, and for one tha
     }
 }
 
+@target(os: "linux")
 test "an NTFS stick on a drive past the reach of an MBR gets a GPT that covers it, and an MBR is refused" {
     provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
         let dir = std.r#test.TempDir.with_prefix("engine")?

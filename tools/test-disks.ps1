@@ -161,6 +161,8 @@ try {
     Set-Content $old 'old'
 
     $listed = (& $Program drives --all --json | ConvertFrom-Json).drives | Where-Object path -EQ $first.Path
+    $named = (& $Program --list-disks | ConvertFrom-Json).disks
+    Assert-That (($named | Where-Object number -EQ $first.Number).volumes -contains 'BLOODTEST' -and @($named.volumes) -match "\($($env:SystemDrive)\)$") "file systems are listed by name and letter"
     Assert-That ($listed.needs_allow_unusual -and $listed.writable -and $listed.mounts.Count -ge 1) 'a virtual disk needs an extra yes and shows its mount'
     & $Program write $image --to $first.Path --plan x --json | Out-Null
     Assert-That ($LASTEXITCODE -ne 0 -and (Test-Path $old)) 'nothing is written without the extra yes'
@@ -191,7 +193,9 @@ try {
         $isOver = $writer.WaitForExit(5000)
         Assert-That ($isOver -and $rest -match '"cancelled":true' -and $waited.ElapsedMilliseconds -lt 3000) "$how stops the writer after $($waited.ElapsedMilliseconds) ms"
         if (-not $isOver) { $writer.Kill() }
-        Assert-That ((Get-Digest (Read-Disk $first $MiB)) -eq (Get-Digest ([byte[]]::new($MiB)))) "$how leaves nothing to start from"
+        $whole = Read-Disk $first $first.Size
+        $ends = [byte[]]$whole[0..($MiB - 1)] + [byte[]]$whole[($whole.Length - $MiB)..($whole.Length - 1)]
+        Assert-That ((Get-Digest $ends) -eq (Get-Digest ([byte[]]::new(2 * $MiB)))) "$how blanks both ends of the disk"
     }
 
     $writer = Start-Writer $image $first (8 * $MiB)
@@ -265,6 +269,45 @@ try {
     $said = Start-Save $foreign $first $explorer
     Assert-That ($said -match 'cannot save in this folder' -and -not (Test-Path $foreign)) "nothing is saved where only administrators may write: $(($said -split "`n")[-2])"
     Assert-That (@(Get-ChildItem $folder -Force -Filter '.bloodetcher-*').Count -eq 0) 'no unfinished file is left'
+
+    $bare = New-TestDisk 'bare' 64
+    $result = Invoke-Task @('format', '--to', $bare.Path, '--file-system', 'ntfs', '--name', 'First')
+    $volume = Get-Partition -DiskNumber $bare.Number -ErrorAction SilentlyContinue | Get-Volume
+    Assert-That ($result.Exit -eq 0 -and "$($volume.FileSystem) $($volume.FileSystemLabel)" -eq 'NTFS First') "a disk that never had a partition becomes NTFS: $(Get-Problem $result)"
+
+    Dismount-DiskImage -ImagePath $bare.File | Out-Null
+    $bare = Connect-TestDisk $bare.File -ReadOnly
+    $copy = Join-Path $folder 'protected.img'
+    $result = Invoke-Task @('save', $copy, '--from', $bare.Path)
+    Assert-That ($result.Exit -eq 0 -and (Get-FileHash $copy).Hash -eq (Get-Digest (Read-Disk $bare $bare.Size))) "a write-protected disk is saved: $(Get-Problem $result)"
+    Dismount-DiskImage -ImagePath $bare.File | Out-Null
+
+    $coming = New-TestDisk 'coming' 64
+    Set-Content (Join-Path (Add-TestVolume $coming) 'precious.txt') 'precious'
+    Dismount-DiskImage -ImagePath $coming.File | Out-Null
+    $leaving = New-TestDisk 'leaving' 64
+    $facts = (& $Program --list-disks | ConvertFrom-Json).disks | Where-Object number -EQ $leaving.Number
+    $target = @{ path = $leaving.Path; serial = $facts.serial.Trim(); size = $facts.size; sequence = $facts.arrival + $facts.media_changes }
+    $start = [Diagnostics.ProcessStartInfo]::new($Program)
+    $start.ArgumentList.Add('--format-disk')
+    $start.ArgumentList.Add((@{ target = $target; is_ntfs = $true; cluster = 0; label = 'WRONG'; autorun = @() } | ConvertTo-Json -Compress))
+    $formatter = [Diagnostics.Process]::Start($start)
+    Start-Sleep 2
+    $isWaiting = -not $formatter.HasExited
+    Dismount-DiskImage -ImagePath $leaving.File | Out-Null
+    $coming = Connect-TestDisk $coming.File
+    $isOver = $formatter.WaitForExit(45000)
+    $volume = Get-Partition -DiskNumber $coming.Number | Get-Volume | Where-Object FileSystemLabel
+    Assert-That ($isWaiting -and $isOver -and $formatter.ExitCode -ne 0 -and $volume.FileSystemLabel -eq 'BLOODTEST') "a disk that takes the place of the one to format keeps its files: disk $($leaving.Number), then $($coming.Number) called $($volume.FileSystemLabel)"
+    $limited = New-TestDisk 'limited' 512
+    $mount = Add-TestVolume $limited
+    $said = Start-Save (Join-Path $mount 'mounted.img') $first $explorer
+    Assert-That ($said -match '"succeeded":1' -and (Get-FileHash "$mount\mounted.img").Hash -eq $whole) "a disk is saved into a folder where another disk is mounted: $(($said -split "`n")[-1])"
+    Remove-Item "$mount\mounted.img"
+    fsutil quota enforce $mount | Out-Null
+    fsutil quota modify $mount (10 * $MiB) (20 * $MiB) ([Security.Principal.WindowsIdentity]::GetCurrent().Name) | Out-Null
+    $said = Start-Save (Join-Path $mount 'big.img') $first $explorer
+    Assert-That ($said -match 'but the disk with this folder has 2\d MB free' -and @(Get-ChildItem $mount -Force -Filter '*bloodetcher*').Count -eq 0 -and -not (Test-Path "$mount\big.img")) "saving respects the disk quota of the user: $(($said -split "`n")[-2])"
 } finally {
     Get-ChildItem $folder -Include *.vhdx, *.vhd -Recurse -Depth 0 | ForEach-Object { Dismount-DiskImage -ImagePath $_.FullName -ErrorAction SilentlyContinue | Out-Null }
     Remove-Item $folder -Recurse -Force

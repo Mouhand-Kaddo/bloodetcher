@@ -73,17 +73,28 @@ pub fn same_words(a: str, b: str) -> bool {
     left == right
 }
 
+priv fn letters_of(d: etch.Drive) -> Vec<str> {
+    [mount[0..2].clone() for mount in d.mounts if mount.len() == 3 && mount.ends_with(r#":\"#)]
+}
+
+/// The name of a volume without the drive letter behind it, which `place_text` already says.
+priv fn without_letter(name: str, letters: [str]) -> str {
+    for letter in letters { if name.ends_with(" ($letter)") { return name[0..name.len() - letter.len() - 3].clone() } }
+    name.clone()
+}
+
 /// Where a drive is, in few words. Windows knows drives by their letters.
 pub fn place_text(d: etch.Drive) -> str {
     if d.practice { return "Practice file" }
     let .Some(number) = drives.disk_number(d.path) else { return plain(d.path) }
-    let letters = [mount[0..2].clone() for mount in d.mounts if mount.len() == 3 && mount.ends_with(r#":\"#)]
+    let letters = letters_of(d)
     if letters.is_empty() { "Disk $number" } else { std.text.join(letters, " ") }
 }
 
 /// The names of what is on a drive, or empty.
 pub fn contents_text(d: etch.Drive) -> str {
-    let names = [apart(plain(name)) for name in d.volumes if !plain(name).trim().is_empty()]
+    let letters = letters_of(d)
+    let names = [apart(plain(without_letter(name, letters))) for name in d.volumes if !plain(name).trim().is_empty()]
     if names.is_empty() { return "" }
     let more = if names.len() > 3 { " +${names.len() - 3}" } else { "" }
     "${std.text.join(names[0..std.num.min(names.len(), 3)].to_vec(), ", ")}$more"

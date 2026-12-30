@@ -4,6 +4,7 @@ priv const BOOT_TOPS: [str; 7] = ["bootmgr", "bootmgr.efi", "boot", "efi", "sour
 priv const NTFS_KIND: u8 = 0x07
 priv const NTFS_NAME: str = "Windows files"
 priv const NTFS_CLUSTER: u64 = 4096
+priv const CROWDED_FOLDER: str = "This Windows image has a folder with too many files for its long name. Download the ISO from Microsoft instead."
 priv const UNIX_START_DAYS: u64 = 134_774
 
 /// The NTFS partition with every file of the image, on a stick whose FAT32 partition holds only what starts a computer.
@@ -40,7 +41,7 @@ priv fn is_starter(path: str, is_folder: bool) -> bool {
     rest[0] == "boot" || rest[0] == "efi" || rest[0] == "bootmgr" || rest[0] == "bootmgr.efi"
 }
 
-priv fn plan_annex(move contents: Contents, first_sector: u64, capacity: u64, recipe: Recipe) -> Option<Annex> {
+priv fn plan_annex(move contents: Contents, first_sector: u64, capacity: u64, recipe: Recipe) -> Option<Annex> fails { Unusable } {
     let end = (capacity - TABLE_SECTORS * SECTOR) / MEBIBYTE * MEBIBYTE / SECTOR
     if end < first_sector + 16 * MEBIBYTE / SECTOR { return .None }
     let sectors = end - first_sector
@@ -49,7 +50,8 @@ priv fn plan_annex(move contents: Contents, first_sector: u64, capacity: u64, re
     let cluster = if recipe.cluster_bytes == 0 { NTFS_CLUSTER } else { recipe.cluster_bytes }
     while recipe.cluster_bytes == 0 && sectors * SECTOR / cluster > 0xffff_ffff { cluster *= 2 }
     let partition = ntfs.Partition { first_sector, sectors, cluster, label: recipe.long_label.clone(), serial, ticks: LABEL_DATE.ticks() }
-    let .Some(volume) = ntfs.Volume.plan(entries, partition) else { return .None }
+    let planned = ntfs.Volume.plan(entries, partition) catch { ntfs.Crowded {} => fail Unusable { message: CROWDED_FOLDER } }
+    let .Some(volume) = move planned else { return .None }
     .Some(Annex { contents: move contents, volume: move volume, first_sector, sectors })
 }
 

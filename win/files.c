@@ -6,7 +6,7 @@
 #define NAME_TRIES 16
 
 static uint32_t give_path(const wchar_t *path, uint8_t *into, size_t room, uint32_t *len) {
-    const wchar_t *plain = wcsncmp(path, L"\\\\?\\UNC\\", 8) != 0 && wcsncmp(path, L"\\\\?\\", 4) == 0 ? path + 4 : path;
+    const wchar_t *plain = wcsncmp(path, L"\\\\?\\", 4) == 0 && path[4] && path[5] == L':' ? path + 4 : path;
     int wrote = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, plain, -1, (char *)into, (int)room, NULL, NULL);
     if (!wrote) return GetLastError();
     *len = (uint32_t)wrote - 1;
