@@ -42,6 +42,7 @@ To check that a file was built from this repository: `gh attestation verify FILE
 
 ## Limits
 
+- Leave memory cards in their reader while BloodEtcher works. It checks for a swapped card before every write and stops, but some readers and Linux kernels before 5.15 do not report a swap.
 - No macOS, and no Linux or Windows on ARM.
 - On Linux, the window needs a working Vulkan driver. The terminal command does not.
 - On Windows, drives cannot be formatted as ext4 or ReFS.
