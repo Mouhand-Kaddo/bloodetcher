@@ -4,7 +4,10 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 release=$(CDPATH='' cd -- "$1" && pwd)
 system=$2
 shift 2
-[ -d /home/user ] && [ "$(id -un)" = user ] || { echo "run: only for a throwaway boat sandbox" >&2; exit 1; }
+if [ ! -d /home/user ] || [ "$(id -un)" != user ]; then
+  echo "run: only for a throwaway boat sandbox" >&2
+  exit 1
+fi
 
 name=test-$(echo "$system" | tr -c 'a-z0-9\n' '-')
 sudo -n apparmor_parser --remove /etc/apparmor.d/usr.bin.man 2>/dev/null || true
