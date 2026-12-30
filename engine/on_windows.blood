@@ -4,7 +4,7 @@ priv const CALLER_NAME: str = "BLOODETCHER_CALLER"
 priv const IN_USE: str = "Another program is using this drive. Close any files and windows using it and try again."
 
 priv const IMAGE_IN_USE: str = "Another program is changing this image. Wait until it is done, then try again."
-priv const NEEDS_RIGHTS: str = "Writing to a drive needs administrator rights. Try again and let Windows ask for them."
+priv const NEEDS_RIGHTS: str = "Using a whole drive needs administrator rights. Try again and let Windows ask for them."
 
 /// The hidden options with which this program answers for the tools that Linux has.
 pub const PROBE_OPTION: str = "--probe-file"

@@ -221,7 +221,7 @@ pub fn Dashboard.foot_line(board: Dashboard, columns: u64, tracks: [Track]) -> L
     if board.is_asking {
         let line = indented(columns)
         let is_untouched = tracks.all({ track => track.stage is .Unpacking })
-        let long = if is_untouched { "Stop? Nothing has been written yet." } else if board.task is .Save { "Stop? The new file will not be complete." } else { "Stop? Drives that are not finished cannot be used until you start again." }
+        let long = if is_untouched { "Stop? Nothing has been written yet." } else if board.task is .Save { "Stop? The new file will be removed." } else { "Stop? Drives that are not finished cannot be used until you start again." }
         let question = if columns >= 84 { long } else { "Stop now?" }
         line.add(question, Paint { ink: .Caution, is_bold: true })
         line.add(" [y/N]", STRONG)

@@ -264,7 +264,7 @@ priv fn next_try(task: etch.Task) -> str {
     match task {
         .Write => "Do not use the ones that did not finish; write them again."
         .Format => "Do not use the ones that did not finish; format them again."
-        .Save => "Delete the new file and save the drive again."
+        .Save => "Save the drive again."
     }
 }
 

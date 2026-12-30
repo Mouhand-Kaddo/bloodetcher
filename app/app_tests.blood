@@ -325,6 +325,75 @@ test "closing while writing asks first and waits for the writer to end" {
     assert s.quit
 }
 
+priv fn at_work(task: etch.Task, stages: [etch.Stage]) -> State {
+    let s = State { task, phase: .Writing, writer_spoke: true, writer_live: true }
+    for stage in stages { s.lanes.push(Lane { message: "", ..sample_lane(sample_drives()[0], stage, 5, 5) }) }
+    s
+}
+
+test "the question before closing says what stopping this very task means" {
+    let save = close_words(at_work(.Save, [.Writing]))
+    assert save.0 == "Stop saving and close?" && save.2 == "Keep saving" && save.1.contains("drive stays as it is")
+    for (task, act) in [(etch.Task.Write, "writing"), (.Format, "formatting")] {
+        let one = close_words(at_work(task, [.Writing]))
+        assert one.0 == "Stop $act and close?" && one.2 == "Keep $act" && one.1.contains("again before you use it")
+        let testing = close_words(at_work(task, [.Testing, .Testing, .Failed]))
+        assert testing.0 == "Stop testing and close?" && testing.2 == "Keep testing" && testing.1.contains("already erased")
+        let mixed = close_words(at_work(task, [.Testing, .Writing]))
+        assert mixed.0 == "Stop $act and close?"
+        assert close_words(State { writer_spoke: false, ..at_work(task, [.Waiting]) }).1 == nothing_done(task)
+    }
+}
+
+/// Every sentence the window builds from the task, in each way that work can go or end.
+priv fn said_in(task: etch.Task) -> Vec<str> {
+    let said: Vec<str> = []
+    let ends: [WriterEnd; 5] = [.Exited(126), .Exited(127), .Exited(1), .Killed, .NotStarted]
+    let courses: Vec<Vec<etch.Stage>> = [[.Waiting], [.Testing], [.Writing], [.Flushing], [.Verifying], [.Done], [.Failed], [.Cancelled], [.Done, .Failed]]
+    for stages in courses {
+        for has_spoken in [false, true] {
+            for is_stopping in [false, true] {
+                let s = State { writer_spoke: has_spoken, stopping: is_stopping, ..at_work(task, stages) }
+                said.push(sentence(s))
+                let asked = close_words(s)
+                said.append_move([asked.0, asked.1, asked.2])
+                for l in s.lanes { said.push(stage_text(s, l)) }
+                for end in ends {
+                    let over = s.clone()
+                    update(mut over, .WriterEnded(end))
+                    said.append_move([sentence(over), over.notice.clone()])
+                    for l in over.lanes { said.append_move([l.message.clone(), stage_text(over, l)]) }
+                }
+            }
+        }
+    }
+    let picks: Vec<Vec<etch.Target>> = [[], [target_of(sample_drives()[0])]]
+    for picked in picks {
+        said.push(sentence(State { task, picked: picked.clone(), drives: sample_drives(), place: "/tmp/a.img" }))
+    }
+    said
+}
+
+test "formatting and saving never speak of writing or of an image" {
+    for task in [etch.Task.Format, .Save] {
+        for text in said_in(task) {
+            let words = std.text.ascii_lower_str(text).replace("the writer", "")
+            for wrong in ["write", "writing", "written", "image", "delete"] { assert !words.contains(wrong) }
+            assert task is .Format || !(words.contains("erase") || words.contains("before you use"))
+        }
+    }
+}
+
+test "one drive is it, and more are them" {
+    assert sentence(at_work(.Format, [.Writing])).ends_with("Keep it plugged in.") && sentence(at_work(.Write, [.Writing, .Done])).ends_with("Keep them plugged in.")
+}
+
+test "a save that made no file does not name one" {
+    let stopped = scene("save-stopped") ?? State {}
+    assert sentence(stopped) == "Stopped. The drive was not saved."
+    assert !names_new_file(stopped) && names_new_file(scene("saved") ?? State {})
+}
+
 test "closing when idle just closes" {
     let s = ready()
     update(mut s, .WindowClosing)

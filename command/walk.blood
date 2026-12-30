@@ -54,9 +54,9 @@ priv fn choose_image(mut screen: Screen, watcher: std.sys.SignalWatcher, mut req
         let read = try read_image(panel.chosen)
         match read {
             .Ok(image) => {
-                if request.operand != panel.chosen {
-                    request.checksum = .None
+                if request.is_checksum_offered && request.operand != panel.chosen {
                     request.checksum_file = .None
+                    request.is_checksum_offered = false
                 }
                 request.operand = panel.chosen.clone()
                 return .Some(image)
@@ -76,6 +76,7 @@ priv fn offer_checksum(mut screen: Screen, watcher: std.sys.SignalWatcher, mut r
         let answer = run_panel(mut screen, watcher, mut panel, { mut _p, _ => () })?
         if !(answer is .Checksum) { return answer }
         request.checksum_file = .Some(path)
+        request.is_checksum_offered = true
     }
     compare(mut screen, watcher, request)?
     .Next
@@ -182,18 +183,26 @@ priv fn review(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: 
 priv fn ask_checksum(mut screen: Screen, watcher: std.sys.SignalWatcher, mut request: Request)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
 {
+    let had_one = request.checksum.is_some() || request.checksum_file.is_some()
     let panel = EntryPanel {
-        task: .Write, step: .Review, title: "Paste the checksum", hint: "SHA-256 or SHA-512"
-        help: "The page you downloaded the image from usually shows it. The image is compared before anything is erased."
+        task: .Write, step: .Review, title: "Paste the checksum", hint: "SHA-256 or SHA-512", typed: (request.checksum.clone()) ?? ""
+        help: if had_one { "Leave it empty to write without comparing." } else { "The page you downloaded the image from usually shows it. The image is compared before anything is erased." }
     }
     while run_panel(mut screen, watcher, mut panel, { mut _p, _ => () })? is .Next {
         let typed: str = panel.typed.trim().clone()
+        if typed.is_empty() && had_one {
+            request.checksum = .None
+            request.checksum_file = .None
+            request.is_checksum_offered = false
+            return
+        }
         if parse_checksum(typed).is_none() {
             panel.message = "This is not a SHA-256 or SHA-512 checksum. They have 64 or 128 characters, 0 to 9 and a to f."
             continue
         }
         request.checksum = .Some(typed)
         request.checksum_file = .None
+        request.is_checksum_offered = false
         compare(mut screen, watcher, request)?
         return
     }

@@ -210,7 +210,7 @@ pub fn next_try(task: etch.Task) -> str {
     match task {
         .Write => "Write it again before you use it."
         .Format => "Format it again before you use it."
-        .Save => "Delete the file and save the drive again."
+        .Save => "Save the drive again."
     }
 }
 
@@ -220,6 +220,31 @@ pub fn nothing_done(task: etch.Task) -> str {
         .Format => "Nothing was erased."
         .Save => "Nothing was saved."
     }
+}
+
+/// The question before the window closes on running work: its title, what stopping means, and the button that goes on.
+pub fn close_words(s: State) -> (str, str, str) {
+    let open = [l.stage for l in s.lanes if !is_final(l.stage)]
+    let is_testing = !open.is_empty() && open.all { stage => stage is .Testing }
+    let (doing, again) = match s.task {
+        .Write => ("writing", "write")
+        .Format => ("formatting", "format")
+        .Save => ("saving", "save")
+    }
+    let act = if is_testing { "testing" } else { doing }
+    let is_one = s.lanes.len() == 1
+    let what = if !s.writer_spoke {
+        nothing_done(s.task)
+    } else if s.task is .Save {
+        "The new file is not finished and will not be kept. The drive stays as it is."
+    } else if is_testing {
+        if is_one { "The test already erased the drive. You will have to $again it before you use it." } else { "The test already erased the drives. You will have to $again them before you use them." }
+    } else if is_one {
+        "The drive is not finished. You will have to $again it again before you use it."
+    } else {
+        "Drives that are not finished will have to be ${if s.task is .Format { "formatted" } else { "written" }} again before you use them."
+    }
+    ("Stop $act and close?", what, "Keep $act")
 }
 
 /// A file name to suggest for a copy of the drive called `name`.
@@ -283,9 +308,10 @@ pub fn sentence(s: State) -> str {
             if !s.writer_spoke {
                 return if s.is_practice() { "Starting." } else if std.os.target() is .Windows { "Waiting for your permission." } else { "Waiting for your password." }
             }
+            let them = if s.lanes.len() == 1 { "it" } else { "them" }
             match s.task {
-                .Write => "Writing to ${drives_count(s.lanes.len())}. Keep them plugged in."
-                .Format => "Formatting ${drives_count(s.lanes.len())}. Keep them plugged in."
+                .Write => "Writing to ${drives_count(s.lanes.len())}. Keep $them plugged in."
+                .Format => "Formatting ${drives_count(s.lanes.len())}. Keep $them plugged in."
                 .Save => "Saving the drive. Keep it plugged in."
             }
         }
@@ -308,6 +334,7 @@ priv fn finished_sentence(s: State) -> str {
     if s.writer_live { return if s.closing { "Finishing up. The window closes by itself." } else { "Finishing up. Do not unplug anything yet." } }
     let total = s.lanes.len()
     let done = s.count_lanes(.Done)
+    if s.outcome.cancelled && s.task is .Save && done == 0 { return "Stopped. The drive was not saved." }
     if s.outcome.cancelled { return "Stopped. $done of ${drives_count(total)} finished." }
     if done == total {
         let took = if s.outcome.seconds > 0 { " in ${duration_text(s.outcome.seconds)}" } else { "" }

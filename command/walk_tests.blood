@@ -169,6 +169,44 @@ test "a checksum is compared before anything is erased" {
     }
 }
 
+test "a checksum stays until it is cleared, whichever image is chosen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("kept")?
+        defer dir.close()?
+        let (first, second) = (dir.join("first.img")?, dir.join("second.img")?)
+        std.sys.write_text(first, "0123456789")?
+        std.sys.write_text(second, "9876543210")?
+        let to_review: Vec<str> = ["\r", "", "", " ", "\r", "", ""]
+        let to_images: Vec<str> = ["\u{1b}[D", "\u{1b}[D", "\u{15}", second.clone()]
+        let wrong: Vec<str> = [first.clone()]
+        wrong.append_cloned(to_review)
+        wrong.push("y")
+        let refused = walk(["write", "--checksum", zeros(64)], wrong)?
+        assert refused.exit == EXIT_UNSAFE && refused.diary.started.is_empty()
+        let right = walk(["write", "--checksum", DIGITS_SHA256], wrong)?
+        assert right.exit == EXIT_OK && std.json.decode<etch.Job>(right.diary.jobs[0])?.checksum == "sha256:$DIGITS_SHA256"
+        for (cleared, exit) in [([""].to_vec(), EXIT_UNSAFE), (["c", "\u{15}", "\r", "", ""].to_vec(), EXIT_OK)] {
+            let typed: Vec<str> = [first.clone()]
+            typed.append_cloned(to_review)
+            typed.append_cloned(["c", DIGITS_SHA256, "\r", "", "", "", ""])
+            typed.append_cloned(cleared)
+            typed.append_cloned(to_images)
+            typed.append_cloned(["\r", "", "\r", "", "", "y"])
+            let heard = walk(["write"], typed)?
+            assert heard.exit == exit && heard.diary.started.is_empty() == (exit != EXIT_OK)
+        }
+        std.sys.write_text(dir.join("first.img.sha256")?, "$DIGITS_SHA256  first.img\n")?
+        let offered: Vec<str> = [first.clone(), "\r", "", "", "", "y", "", "", "\u{1b}[D", "\u{15}", second.clone()]
+        offered.append_cloned(to_review)
+        offered.push("y")
+        assert walk(["write"], offered)?.exit == EXIT_OK
+    }
+}
+
+test "a stopped save does not send anyone to delete a file that is gone" {
+    assert next_try(.Save) == "Save the drive again."
+}
+
 test "a checksum file beside the image is offered but not trusted silently" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("beside")?

@@ -7,11 +7,11 @@ priv const LONE_PATIENCE_NS: u64 = 300 * NS_PER_SECOND
 priv const SHARED_PATIENCE_NS: u64 = 20 * NS_PER_SECOND
 priv const FILE_TYPE_MASK: u16 = 0xf000
 priv const BLOCK_DEVICE: u16 = 0x6000
-priv const UNREADABLE_JOB: str = "The request to write the drive did not arrive in one piece. Start again."
+priv const UNREADABLE_JOB: str = "The request did not arrive in one piece. Start again."
 priv const OTHER_DRIVE: str = "A different drive is connected now. Pick the drive again."
 priv const ASK_DISK_SEQUENCE: u64 = 0x8008_1280
 priv const NO_ROOT_PRACTICE: str = "Practice mode does not run as administrator. Start the app normally."
-priv const NOT_A_DRIVE: str = "This is not a drive that can be written. Pick the drive again."
+priv const NOT_A_DRIVE: str = "This is not a drive that can be used. Pick the drive again."
 
 /// The whole job was turned down before anything was written.
 @derive(Eq, Show)

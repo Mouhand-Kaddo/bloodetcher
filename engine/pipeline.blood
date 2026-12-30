@@ -2,7 +2,7 @@ namespace engine
 
 priv const RING_BUFFERS: u64 = 32
 priv const READERS: u64 = 4
-priv const NO_THREAD: str = "This computer is too busy to write to this drive. Close some programs and try again."
+priv const NO_THREAD: str = "This computer is too busy to work on this drive. Close some programs and try again."
 
 /// Buffers going round between the reader of an image and everyone who takes it.
 pub linear struct Ring {

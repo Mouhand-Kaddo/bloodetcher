@@ -72,7 +72,7 @@ priv fn image_side(s: State, f: Frame, mut v: ui.View<Msg>) {
                     .Save => place_choosing(s, inner, f.stacked, mut v)
                 }
                 .Finished => {
-                    if s.task is .Save { place_note(s, inner, mut v) }
+                    if names_new_file(s) { place_note(s, inner, mut v) }
                     digest_block(s, inner, mut v)
                 }
                 .Confirming | .Writing => if s.task is .Save { place_note(s, inner, mut v) }
@@ -190,6 +190,9 @@ priv fn place_choosing(s: State, inner: f32, is_explained_below: bool, mut v: ui
         lines_of(mut v, "problem", wrapped(mut v, s.place_error, BODY, inner, 5, .Middle), BODY, p.caution, 0.0)
     }
 }
+
+/// Whether the save made the file it was asked for.
+priv fn names_new_file(s: State) -> bool { s.task is .Save && s.count_lanes(.Done) > 0 }
 
 priv fn place_note(s: State, inner: f32, mut v: ui.View<Msg>) {
     let p = palette()
@@ -472,7 +475,11 @@ priv fn stage_text(s: State, l: Lane) -> str {
         .Writing if s.task is .Save => "Saving ${size_text(l.bytes)} of ${size_text(l.total)}"
         .Verifying if s.task is .Save => "Comparing ${size_text(l.bytes)} of ${size_text(l.total)}"
         .Writing => if l.total == 0 { "Writing, ${size_text(l.bytes)} so far" } else { "Writing ${size_text(l.bytes)} of ${size_text(l.total)}" }
-        .Flushing => "Finishing the write"
+        .Flushing => match s.task {
+            .Write => "Finishing the write"
+            .Format => "Finishing the format"
+            .Save => "Finishing the file"
+        }
         .Verifying => if l.total == 0 { "Verifying" } else { "Verifying ${size_text(l.bytes)} of ${size_text(l.total)}" }
         .Done if s.task is .Format => if s.eject && s.eject_note.is_empty() { "Formatted. You can unplug it." } else { "Formatted." }
         .Done if s.task is .Save => if s.eject && s.eject_note.is_empty() { "Saved. You can unplug it." } else { "Saved." }
@@ -700,13 +707,13 @@ priv fn close_card(s: State, f: Frame, mut v: ui.View<Msg>) {
     let card_w = std.num.min(460.0, f.w - 48.0)
     let style = card_style(mut v)
     v.col("closing", ui.Box { w: .Fixed { pt: card_w }, gap: 14.0, style }) { mut v =>
-        words(mut v, "title", "Stop writing and close?", TITLE, p.text)
-        let what = if s.lanes.len() == 1 { "The drive is not finished. You will have to write it again before you use it." } else { "Drives that are not finished will have to be written again before you use them." }
+        let (title, what, stay) = close_words(s)
+        words(mut v, "title", title, TITLE, p.text)
         let said = wrapped(mut v, what, BODY, card_w - 48.0, 3, .End)
         lines_of(mut v, "said", said, BODY, p.quiet, 0.0)
         v.row("buttons", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.space()
-            button(mut v, "stay", "Keep writing", ButtonSpec { h: 40.0 }, .KeepWriting)
+            button(mut v, "stay", stay, ButtonSpec { h: 40.0 }, .KeepWriting)
             button(mut v, "leave", "Stop and close", ButtonSpec { h: 40.0, push: .Action }, .StopAndClose)
         }
     }

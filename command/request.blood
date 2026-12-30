@@ -24,6 +24,8 @@ pub struct Request {
     plan: Option<str> = .None
     checksum: Option<str> = .None
     checksum_file: Option<str> = .None
+    /// The checksum file was found beside the image, so it says nothing about another image.
+    is_checksum_offered: bool = false
     all_checksums: bool = false
     wishes: Wishes = Wishes {}
     to: Vec<str>
