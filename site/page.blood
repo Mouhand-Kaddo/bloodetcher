@@ -1,6 +1,6 @@
 namespace site
 
-pub const ADDRESS: str = "https://mouhand-kaddo.github.io/bloodetcher/"
+pub const ADDRESS: str = "https://bloodetcher.bloodpkgs.org/"
 pub const SOURCE: str = "https://github.com/Mouhand-Kaddo/bloodetcher"
 /// Shows Google Search Console whose site this is. Without it, the owner loses access there.
 priv const GOOGLE_PROOF: str = "c-RjnxYIuvmdYFGw_eXNx-ZGgicoywBe0WRmz7epzqQ"

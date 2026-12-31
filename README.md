@@ -4,6 +4,8 @@
 
 Writes operating system images to USB sticks and SD cards on Linux and Windows, several at once, and compares every one with the image afterwards. It has a window and a terminal command.
 
+**[Website, with downloads and guides](https://bloodetcher.bloodpkgs.org/)**
+
 <img src="docs/writing.png" width="720" alt="BloodEtcher writing one image to several drives">
 
 **Writing erases the whole drive.** BloodEtcher will not let you pick system drives, and it asks before it writes. Still check the name and size of the drive yourself.
@@ -135,7 +137,7 @@ bloodetcher save stick.img --from /dev/sdX       # plans to copy a drive into a 
 | `command` | The terminal commands |
 | `win` | What only Windows can do: raw disks, locks, UAC, formatting as NTFS and UDF, and the file pickers |
 | `app` | The window |
-| `site` | The website: a program that writes its pages |
+| `site` | The [website](https://bloodetcher.bloodpkgs.org/): a program that writes its pages |
 
 ## Tests
 
