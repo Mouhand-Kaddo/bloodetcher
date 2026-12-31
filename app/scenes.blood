@@ -290,7 +290,7 @@ pub fn draw_to_file(move state: State, path: str, w: f32, h: f32) -> bool needs 
     let turns: u64 = 0
     while turns < 8 && r.next(
         mut s,
-        { _, mut sh => sh.window_with(ui.app.MAIN, "BloodEtcher", spec) },
+        { s, mut sh => sh.window_with(ui.app.MAIN, "BloodEtcher", in_theme(spec, s.theme)) },
         { _, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut _cmds => update(mut s, move msg) },
     ) {

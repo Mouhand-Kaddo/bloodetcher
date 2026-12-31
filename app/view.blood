@@ -13,7 +13,7 @@ priv fn frame_of(w: f32, h: f32) -> Frame {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let f = frame_of(v.width(), v.height())
     let root = v.style(ui.Style { bg: .Some(p.ground) })
     let asking = s.asking_to_close || s.phase == .Confirming
@@ -29,7 +29,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             }
             bottom_bar(s, f, mut v)
         }
-        if s.tip is .Some(tip) && !asking { tip_layer(mut v, tip, f.w, f.h) }
+        if s.tip is .Some(tip) && !asking { tip_layer(mut v, p, tip, f.w, f.h) }
         if s.is_hovering && !asking { drop_layer(s, f, mut v) }
         if asking {
             let veil = v.style(ui.Style { bg: .Some(p.veil), overlay: true, fade_enter: true })
@@ -43,7 +43,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
 priv fn both_sides(s: State, f: Frame, mut v: ui.View<Msg>) {
     let is_covered = f.stacked && !(s.side is .Drives) && s.phase == .Choosing
     if is_covered {
-        v.col("covered", ui.Box { style: v.style(ui.Style { bg: .Some(palette().panel) }) }) { mut v => brand_row(s, f, mut v) }
+        v.col("covered", ui.Box { style: v.style(ui.Style { bg: .Some(palette(s.theme).panel) }) }) { mut v => brand_row(s, f, mut v) }
     } else {
         image_side(s, f, mut v)
     }
@@ -51,7 +51,7 @@ priv fn both_sides(s: State, f: Frame, mut v: ui.View<Msg>) {
 }
 
 priv fn image_side(s: State, f: Frame, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let inner = f.left - f.pad * 2.0
     let side = v.style(ui.Style { bg: .Some(p.panel) })
     v.col("image", ui.Box { w: .Fixed { pt: f.left }, h: if f.stacked { .Fixed { pt: f.h * (if s.phase is .Choosing | .Confirming { if s.task is .Format { 0.3 } else if s.task is .Write && s.image.is_none() { 0.5 } else { 0.42 } } else { 0.34 }) } } else { .Fill }, style: side }) { mut v =>
@@ -59,8 +59,8 @@ priv fn image_side(s: State, f: Frame, mut v: ui.View<Msg>) {
         v.scroll("body", ui.Box { w: .Fill, h: .Fill, gap: if f.short { 8.0 } else { 14.0 }, pad: ui.Insets { left: f.pad, top: 6.0, right: f.pad, bottom: 12.0 } }) { mut v =>
             match s.task {
                 .Write => if s.image is .Some(img) { image_card(s, img, inner, mut v) } else { drop_area(s, f, inner, mut v) }
-                .Format => intro(mut v, "Format a drive", inner)
-                .Save => intro(mut v, "Save a drive to a file", inner)
+                .Format => intro(mut v, p, "Format a drive", inner)
+                .Save => intro(mut v, p, "Save a drive to a file", inner)
             }
             match s.phase {
                 .Choosing => match s.task {
@@ -83,13 +83,13 @@ priv fn image_side(s: State, f: Frame, mut v: ui.View<Msg>) {
 }
 
 priv fn brand_row(s: State, f: Frame, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let can_switch = s.phase is .Choosing | .Confirming
     v.row("brand", ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(f.pad, 0.0) }) { mut v =>
         words(mut v, "name", "BloodEtcher", STRONG, p.quiet)
         v.space()
         if f.stacked && can_switch { task_switch(s, 264.0, mut v) }
-        if s.is_practice() { practice_badge(mut v) }
+        if s.is_practice() { practice_badge(mut v, p) }
     }
     if !f.stacked && can_switch {
         v.row("tasks", ui.Box { pad: ui.Insets { left: f.pad, right: f.pad, bottom: 12.0 } }) { mut v => task_switch(s, f.left - f.pad * 2.0, mut v) }
@@ -98,15 +98,15 @@ priv fn brand_row(s: State, f: Frame, mut v: ui.View<Msg>) {
 
 /// Writing an image comes first; the two other tasks sit beside it.
 priv fn task_switch(s: State, wide: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let tasks: [etch.Task; 3] = [.Write, .Format, .Save]
-    let track = v.style(ui.Style { bg: .Some(p.ground), radius: RADIUS, pad: ui.Insets.all(3.0) })
+    let track = v.style(ui.Style { bg: .Some(p.track), radius: RADIUS, pad: ui.Insets.all(3.0) })
     v.row("switch", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 34.0 }, gap: 2.0, style: track }) { mut v =>
         for i in 0..tasks.len() {
             let on = tasks[i] == s.task
             let style = v.style(ui.Style {
-                focus_for: v.id_at("task", i), radius: 6.0, bg: .Some(if on { p.line } else { ui.Color.clear() })
-                hover_bg: .Some(if on { p.line } else { p.row_hover }), pressed_bg: .Some(p.line)
+                focus_for: v.id_at("task", i), radius: 6.0, border_w: if on { 1.0 } else { 0.0 }, border: .Some(p.raised_edge), bg: .Some(if on { p.raised } else { ui.Color.clear() })
+                hover_bg: .Some(if on { p.raised } else { p.row_hover }), pressed_bg: .Some(p.line)
             })
             v.row_at("task", i, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style }) { mut v =>
                 v.on_click(.PickTask(tasks[i]))
@@ -118,8 +118,7 @@ priv fn task_switch(s: State, wide: f32, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn intro(mut v: ui.View<Msg>, title: str, inner: f32) {
-    let p = palette()
+priv fn intro(mut v: ui.View<Msg>, p: Palette, title: str, inner: f32) {
     let title_lines = wrapped(mut v, title, TITLE, inner, 2, .End)
     lines_of(mut v, "title", title_lines, TITLE, p.text, 0.0)
 }
@@ -135,24 +134,24 @@ priv fn choices_foot(s: State, f: Frame, mut v: ui.View<Msg>) {
 }
 
 priv fn foot_controls(s: State, short: bool, mut v: ui.View<Msg>) {
+    let p = palette(s.theme)
     let w: ui.Sizing = if short { .Hug } else { .Fill }
     if !(s.task is .Format) {
         let label = if short { "Verify" } else if s.task is .Save { "Compare afterwards" } else { "Verify after writing" }
-        tick_row_in(mut v, "verify", label, s.verify, w, .ToggleVerify)
+        tick_row_in(mut v, p, "verify", label, s.verify, w, .ToggleVerify)
     }
-    tick_row_in(mut v, "eject", if short { "Eject" } else { "Eject when done" }, s.eject, w, .ToggleEject)
+    tick_row_in(mut v, p, "eject", if short { "Eject" } else { "Eject when done" }, s.eject, w, .ToggleEject)
     if !s.has_options() { return }
     let changed = s.wishes().changed().len()
     v.row("more", ui.Box { align: .Center }) { mut v =>
         if short { v.space() }
-        more_button(mut v, if changed > 0 { command.changed_text(changed) } else { "More options" }, changed > 0, s.side is .Options)
+        more_button(mut v, p, if changed > 0 { command.changed_text(changed) } else { "More options" }, changed > 0, s.side is .Options)
         if !short { v.space() }
-        if changed > 0 { button(mut v, "reset", "Reset", ButtonSpec { push: .Quiet, h: 30.0 }, .ResetOptions) }
+        if changed > 0 { button(mut v, p, "reset", "Reset", ButtonSpec { push: .Quiet, h: 30.0 }, .ResetOptions) }
     }
 }
 
-priv fn more_button(mut v: ui.View<Msg>, label: str, is_changed: bool, is_open: bool) {
-    let p = palette()
+priv fn more_button(mut v: ui.View<Msg>, p: Palette, label: str, is_changed: bool, is_open: bool) {
     let style = v.style(ui.Style { focus_for: v.scope_id().child("open"), radius: 6.0, bg: .Some(if is_open { p.row_hover } else { ui.Color.clear() }), hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.line), pad: ui.Insets.xy(6.0, 0.0) })
     v.row("open", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, align: .Center, gap: 8.0, style }) { mut v =>
         v.on_click(.Show(if is_open { .Drives } else { .Options }))
@@ -169,22 +168,22 @@ priv fn more_button(mut v: ui.View<Msg>, label: str, is_changed: bool, is_open: 
 
 /// Where the copy of a drive goes: a file that does not exist yet.
 priv fn place_choosing(s: State, inner: f32, is_explained_below: bool, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let path = s.wanted_place()
     if !s.has_picker {
-        line_field(mut v, "path", "Path of the new file", s.place_text, "Type a new path", !s.place_error.is_empty()) { move t => .PlaceTyped(move t) }
+        line_field(mut v, p, "path", "Path of the new file", s.place_text, "Type a new path", !s.place_error.is_empty()) { move t => .PlaceTyped(move t) }
     } else if !path.is_empty() {
-        card(mut v, "place") { mut v =>
+        card(mut v, p, "place") { mut v =>
             let room = inner - CARD_INSET * 2.0
             lines_of(mut v, "name", wrapped(mut v, plain(std.path.file_name_in(std.path.host_flavor(), path) ?? path), NAME, room, 3, .Middle), NAME, p.text, 0.0)
             let folder = fitted(mut v, folder_text(path, s.home), BODY, room, .Middle)
             words(mut v, "folder", folder, BODY, p.quiet)
             v.row("actions", ui.Box { pad: ui.Insets { top: 8.0 } }) { mut v =>
-                button(mut v, "browse", if s.picker_open { "Choosing…" } else { "Change" }, ButtonSpec { enabled: !s.picker_open, h: 32.0 }, .OpenPlacePicker)
+                button(mut v, p, "browse", if s.picker_open { "Choosing…" } else { "Change" }, ButtonSpec { enabled: !s.picker_open, h: 32.0 }, .OpenPlacePicker)
             }
         }
     } else if !s.place_error.is_empty() {
-        button(mut v, "browse", "Choose where", ButtonSpec { w: .Fill, enabled: !s.picker_open }, .OpenPlacePicker)
+        button(mut v, p, "browse", "Choose where", ButtonSpec { w: .Fill, enabled: !s.picker_open }, .OpenPlacePicker)
     }
     if !s.place_error.is_empty() && !is_explained_below {
         lines_of(mut v, "problem", wrapped(mut v, s.place_error, BODY, inner, 5, .Middle), BODY, p.caution, 0.0)
@@ -195,7 +194,7 @@ priv fn place_choosing(s: State, inner: f32, is_explained_below: bool, mut v: ui
 priv fn names_new_file(s: State) -> bool { s.task is .Save && s.count_lanes(.Done) > 0 }
 
 priv fn place_note(s: State, inner: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let path = wrapped(mut v, plain(s.wanted_place()), STRONG, inner, 5, .Middle)
     v.col("place", ui.Box { gap: 4.0 }) { mut v =>
         words(mut v, "label", "New file", BODY, p.quiet)
@@ -203,8 +202,7 @@ priv fn place_note(s: State, inner: f32, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn practice_badge(mut v: ui.View<Msg>) {
-    let p = palette()
+priv fn practice_badge(mut v: ui.View<Msg>, p: Palette) {
     let style = v.style(ui.Style { corners: .Capsule, bg: .Some(p.text), pad: ui.Insets.xy(10.0, 3.0) })
     v.row("practice", ui.Box { w: .Hug, align: .Center, style }) { mut v =>
         words(mut v, "word", "Practice", ui.Font.sized(12.0, ui.FACE_SEMIBOLD), p.ground)
@@ -213,8 +211,7 @@ priv fn practice_badge(mut v: ui.View<Msg>) {
 
 priv const CARD_INSET: f32 = 12.0
 
-priv fn card(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
-    let p = palette()
+priv fn card(mut v: ui.View<Msg>, p: Palette, key: str, body: |mut ui.View<Msg>| -> ()) {
     let style = v.style(ui.Style { bg: .Some(p.row), radius: 10.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(CARD_INSET) })
     v.col(key, ui.Box { gap: 3.0, style }) { mut v => body(mut v) }
 }
@@ -232,7 +229,7 @@ priv fn drop_mark(mut v: ui.View<Msg>, side: f32, ink: ui.Color) {
 
 /// The place to drop an image. All of it opens the file picker.
 priv fn drop_area(s: State, f: Frame, inner: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let is_reading = !s.reading.is_empty()
     let is_wrong = !is_reading && !s.image_error.is_empty()
     let can_open = s.has_picker && !s.picker_open && !is_reading && s.phase == .Choosing
@@ -251,7 +248,7 @@ priv fn drop_area(s: State, f: Frame, inner: f32, mut v: ui.View<Msg>) {
 }
 
 priv fn drop_words(s: State, title: str, is_low: bool, can_open: bool, inner: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let is_reading = !s.reading.is_empty()
     let is_wrong = !is_reading && !s.image_error.is_empty()
     if can_open { v.on_click(.OpenPicker) }
@@ -267,14 +264,14 @@ priv fn drop_words(s: State, title: str, is_low: bool, can_open: bool, inner: f3
         }
     }
     if s.has_picker && !is_reading {
-        let face = v.style(ui.Style { bg: .Some(p.row), radius: RADIUS, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.xy(14.0, 0.0) })
+        let face = v.style(ui.Style { bg: .Some(p.row), radius: RADIUS, border_w: 1.0, border: .Some(p.edge), pad: ui.Insets.xy(14.0, 0.0) })
         v.row("choose", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: face }) { mut v => words(mut v, "label", if s.picker_open { "Choosing…" } else { "Choose file" }, CHIP, p.text) }
     }
 }
 
 /// The whole window while a file is held over it.
 priv fn drop_layer(s: State, f: Frame, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let layer = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(p.ground.with_alpha(0.9)), pad: ui.Insets.all(16.0) })
     let target = v.style(ui.Style { radius: 16.0, border_w: 2.0, border: .Some(p.text), bg: .Some(p.panel) })
     v.col("drop-layer", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.h }, style: layer }) { mut v =>
@@ -288,7 +285,7 @@ priv fn drop_layer(s: State, f: Frame, mut v: ui.View<Msg>) {
 
 priv fn recent_list(s: State, f: Frame, inner: f32, mut v: ui.View<Msg>) {
     if s.recent.is_empty() { return }
-    let p = palette()
+    let p = palette(s.theme)
     let most: u64 = if f.short { 2 } else { 3 }
     v.col("recent", ui.Box { gap: 2.0 }) { mut v =>
         if !f.stacked {
@@ -310,17 +307,17 @@ priv fn recent_list(s: State, f: Frame, inner: f32, mut v: ui.View<Msg>) {
 
 /// The chosen image: its name, its size and what it makes.
 priv fn image_card(s: State, img: etch.Image, inner: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let room = inner - CARD_INSET * 2.0
     let (makes, is_doubtful) = makes_text(img, s.subject(), s.wishes())
-    card(mut v, "chosen") { mut v =>
+    card(mut v, p, "chosen") { mut v =>
         lines_of(mut v, "name", wrapped(mut v, plain(img.name), NAME, room, 3, .Middle), NAME, p.text, 0.0)
         lines_of(mut v, "size", wrapped(mut v, image_size_text(img), BODY, room, 2, .End), BODY, p.quiet, 0.0)
         lines_of(mut v, "makes", wrapped(mut v, makes, BODY, room, 4, .End), BODY, if is_doubtful { p.caution } else { p.quiet }, 0.0)
         if s.phase == .Choosing {
             v.row("actions", ui.Box { gap: 4.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
-                if s.has_picker { button(mut v, "browse", if s.picker_open { "Choosing…" } else { "Change" }, ButtonSpec { enabled: !s.picker_open, h: 32.0 }, .OpenPicker) }
-                button(mut v, "checksums", "Checksums", ButtonSpec { push: .Quiet, h: 32.0 }, .Show(.Checksums))
+                if s.has_picker { button(mut v, p, "browse", if s.picker_open { "Choosing…" } else { "Change" }, ButtonSpec { enabled: !s.picker_open, h: 32.0 }, .OpenPicker) }
+                button(mut v, p, "checksums", "Checksums", ButtonSpec { push: .Quiet, h: 32.0 }, .Show(.Checksums))
             }
         }
     }
@@ -328,12 +325,12 @@ priv fn image_card(s: State, img: etch.Image, inner: f32, mut v: ui.View<Msg>) {
 
 /// The way to an image when this computer has no file picker.
 priv fn path_line(s: State, inner: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     v.col("typed", ui.Box { gap: 6.0 }) { mut v =>
         v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            line_field(mut v, "path", "Path of the image", s.path_text, "Or type its path", false) { move t => .PathTyped(move t) }
+            line_field(mut v, p, "path", "Path of the image", s.path_text, "Or type its path", false) { move t => .PathTyped(move t) }
             v.on_key(ui.KeyIn.Enter, ui.Mods {}, .PathEntered)
-            button(mut v, "use", "Use", ButtonSpec { h: 32.0 }, .PathEntered)
+            button(mut v, p, "use", "Use", ButtonSpec { h: 32.0 }, .PathEntered)
         }
         if needs_order(s.path_text) { lines_of(mut v, "shown", wrapped(mut v, plain(s.path_text), BODY, inner, 2, .Middle), BODY, p.quiet, 0.0) }
     }
@@ -341,17 +338,17 @@ priv fn path_line(s: State, inner: f32, mut v: ui.View<Msg>) {
 
 priv fn digest_block(s: State, inner: f32, mut v: ui.View<Msg>) {
     if s.outcome.digest.is_empty() { return }
-    let p = palette()
+    let p = palette(s.theme)
     v.col("digest", ui.Box { gap: 8.0 }) { mut v =>
         words(mut v, "label", "BLAKE3 digest", BODY, p.quiet)
         let code_lines = wrapped(mut v, s.outcome.digest, CODE, inner, 4, .Middle)
         lines_of(mut v, "code", code_lines, CODE, p.text, 0.0)
-        button(mut v, "copy", if s.copied { "Copied" } else { "Copy digest" }, ButtonSpec {}, .CopyDigest)
+        button(mut v, p, "copy", if s.copied { "Copied" } else { "Copy digest" }, ButtonSpec {}, .CopyDigest)
     }
 }
 
 priv fn drives_side(s: State, f: Frame, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let row_w = f.right - f.pad * 2.0
     if s.phase == .Choosing && !(s.side is .Drives) {
         v.col("side", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -378,6 +375,7 @@ priv fn drives_side(s: State, f: Frame, mut v: ui.View<Msg>) {
 }
 
 priv fn drive_list(s: State, row_w: f32, mut v: ui.View<Msg>) {
+    let p = palette(s.theme)
     let shown: u64 = 0
     let tucked = [d.clone() for d in s.drives if is_tucked_away(d)]
     for i in 0..s.drives.len() {
@@ -388,14 +386,14 @@ priv fn drive_list(s: State, row_w: f32, mut v: ui.View<Msg>) {
     }
     if shown == 0 { no_drives(s, row_w, mut v) }
     if tucked.is_empty() { return }
-    button(mut v, "system", tucked_label(tucked, s.show_system), ButtonSpec { push: .Quiet }, .ToggleSystemDrives)
+    button(mut v, p, "system", tucked_label(tucked, s.show_system), ButtonSpec { push: .Quiet }, .ToggleSystemDrives)
     for i in 0..s.drives.len() {
         if is_tucked_away(s.drives[i]) && (s.show_system || s.is_picked(target_of(s.drives[i]))) { drive_row(s, s.drives[i], i, row_w, mut v) }
     }
 }
 
 priv fn no_drives(s: State, row_w: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let title = if !s.drives_listed { "Looking for drives" } else if s.drives_error.is_empty() { if s.task is .Write { "No drives to write to" } else { "No drives here" } } else { "Drives could not be listed" }
     let said = if !s.drives_listed {
         ""
@@ -434,7 +432,7 @@ priv fn about_drive(s: State, d: etch.Drive, width: f32, mut v: ui.View<Msg>) ->
 priv const LEAST_FOR_CONTENTS: f32 = 48.0
 
 priv fn drive_row(s: State, d: etch.Drive, ix: u64, row_w: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let target = target_of(d)
     let on = s.is_picked(target)
     let blocked = s.blocker(d)
@@ -453,7 +451,7 @@ priv fn drive_row(s: State, d: etch.Drive, ix: u64, row_w: f32, mut v: ui.View<M
             v.on_click(.ToggleDrive(target.clone()))
             v.describe_label("${drive_name(d)}, ${size_text(d.size)}, ${place_text(d)}${holds_text(contents_text(d))}")
             v.describe_switch(on)
-            tick_box(mut v, "box", on)
+            tick_box(mut v, p, "box", on)
         } else {
             v.spacer("box", .Fixed { pt: 18.0 }, .Fixed { pt: 18.0 })
         }
@@ -499,8 +497,7 @@ priv fn pace_text(l: Lane) -> str {
     if left.is_empty() { speed_text(l.bytes_per_second) } else { "${speed_text(l.bytes_per_second)}, $left" }
 }
 
-priv fn vein(mut v: ui.View<Msg>, key: str, portion: f32, row_w: f32, ink: ui.Color, edge: bool) {
-    let p = palette()
+priv fn vein(mut v: ui.View<Msg>, p: Palette, key: str, portion: f32, row_w: f32, ink: ui.Color, edge: bool) {
     let wide = v.spring(key, portion, motion.REFLOW) * row_w
     if wide < 1.0 { return }
     let style = v.style(ui.Style { bg: .Some(ink) })
@@ -513,7 +510,7 @@ priv fn vein(mut v: ui.View<Msg>, key: str, portion: f32, row_w: f32, ink: ui.Co
 }
 
 priv fn lane_row(s: State, l: Lane, ix: u64, row_w: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let bad = l.stage is .Failed | .Cancelled
     let moving = l.stage is .Unpacking | .Testing | .Writing | .Verifying | .Flushing
     let words_w = row_w - (if moving { 252.0 } else { 96.0 })
@@ -526,15 +523,15 @@ priv fn lane_row(s: State, l: Lane, ix: u64, row_w: f32, mut v: ui.View<Msg>) {
     v.stack_at("lane", ix, ui.Box { h: .Fixed { pt: tall }, style }) { mut v =>
         v.describe_label("${l.name}, ${stage_text(s, l)}")
         match l.stage {
-            .Writing | .Flushing => vein(mut v, "written", l.written_share, row_w, p.vein, l.stage == .Writing)
-            .Unpacking => vein(mut v, "unpacked", share(l.bytes, l.total), row_w, p.vein, true)
+            .Writing | .Flushing => vein(mut v, p, "written", l.written_share, row_w, p.vein, l.stage == .Writing)
+            .Unpacking => vein(mut v, p, "unpacked", share(l.bytes, l.total), row_w, p.vein, true)
             .Verifying => {
-                vein(mut v, "written", 1.0, row_w, p.vein, false)
-                vein(mut v, "verified", share(l.bytes, l.total), row_w, p.proof, true)
+                vein(mut v, p, "written", 1.0, row_w, p.vein, false)
+                vein(mut v, p, "verified", share(l.bytes, l.total), row_w, p.proof, true)
             }
-            .Done => vein(mut v, "written", 1.0, row_w, p.settled, false)
-            .Failed | .Cancelled => vein(mut v, "written", l.written_share, row_w, p.settled, false)
-            .Testing => vein(mut v, "tested", share(l.bytes, l.total), row_w, p.settled, true)
+            .Done => vein(mut v, p, "written", 1.0, row_w, p.settled, false)
+            .Failed | .Cancelled => vein(mut v, p, "written", l.written_share, row_w, p.settled, false)
+            .Testing => vein(mut v, p, "tested", share(l.bytes, l.total), row_w, p.settled, true)
             .Waiting => {}
         }
         v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
@@ -544,13 +541,12 @@ priv fn lane_row(s: State, l: Lane, ix: u64, row_w: f32, mut v: ui.View<Msg>) {
             }
             if l.stage == .Done { tick_mark(mut v, "done", 30.0, p.text) }
             if bad { cross_mark(mut v, "bad", 30.0, p.caution) }
-            if moving { lane_figures(l, mut v) }
+            if moving { lane_figures(l, p, mut v) }
         }
     }
 }
 
-priv fn lane_figures(l: Lane, mut v: ui.View<Msg>) {
-    let p = palette()
+priv fn lane_figures(l: Lane, p: Palette, mut v: ui.View<Msg>) {
     v.col("figures", ui.Box { w: .Fixed { pt: 200.0 }, gap: 0.0 }) { mut v =>
         v.row("top", ui.Box { justify: .End }) { mut v =>
             let figure = if l.stage == .Flushing { "" } else if l.total == 0 { "" } else { "${percent(l.bytes, l.total)}%" }
@@ -563,7 +559,7 @@ priv fn lane_figures(l: Lane, mut v: ui.View<Msg>) {
 }
 
 priv fn bottom_bar(s: State, f: Frame, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let style = v.style(ui.Style { bg: .Some(p.panel) })
     let edge = v.style(ui.Style { bg: .Some(p.line) })
     v.rect("edge", ui.Box { h: .Fixed { pt: 1.0 }, style: edge })
@@ -582,14 +578,14 @@ priv fn bottom_bar(s: State, f: Frame, mut v: ui.View<Msg>) {
         }
         match s.phase {
             .Choosing | .Confirming => {
-                if is_held_back { button(mut v, "clear", "Clear checksum", ButtonSpec { h: 42.0, w: .Fixed { pt: CLEAR_W } }, .ClearChecksum) }
+                if is_held_back { button(mut v, p, "clear", "Clear checksum", ButtonSpec { h: 42.0, w: .Fixed { pt: CLEAR_W } }, .ClearChecksum) }
                 next_step(s, if is_held_back && f.stacked { SHORT_WRITE_W } else { WRITE_W }, mut v)
             }
-            .Writing => button(mut v, "stop", if s.stopping { "Stopping" } else { "Stop" }, ButtonSpec { h: 42.0, w: .Fixed { pt: 120.0 }, enabled: !s.stopping }, .StopWriting)
-            .Finished if !(s.task is .Write) => button(mut v, "again", "Done", ButtonSpec { h: 42.0, w: .Fixed { pt: 130.0 }, push: .Calm, enabled: !s.writer_live }, .WriteAgain)
+            .Writing => button(mut v, p, "stop", if s.stopping { "Stopping" } else { "Stop" }, ButtonSpec { h: 42.0, w: .Fixed { pt: 120.0 }, enabled: !s.stopping }, .StopWriting)
+            .Finished if !(s.task is .Write) => button(mut v, p, "again", "Done", ButtonSpec { h: 42.0, w: .Fixed { pt: 130.0 }, push: .Calm, enabled: !s.writer_live }, .WriteAgain)
             .Finished => {
-                button(mut v, "new", "New image", ButtonSpec { h: 42.0, w: .Fixed { pt: 116.0 }, enabled: !s.writer_live }, .NewImage)
-                button(mut v, "again", "Write again", ButtonSpec { h: 42.0, w: .Fixed { pt: 130.0 }, push: .Action, enabled: !s.writer_live }, .WriteAgain)
+                button(mut v, p, "new", "New image", ButtonSpec { h: 42.0, w: .Fixed { pt: 116.0 }, enabled: !s.writer_live }, .NewImage)
+                button(mut v, p, "again", "Write again", ButtonSpec { h: 42.0, w: .Fixed { pt: 130.0 }, push: .Action, enabled: !s.writer_live }, .WriteAgain)
             }
         }
     }
@@ -600,20 +596,20 @@ priv const SHORT_WRITE_W: f32 = 84.0
 priv const CLEAR_W: f32 = 126.0
 
 priv fn next_step(s: State, width: f32, mut v: ui.View<Msg>) {
+    let p = palette(s.theme)
     let wide = ButtonSpec { push: .Action, h: 42.0, w: .Fixed { pt: width } }
     let label = match s.task {
         .Write => if s.picked.len() > 1 && width > SHORT_WRITE_W { "Write ${s.picked.len()} drives" } else { "Write" }
         .Format => if s.picked.len() > 1 { "Format ${s.picked.len()} drives" } else { "Format" }
         .Save => "Save"
     }
-    button(mut v, "write", label, ButtonSpec { enabled: s.can_ask(), push: if s.task is .Save { .Calm } else { .Action }, ..wide }, .AskToWrite)
+    button(mut v, p, "write", label, ButtonSpec { enabled: s.can_ask(), push: if s.task is .Save { .Calm } else { .Action }, ..wide }, .AskToWrite)
 }
 
-priv fn card_style(mut v: ui.View<Msg>) -> ui.StyleId {
-    let p = palette()
+priv fn card_style(mut v: ui.View<Msg>, p: Palette) -> ui.StyleId {
     v.style(ui.Style {
         bg: .Some(p.panel), radius: 14.0, border_w: 1.0, border: .Some(p.line), pad: ui.Insets.all(24.0)
-        shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: 0.5
+        shadow_blur: 40.0, shadow_dy: 12.0, shadow_alpha: p.shadow
     })
 }
 
@@ -621,7 +617,7 @@ priv const DRIVE_LINE_H: f32 = 48.0
 priv const TYPED_NAME_H: f32 = 72.0
 
 priv fn confirm_card(s: State, f: Frame, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let chosen = s.picked_drives()
     let strict = s.needs_check()
     let card_w = std.num.min(520.0, f.w - 48.0)
@@ -632,7 +628,7 @@ priv fn confirm_card(s: State, f: Frame, mut v: ui.View<Msg>) {
     let changes = changed_lines(s, inner, mut v)
     if !changes.is_empty() { wanted += 18.0 }
     for lines in changes { wanted += lines.len().to_f32() * line_height(BODY) + 4.0 }
-    let style = card_style(mut v)
+    let style = card_style(mut v, p)
     v.col("confirm", ui.Box { w: .Fixed { pt: card_w }, gap: 14.0, style }) { mut v =>
         words(mut v, "title", if chosen.len() == 1 { "Erase this drive?" } else { "Erase these ${chosen.len()} drives?" }, TITLE, p.text)
         let said = wrapped(mut v, "Everything on ${if chosen.len() == 1 { "it" } else { "them" }} will be lost.", BODY, inner, 2, .End)
@@ -642,21 +638,20 @@ priv fn confirm_card(s: State, f: Frame, mut v: ui.View<Msg>) {
                 confirm_line(s, chosen[i], i, inner, mut v)
                 if !chosen[i].removable { name_field(s, chosen[i], i, inner, mut v) }
             }
-            if !changes.is_empty() { changes_block(changes, mut v) }
+            if !changes.is_empty() { changes_block(changes, p, mut v) }
         }
         if strict {
-            tick_row(mut v, "checked", if chosen.len() == 1 { "I checked that this is the right drive" } else { "I checked that these are the right drives" }, s.checked, .ToggleChecked)
+            tick_row(mut v, p, "checked", if chosen.len() == 1 { "I checked that this is the right drive" } else { "I checked that these are the right drives" }, s.checked, .ToggleChecked)
         }
         v.row("buttons", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.space()
-            button(mut v, "back", "Go back", ButtonSpec { h: 40.0 }, .GoBack)
-            button(mut v, "erase", if s.task is .Format { "Erase and format" } else { "Erase and write" }, ButtonSpec { h: 40.0, push: .Action, enabled: s.can_confirm() }, .ConfirmWrite)
+            button(mut v, p, "back", "Go back", ButtonSpec { h: 40.0 }, .GoBack)
+            button(mut v, p, "erase", if s.task is .Format { "Erase and format" } else { "Erase and write" }, ButtonSpec { h: 40.0, push: .Action, enabled: s.can_confirm() }, .ConfirmWrite)
         }
     }
 }
 
-priv fn changes_block(changes: Vec<Vec<str>>, mut v: ui.View<Msg>) {
-    let p = palette()
+priv fn changes_block(changes: Vec<Vec<str>>, p: Palette, mut v: ui.View<Msg>) {
     v.col("changes", ui.Box { gap: 4.0, pad: ui.Insets { top: 12.0 } }) { mut v =>
         for i in 0..changes.len() {
             v.row_at("change", i, ui.Box { gap: 10.0, align: .Start }) { mut v =>
@@ -669,7 +664,7 @@ priv fn changes_block(changes: Vec<Vec<str>>, mut v: ui.View<Msg>) {
 }
 
 priv fn confirm_line(s: State, d: etch.Drive, ix: u64, inner: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let odd = s.concerns(d)
     let name = fitted(mut v, drive_name(d), NAME, inner - 110.0, .Middle)
     let line = about_drive(s, d, inner - 110.0, mut v)
@@ -684,7 +679,7 @@ priv fn confirm_line(s: State, d: etch.Drive, ix: u64, inner: f32, mut v: ui.Vie
 
 /// A built-in drive is erased only after its name is typed here.
 priv fn name_field(s: State, d: etch.Drive, ix: u64, inner: f32, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let target = target_of(d)
     let asked = s.words_to_type(d)
     let typed = s.typed_for(target)
@@ -695,7 +690,7 @@ priv fn name_field(s: State, d: etch.Drive, ix: u64, inner: f32, mut v: ui.View<
         v.row("ring", ui.Box { pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
             let style = v.style(ui.Style {
                 focus_for: v.scope_id().child("typed"), font: font_for(typed, BODY), bg: .Some(p.ground), radius: RADIUS
-                border_w: 1.0, border: .Some(if right { p.text } else { p.line }), pad: ui.Insets.xy(10.0, 0.0)
+                border_w: 1.0, border: .Some(if right { p.text } else { p.edge }), pad: ui.Insets.xy(10.0, 0.0)
             })
             v.field("typed", "Drive name", typed, ui.FieldSpec { style, h: .Fixed { pt: 34.0 } }) { move t => .NameTyped { target: target.clone(), text: move t } }
         }
@@ -703,9 +698,9 @@ priv fn name_field(s: State, d: etch.Drive, ix: u64, inner: f32, mut v: ui.View<
 }
 
 priv fn close_card(s: State, f: Frame, mut v: ui.View<Msg>) {
-    let p = palette()
+    let p = palette(s.theme)
     let card_w = std.num.min(460.0, f.w - 48.0)
-    let style = card_style(mut v)
+    let style = card_style(mut v, p)
     v.col("closing", ui.Box { w: .Fixed { pt: card_w }, gap: 14.0, style }) { mut v =>
         let (title, what, stay) = close_words(s)
         words(mut v, "title", title, TITLE, p.text)
@@ -713,8 +708,8 @@ priv fn close_card(s: State, f: Frame, mut v: ui.View<Msg>) {
         lines_of(mut v, "said", said, BODY, p.quiet, 0.0)
         v.row("buttons", ui.Box { gap: 10.0, align: .Center }) { mut v =>
             v.space()
-            button(mut v, "stay", stay, ButtonSpec { h: 40.0 }, .KeepWriting)
-            button(mut v, "leave", "Stop and close", ButtonSpec { h: 40.0, push: .Action }, .StopAndClose)
+            button(mut v, p, "stay", stay, ButtonSpec { h: 40.0 }, .KeepWriting)
+            button(mut v, p, "leave", "Stop and close", ButtonSpec { h: 40.0, push: .Action }, .StopAndClose)
         }
     }
 }

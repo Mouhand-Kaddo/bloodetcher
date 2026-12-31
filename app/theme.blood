@@ -1,0 +1,58 @@
+/// Whether the window is dark or light, as the computer is set.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Theme { Dark, Light }
+
+/// `spec` with the parts that the toolkit draws itself, such as the caret, in `theme`.
+pub fn in_theme(spec: ui.app.WindowSpec, theme: Theme) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { theme: if theme is .Light { .Light } else { .Dark }, ..spec }
+}
+
+/// What the desktop's portal said about its colour scheme, in the words of `busctl`, such as `v v u 2`. `.None` when that is no answer.
+/// GNOME has a switch for dark only, and says "no preference" when it is off.
+pub fn theme_from_portal(said: str, desktop: str) -> Option<Theme> {
+    let words = [word.clone() for word in said.split_whitespace() if word != "v"]
+    if words.len() != 2 || words[0] != "u" { return .None }
+    match words[1] {
+        "1" => .Some(.Dark)
+        "2" => .Some(.Light)
+        "0" if desktop.split(":").contains("GNOME") => .Some(.Light)
+        _ => .None
+    }
+}
+
+/// What the Windows setting "Choose your app mode" holds: 1 for light and 0 for dark.
+pub fn theme_from_registry(apps_use_light: Option<u32>) -> Option<Theme> {
+    match apps_use_light {
+        .Some(0) => .Some(.Dark)
+        .Some(1) => .Some(.Light)
+        _ => .None
+    }
+}
+
+/// The name of the desktop this program runs on, or empty.
+pub fn desktop_name() -> str needs { std.sys.Env } {
+    if std.os.env_bytes("XDG_CURRENT_DESKTOP") is .Some(name) { std.text.from_utf8_lossy(name) } else { "" }
+}
+
+/// The theme the computer is set to, or `.None` when it does not say. `may_start` lets a portal that is not running be started for the answer.
+pub fn read_theme(desktop: str, may_start: bool) -> Option<Theme> needs { std.sys.Process, win.Win32 } {
+    if std.os.target() is .Windows { return theme_from_registry(win.apps_use_light()) }
+    let said = answer_of("busctl", [
+        "--user", "--timeout=1", "--auto-start=${if may_start { "yes" } else { "no" }}", "call", "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+        "org.freedesktop.portal.Settings", "Read", "ss", "org.freedesktop.appearance", "color-scheme"
+    ])
+    theme_from_portal(said, desktop)
+}
+
+/// Reads the theme every two seconds and reports each change from `shown`, until `ticks` closes. While there is no answer, the last theme stays.
+pub fn watch_theme(shown: Theme, desktop: str, ticks: std.sync.Channel<bool>, news: std.sync.Channel<Msg>) needs { std.sys.Process, win.Win32 } {
+    let last = shown
+    while !(ticks.recv_timeout(REFRESH_NS) is .Err(.Closed)) {
+        if read_theme(desktop, false) is .Some(theme) && theme != last {
+            last = theme
+            tell(news, .ThemeChanged(theme))
+        }
+    }
+}

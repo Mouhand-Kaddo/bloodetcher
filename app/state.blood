@@ -50,6 +50,7 @@ pub enum Msg {
     ImageUnreadable { path: str, message: str }
     DrivesListed(Vec<etch.Drive>)
     DrivesUnavailable(str)
+    ThemeChanged(Theme)
     ToggleDrive(etch.Target)
     ToggleSystemDrives
     ToggleVerify
@@ -136,6 +137,7 @@ pub struct Tip { pub key: str, pub text: str, pub id: ui.Id = ui.Id.none(), pub 
 
 @derive(Eq, Show)
 pub struct State {
+    pub theme: Theme = .Dark
     pub practice_dir: str = ""
     pub task: etch.Task = .Write
     pub side: Side = .Drives
@@ -796,6 +798,7 @@ pub fn update(mut s: State, move msg: Msg) {
             s.drives = []
             if s.phase is .Choosing | .Confirming { drop_unusable_picks(mut s) }
         }
+        .ThemeChanged(theme) => s.theme = theme
         .ToggleDrive(t) => toggle_drive(mut s, t)
         .ToggleSystemDrives => s.show_system = !s.show_system
         .ToggleVerify => if s.phase == .Choosing { s.verify = !s.verify }

@@ -442,7 +442,7 @@ test "the command line is read strictly" {
     assert parse_args(["--bogus"]) is .Wrong(_)
     assert parse_args(["--practice"]) is .Wrong(_)
     assert parse_args(["a", "b"]) is .Wrong(_)
-    assert parse_args(["--headless-render", "writing", "o.png", "720x480"]) == Ask.Render { scene: "writing", out: "o.png", w: 720, h: 480 }
+    assert parse_args(["--headless-render", "writing", "o.png", "720x480"]) == Ask.Render { scene: "writing", out: "o.png", w: 720, h: 480, theme: .Dark }
     assert parse_args(["--headless-render", "nope", "o.png"]) is .Wrong(_)
 }
 
