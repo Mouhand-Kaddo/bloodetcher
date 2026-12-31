@@ -39,10 +39,10 @@ overrides:
       - mesa-vulkan-drivers
       - fonts-dejavu-core
       - zenity | kdialog
-      - xz-utils
       - e2fsprogs
     suggests:
       - ntfs-3g
+      - xz-utils
   rpm:
     depends:
       - libc.so.6(GLIBC_2.35)(64bit)
@@ -66,8 +66,9 @@ overrides:
       - dejavu-sans-fonts
       - dejavu-fonts
       - zenity
-      - xz
       - e2fsprogs
+    suggests:
+      - xz
 rpm:
   group: Applications/System
   compression: zstd
