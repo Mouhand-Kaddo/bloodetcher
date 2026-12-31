@@ -90,6 +90,7 @@ tools/practice.ps1    # files in practice/ stand in for drives
 tools/check.ps1       # lints, rules and tests, in a normal terminal
 tools/test-disks.ps1  # the real writer on virtual disks, in an administrator terminal
 tools/test-install-stick.ps1 ISO  # a real Windows ISO on a virtual disk, compared file by file; -Options and -Packed test more
+tools/test-run-from-stick.ps1 ISO  # the same for a stick that Windows runs from; -Apply also unpacks Windows onto it
 ```
 
 `bloodetcher.exe` opens the window. `bloodetcher.com` is the same program for terminals, and typing `bloodetcher` finds it. Drives are named `\\.\PhysicalDrive2` or by letter, such as `E:`. Everything works as on Linux, except that ext4 and ReFS are not offered when formatting; FAT32 and exFAT are made by BloodEtcher, NTFS and UDF by Windows itself.

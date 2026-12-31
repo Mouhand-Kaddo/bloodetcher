@@ -14,7 +14,7 @@ $runs = foreach ($name in $Package) {
     Start-ThreadJob -ThrottleLimit 8 -Name $name -ArgumentList $name, $root {
         param($name, $root)
         Set-Location $root
-        $said = @(& blood --db "$env:LOCALAPPDATA\bloodetcher-db\$name" test "$name/" 2>&1 | ForEach-Object { "$_" })
+        $said = @(& blood --db "$env:LOCALAPPDATA\bloodetcher-db\$(Split-Path $root -Leaf)\$name" test "$name/" 2>&1 | ForEach-Object { "$_" })
         [pscustomobject]@{ Name = $name; Status = $LASTEXITCODE; Said = $said }
     }
 }
