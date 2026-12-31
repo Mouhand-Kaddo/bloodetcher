@@ -31,6 +31,24 @@ pub fn check(answers: etch.SetupAnswers) fails { Refused } {
 
 priv fn is_listed(known: [str], name: str) -> bool { known.any { one => one == name } }
 
+/// The answer file for a Windows that is unpacked already. It always answers something harmless in both steps that are
+/// left, because Windows looks for answers on other drives in every step that its own file is silent about.
+pub fn own_answer_file(answers: etch.SetupAnswers) -> str fails { Refused } {
+    check(answers)?
+    let commands: Vec<str> = ["cmd.exe /c exit 0"]
+    commands.append_move(commands_after_copying(answers))
+    in_file([
+        settings("specialize", [
+            component("Microsoft-Windows-Deployment", run_in_order(commands))
+            component("Microsoft-Windows-Shell-Setup", element("TimeZone", answers.time_zone))
+        ])
+        settings("oobeSystem", [
+            component("Microsoft-Windows-International-Core", regional_answers(answers.locale))
+            component("Microsoft-Windows-Shell-Setup", "${element("DisableAutoDaylightTimeSet", "false")}${first_start_answers(answers)}")
+        ])
+    ])
+}
+
 /// Writes the answer file, or answers nothing when every question is left to Windows Setup.
 /// It holds the answers once for each processor, and Windows Setup reads only those for its own.
 pub fn answer_file(answers: etch.SetupAnswers) -> Option<str> fails { Refused } {
@@ -47,7 +65,7 @@ pub fn answer_file(answers: etch.SetupAnswers) -> Option<str> fails { Refused } 
             component("Microsoft-Windows-Shell-Setup", first_start_answers(answers))
         ])
     ]
-    .Some("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<unattend xmlns=\"urn:schemas-microsoft-com:unattend\">\n${std.text.join(passes, "")}</unattend>\n")
+    .Some(in_file(passes))
 }
 
 /// Runs before Windows Setup looks at the computer.
@@ -184,4 +202,11 @@ priv fn escaped(text: str) -> str {
         safe.push(if is_plain { std.text.from_scalar(code) } else { "&#$code;" })
     }
     safe
+}
+
+/// Settings for the small Windows that starts first. Named on its command line, they keep it from looking for others.
+pub fn empty_start_file() -> str { in_file([settings("windowsPE", [component("Microsoft-Windows-Setup", element("EnableNetwork", "false"))])]) }
+
+priv fn in_file(passes: Vec<str>) -> str {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<unattend xmlns=\"urn:schemas-microsoft-com:unattend\">\n${std.text.join(passes, "")}</unattend>\n"
 }

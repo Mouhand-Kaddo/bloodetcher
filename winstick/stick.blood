@@ -12,16 +12,17 @@ pub struct Stick { priv contents: Contents, priv layout: Layout, priv recipe: Re
 
 /// Plans a stick that fits every drive of at least `capacity` bytes.
 pub fn Stick.plan(move contents: Contents, capacity: u64, recipe: Recipe = Recipe {}) -> Stick fails { Unusable } {
-    if recipe.is_ntfs { return plan_pair(move contents, capacity, recipe)? }
+    if recipe.is_ntfs { return plan_pair(contents.only_starters(), move contents, 0, capacity, recipe)? }
     let .Some(layout) = lay_out(contents, capacity, recipe.cluster_bytes) else {
         fail Unusable { message: if recipe.cluster_bytes != 0 && lay_out(contents, capacity).is_some() { ODD_CLUSTER } else { NO_ROOM } }
     }
     Stick { contents: move contents, layout: move layout, recipe: recipe.clone() }
 }
 
-priv fn plan_pair(move contents: Contents, capacity: u64, recipe: Recipe) -> Stick fails { Unusable } {
-    let starters = contents.only_starters()
-    let .Some(layout) = lay_out(starters, starters.needed_bytes()) else { fail Unusable { message: NO_ROOM } }
+/// Two partitions: `starters` on FAT32 with `spare_room` left beside them, and `contents` on NTFS.
+priv fn plan_pair(move starters: Contents, move contents: Contents, spare_room: u64, capacity: u64, recipe: Recipe) -> Stick fails { Unusable } {
+    let .Some(layout) = lay_out(starters, starters.needed_bytes() + spare_room) else { fail Unusable { message: NO_ROOM } }
+    if starters.items.any({ item => item.size > Limits {}.whole }) { fail Unusable { message: TOO_BIG_A_FILE } }
     let first_sector = PARTITION_AT / SECTOR + layout.sectors
     if recipe.is_mbr && capacity > MBR_REACH { fail Unusable { message: MBR_TOO_SHORT } }
     let .Some(annex) = plan_annex(move contents, first_sector, capacity, recipe)? else { fail Unusable { message: if recipe.cluster_bytes == 0 { NO_ROOM } else { ODD_CLUSTER } } }
@@ -41,7 +42,7 @@ pub fn Stick.stream(stick: Stick, fd: std.os.Fd, sink: |[u8]| -> bool from {}) n
     let listings = list_folders(stick.contents, layout, stick.recipe.label)
     pump.fill_to(PARTITION_AT, sink)
     let serial = std.hash.crc32(std.bytes.of_str(std.text.join(["${item.name}:${item.size}" for item in stick.contents.items], "\n")))
-    pump.hand_over(reserved_area(layout, serial, stick.recipe.label, if stick.recipe.starts_bios { find_loader(stick.contents, layout) } else { Option<Loader>.None }).view_of(), sink)
+    pump.hand_over(reserved_area(layout, serial, stick.recipe.label, if stick.recipe.starts_bios { find_loader(stick.contents, layout, stick.recipe) } else { Option<Loader>.None }).view_of(), sink)
     let table = chain_table(layout)
     for copy in 1..=2u64 {
         pump.hand_over(table.view_of(), sink)
@@ -58,6 +59,7 @@ pub fn Stick.stream(stick: Stick, fd: std.os.Fd, sink: |[u8]| -> bool from {}) n
                 .Copied(runs) => pump.pour(fd, runs, mut untallied, sink)?
                 .Piece { split, part } => pump.write_part(fd, stick.contents.splits[split].parts[part], sink)?
                 .Extra(bytes) => pump.hand_over(bytes, sink)
+                .Amended(amended) => pump.write_amended(fd, amended, sink)?
             }
         }
     }
@@ -69,6 +71,7 @@ pub fn Stick.stream(stick: Stick, fd: std.os.Fd, sink: |[u8]| -> bool from {}) n
 pub fn Stick.finishing_touches(stick: Stick, capacity: u64, seed: [u8]) -> Vec<Patch> {
     let patches: Vec<Patch> = []
     if stick.annex is .Some(annex) { patches.push(Patch { at: (annex.first_sector + annex.sectors - 1) * SECTOR, bytes: annex.volume.spare.clone() }) }
+    for at in stick.id_places() { patches.push(Patch { at, bytes: id_sector(seed) }) }
     let table = if stick.recipe.is_mbr { old_partition_table(stick, capacity, seed) } else { partition_table(partition_list(stick, seed), capacity, seed) }
     for patch in table { patches.push(patch.clone()) }
     patches
@@ -88,6 +91,13 @@ fn Pump.fill_to(mut pump: Pump, end: u64, sink: |[u8]| -> bool from {}) {
         pump.is_wanted = sink(pump.zeros[..len])
         pump.handed_over += len
     }
+}
+
+fn Pump.write_amended(mut pump: Pump, fd: std.os.Fd, amended: Amended, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unusable } {
+    let untallied = Tally.new(0)
+    pump.hand_over(amended.head, sink)
+    pump.pour(fd, amended.runs, mut untallied, sink)?
+    pump.hand_over(amended.tail, sink)
 }
 
 fn Pump.write_part(mut pump: Pump, fd: std.os.Fd, part: Part, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unusable } {

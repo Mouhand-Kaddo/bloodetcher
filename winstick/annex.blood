@@ -83,6 +83,7 @@ fn Pump.write_annex(mut pump: Pump, fd: std.os.Fd, annex: Annex, sink: |[u8]| ->
         match annex.contents.items[i].body {
             .Copied(runs) => pump.pour(fd, runs, mut untallied, sink)?
             .Extra(bytes) => pump.hand_over(bytes, sink)
+            .Amended(amended) => pump.write_amended(fd, amended, sink)?
             .Folder | .Piece { .. } => {}
         }
     }
@@ -95,6 +96,7 @@ priv fn audit_annex(annex: Annex, read: (u64, u64) -> Option<Vec<u8>> from {}) f
     expect(fetch(read, (annex.first_sector + annex.sectors - 1) * SECTOR, SECTOR)? == annex.volume.spare)?
     for i in 0..annex.contents.items.len() {
         let .Extra(bytes) = annex.contents.items[i].body else { continue }
+        if annex.contents.items[i].name == STICK_ID { continue }
         let run = annex.volume.runs[i]
         if run.count > 0 { expect(fetch(read, annex.at() + run.first * annex.volume.cluster, bytes.len())? == bytes)? }
     }

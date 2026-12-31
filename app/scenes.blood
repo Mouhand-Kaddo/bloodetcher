@@ -1,9 +1,9 @@
 namespace app
 
 /// The states `--headless-render` can draw.
-pub const SCENES: [str; 66] = [
+pub const SCENES: [str; 68] = [
     "empty", "recent", "recent-hostile", "hovering", "hovering-again", "reading", "refused", "no-picker", "image", "picked", "windows", "windows-confirming", "confirming", "confirming-odd", "unpacking", "writing", "finished", "none", "unreadable", "closing", "built-in", "confirming-built-in", "confirming-built-in-typed", "hostile", "hostile-writing", "arabic", "arabic-confirming"
-    "options-windows", "options-windows-changed", "options-advanced", "tip-icon", "tip-choice", "tip-hostile", "options-linux", "options-hostile", "windows-changed", "confirming-changed", "format", "options-format", "options-format-changed", "confirming-format", "formatting", "formatted", "save", "save-refused", "saving", "saved", "save-hostile", "checksums-reading", "checksums", "checksums-wrong", "checksums-malformed", "checksums-unreadable", "held-reading", "held-wrong", "held-malformed", "checksum-confirming", "twins", "twins-confirming", "volumes-hostile", "volumes-hostile-confirming", "closing-one", "closing-test", "closing-format", "closing-save", "save-stopped"
+    "options-windows", "options-windows-changed", "options-portable", "confirming-portable", "options-advanced", "tip-icon", "tip-choice", "tip-hostile", "options-linux", "options-hostile", "windows-changed", "confirming-changed", "format", "options-format", "options-format-changed", "confirming-format", "formatting", "formatted", "save", "save-refused", "saving", "saved", "save-hostile", "checksums-reading", "checksums", "checksums-wrong", "checksums-malformed", "checksums-unreadable", "held-reading", "held-wrong", "held-malformed", "checksum-confirming", "twins", "twins-confirming", "volumes-hostile", "volumes-hostile-confirming", "closing-one", "closing-test", "closing-format", "closing-save", "save-stopped"
 ]
 
 priv fn sample_drive(path: str, model: str, serial: str, size: u64) -> etch.Drive {
@@ -196,6 +196,10 @@ priv fn sample_choice_tip(key: str, text: str) -> Tip {
 priv fn option_scene(name: str, picked: State) -> Option<State> {
     let windows = State { image: .Some(windows_image()), own_region: sample_region(), ..picked.clone() }
     let changed = State { write_wishes: sample_wishes(), ..windows.clone() }
+    let editions: Vec<str> = ["Windows 11 Home", "Windows 11 Pro", "Windows 11 Education"]
+    let portable = State { image: .Some(etch.Image { editions, portable_size: 38_200_000_000, ..windows_image() }), picked: [target_of(picked.drives[1])], ..windows.clone() }
+    portable.write_wishes.set(.Use(.Portable))
+    portable.write_wishes.set(.Edition(2))
     let linux_name = "ubuntu-26.04-desktop-amd64.iso"
     let linux = etch.Image { name: linux_name.clone(), path: "/home/sam/Downloads/$linux_name", packing: .Raw, packed_size: 6442450944, ..sample_image() }
     let checked = State { side: .Checksums, checksums: .Some(sample_checksums()), ..windows.clone() }
@@ -212,6 +216,8 @@ priv fn option_scene(name: str, picked: State) -> Option<State> {
     match name {
         "options-windows" => .Some(State { side: .Options, ..windows })
         "options-windows-changed" => .Some(State { side: .Options, ..changed })
+        "options-portable" => .Some(State { side: .Options, ..portable })
+        "confirming-portable" => .Some(State { phase: .Confirming, ..portable })
         "options-advanced" => .Some(State { side: .Options, advanced: .Some(true), ..windows })
         "tip-icon" => .Some(State { side: .Options, tip: .Some(sample_tip("first", 0, "Works on", command.Topic.hint(.Computers, .Write))), ..windows })
         "tip-choice" => .Some(State { side: .Options, tip: .Some(sample_choice_tip("Partition table:GPT", "Old BIOS computers cannot start from GPT.")), ..changed })

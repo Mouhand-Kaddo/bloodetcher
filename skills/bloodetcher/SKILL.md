@@ -14,7 +14,7 @@ description: Write an OS image (.iso, .img, or one packed as gz, xz, zst, bz2 or
 2. **Make a plan.** `bloodetcher plan IMAGE --to /dev/sdX --json`
    This changes nothing. Repeat `--to` for more drives. Add `--no-verify` or `--no-eject` only if the user asks.
    If the publisher gives a checksum, add `--checksum sha256:HEX` or `--checksum-file SHA256SUMS`. If `checksum_file_beside` names a file, ask the user whether to check against it.
-3. **Show the user the plan and wait for a yes.** Name the image, and for each drive its name, size, serial, path and mounts. Say that everything on those drives will be lost. If the image has `windows_install_stick` true, say that the drives become Windows install sticks, and repeat the sentence in `starts`, which says which computers they start. If it is null, say that this is not known yet. A packed Windows ISO is first unpacked to a temporary file in the user's cache folder, which needs that much free space; `write` reports this as the stage `unpacking`. A yes to an earlier plan does not count for a new one.
+3. **Show the user the plan and wait for a yes.** Name the image, and for each drive its name, size, serial, path and mounts. Say that everything on those drives will be lost. If the image has `windows_install_stick` true, say that the drives become Windows install sticks, or with `--run-from-stick` sticks that Windows itself runs from, and then pass on the plan's `notice`. Repeat the sentence in `starts`, which says which computers they start. If it is null, say that this is not known yet. A packed Windows ISO is first unpacked to a temporary file in the user's cache folder, which needs that much free space; `write` reports this as the stage `unpacking`. A yes to an earlier plan does not count for a new one.
 4. **Write.** `bloodetcher write IMAGE --to /dev/sdX --plan ID --json`
    Use the same image, drives and options as in the plan. Large images take minutes, so run it in the background. Always pass `--plan` and `--json`: at a terminal, `write IMAGE` alone asks a person questions.
 5. **Report.** The last line has `"ok"`. Tell the user the outcome of each drive and pass on any `warnings`.
@@ -24,6 +24,7 @@ description: Write an OS image (.iso, .img, or one packed as gz, xz, zst, bz2 or
 Leave options out: BloodEtcher picks what works. Add one only when the user asks for what it does, to `plan` and `write` alike. `bloodetcher plan --help` lists them.
 
 - Windows install image: starts UEFI and old BIOS computers by default (`--computers` changes that), `--file-system ntfs` keeps `install.wim` in one piece, `--skip-checks` (no TPM), `--no-online-account`, `--account NAME`, `--language here`, `--time-zone here`, `--less-data`, `--no-encryption`, `--no-extras`.
+- Windows that runs from the stick instead of being installed: `--run-from-stick`, for Windows 11 24H2, Windows Server 2025 or newer. `--edition NUMBER` picks from the image's `editions`; otherwise the first start asks. `run_from_stick_size` is the smallest drive.
 - Any image: `--test 1` to `4` tests the drives first and finds fake sticks. It can take hours.
 
 The plan's `options` says in plain words what is changed. Read it to the user with the plan. Exit 2 with an explanation means the options do not go together.

@@ -3,8 +3,8 @@ namespace command
 
 priv const FROM_HERE: str = "here"
 
-priv const FLAGS: [(str, Topic); 18] = [
-    ("--run-from-stick", .Use), ("--computers", .Computers), ("--table", .Table), ("--file-system", .FileSystem), ("--cluster-size", .Cluster)
+priv const FLAGS: [(str, Topic); 19] = [
+    ("--run-from-stick", .Use), ("--edition", .Edition), ("--computers", .Computers), ("--table", .Table), ("--file-system", .FileSystem), ("--cluster-size", .Cluster)
     ("--name", .Name), ("--short-name-only", .LongName), ("--full-format", .FullFormat), ("--keep-files", .KeepFiles), ("--test", .Test)
     ("--skip-checks", .Requirements), ("--no-online-account", .OnlineAccount), ("--account", .Account), ("--language", .ThisRegion), ("--time-zone", .ThisRegion)
     ("--less-data", .Data), ("--no-encryption", .Encryption), ("--no-extras", .Extras)
@@ -45,6 +45,11 @@ priv fn set_setting(mut wishes: Wishes, name: str, value: str) fails { Failure }
             "bios" => .Computers(.Bios)
             "both" => .Computers(.UefiAndBios)
             _ => fail unknown(name, value, "auto, uefi, bios or both")
+        }
+        "--edition" => {
+            let number = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+            if number == 0 { fail unknown(name, value, "the number of an edition, as plan lists them") }
+            .Edition(number)
         }
         "--table" => match word {
             "auto" => .Table(.Automatic)
@@ -142,8 +147,11 @@ priv fn check_wishes(wishes: Wishes, subject: Subject) fails { Failure } {
     for setting in wishes.changed() {
         if topics.contains(setting.topic()) { continue }
         let flag = flag_for(setting.topic())
-        let what = if subject.task is .Format { "formatting a drive" } else if setting.topic() is .Requirements { "Windows that runs from the stick" } else { "this image" }
-        fail usage("$flag has no meaning for $what. Leave it out.")
+        let is_portable = wishes.layout.windows_use is .Portable
+        let turned = wishes.clone()
+        turned.set(.Use(if is_portable { .Install } else { .Portable }))
+        if subject.topics(turned).contains(setting.topic()) { fail usage(if is_portable { "$flag does not go with --run-from-stick. Leave one of them out." } else { "$flag goes only with --run-from-stick." }) }
+        fail usage("$flag has no meaning for ${if subject.task is .Format { "formatting a drive" } else { "this image" }}. Leave it out.")
     }
     let problem = wishes.problem(subject)
     if !problem.is_empty() { fail usage(problem) }

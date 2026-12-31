@@ -41,6 +41,17 @@ test "nothing is ever picked by itself" {
     assert !ready().can_ask()
 }
 
+test "a stick too small to run Windows from is unpicked as soon as that is chosen" {
+    if !command.Topic.Use.is_offered() { return }
+    let s = ready()
+    update(mut s, .ImageChosen("/tmp/w.iso"))
+    update(mut s, .ImageRead { path: "/tmp/w.iso", image: etch.Image { windows: true, portable_size: 12 * GIGABYTE, ..an_image(5 * GIGABYTE) } })
+    pick_all(mut s)
+    assert s.picked.len() == 2
+    update(mut s, .SetOption(.Use(.Portable)))
+    assert s.picked == [target_of(two_sticks()[1])] && s.notice.contains("too small")
+}
+
 test "picking toggles, and a refreshed list keeps the pick" {
     let s = ready()
     pick_all(mut s)
@@ -995,4 +1006,35 @@ test "a drive letter is said once, and a name that only looks like one is kept" 
     let one = etch.Drive { path: r#"\\.\PhysicalDrive2"#, volumes: ["BACKUP (E:)", "NOTES (Z:)"], mounts: [r#"E:\"#], ..stick("/dev/sdb", "A", 8 * GIGABYTE) }
     assert place_text(one) == "E:"
     assert contents_text(one) == "BACKUP, NOTES (Z:)"
+}
+
+priv fn read(mut s: State, image: etch.Image) {
+    update(mut s, .ImageChosen(image.path.clone()))
+    update(mut s, .ImageRead { path: image.path.clone(), image: image.clone() })
+}
+
+test "an edition chosen for one image never turns into another edition of the next one" {
+    if !command.Topic.Use.is_offered() { return }
+    let first = etch.Image { path: "/tmp/w.iso", windows: true, editions: ["Windows 11 Home", "Windows 11 Pro"], ..an_image(5 * GIGABYTE) }
+    let next = etch.Image { path: "/tmp/v.iso", editions: ["Windows 11 Enterprise", "Windows 11 Enterprise N"], ..first.clone() }
+    let s = ready()
+    read(mut s, first.clone())
+    for setting in [command.Setting.Use(.Portable), .Edition(2), .Account("sam")] { update(mut s, .SetOption(setting.clone())) }
+    read(mut s, etch.Image { path: "/tmp/u.iso", editions: ["Windows 11 Pro", "Windows 11 Home"], ..first.clone() })
+    assert s.wishes().layout.edition == 1
+    read(mut s, next.clone())
+    assert s.wishes().layout.edition == 0 && s.wishes().layout.windows_use is .Portable && s.wishes().setup.account_name == "sam"
+    read(mut s, first.clone())
+    update(mut s, .SetOption(.Edition(2)))
+    update(mut s, .ImageChosen("/tmp/bad.iso"))
+    update(mut s, .ImageUnreadable { path: "/tmp/bad.iso", message: "No." })
+    read(mut s, next.clone())
+    assert s.wishes().layout.edition == 0
+    read(mut s, first)
+    update(mut s, .SetOption(.Edition(2)))
+    s.phase = .Finished
+    s.writer_live = false
+    update(mut s, .NewImage)
+    read(mut s, next)
+    assert s.wishes().layout.edition == 0 && s.wishes().layout.windows_use is .Portable
 }

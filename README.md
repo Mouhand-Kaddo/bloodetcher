@@ -32,7 +32,8 @@ To check that a file was built from this repository: `gh attestation verify FILE
 ## What it does
 
 - **Images:** `.img`, `.iso` and other raw images, plain or packed as gzip, xz, zstd, bzip2 or zip. They are unpacked while writing.
-- **Windows:** a Windows install ISO becomes a working install stick with nothing to set. It starts computers with UEFI, also with Secure Boot on, and old BIOS computers when the ISO has files for them. A packed one is unpacked to your cache folder first, and one rebuilt without UDF works unless its file names were cut off.
+- **Windows:** a Windows install ISO becomes a working install stick with nothing to set. It starts computers with UEFI, also with Secure Boot on, and old BIOS computers when the ISO has files for them. A packed one is unpacked to your cache folder first, and one rebuilt without UDF works unless its file names were cut off. Unplug other USB drives before you install Windows: Windows Setup may follow a setup file (`autounattend.xml`) that it finds on one of them.
+- **Windows on a stick:** the same ISO can become a stick that Windows runs from, without touching the disks of the computer. This is new and was tried only in virtual machines so far. It needs Windows 11 24H2, Windows Server 2025 or newer and a drive of 64 GB or more, best a fast one. The first start takes a long time, and if the power goes off while Windows sets itself up, you may have to write the stick again. Microsoft dropped its own version of this, Windows To Go, in 2020. If the computer only keeps restarting from the stick, turn it off, take the stick out and write it again. Of a drive over 2.2 TB, it uses only the first 2.2 TB.
 - **Options when you want them:** everything is automatic until you open More options. It shows only what fits the image, says what Automatic picks, and will not let you choose things that cannot work together.
 - **Parallel:** the image is read and unpacked once, and each drive has its own writer. All drives are verified at the same time. A drive that fails does not hold up the others.
 - **Drive test:** on request, every drive is filled with random data and read back before it is written or formatted. That finds bad blocks, and fake sticks with their real size, most of them within seconds.
@@ -105,6 +106,7 @@ bloodetcher save stick.img --from /dev/sdX       # plans to copy a drive into a 
 | `etch` | Types shared by every package, and the messages between window and writer |
 | `drives` | Lists drives, decides which are unsafe, unmounts and ejects |
 | `winstick` | Recognises Windows ISOs and builds the install stick: partitions, start code for old BIOS, FAT32, split `install.wim` |
+| `firststart` | Writes the script that unpacks Windows onto the stick it started from |
 | `setupanswers` | Writes the answer file that lets Windows Setup skip its checks and questions |
 | `windisc` | Makes small Windows images for tests |
 | `ntfs` | Plans an NTFS volume with its files, down to the last byte |

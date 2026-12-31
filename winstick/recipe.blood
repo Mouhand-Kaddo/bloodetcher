@@ -1,6 +1,8 @@
 namespace winstick
 
 priv const BIOS_LOADER: str = "bootmgr"
+/// A copy of the loader that only our start code uses.
+priv const OWN_LOADER: str = "bloodetcher.mgr"
 priv const BIOS_SETTINGS: str = "boot/bcd"
 priv const MOST_LOADER_SECTORS: u64 = 992
 
@@ -11,6 +13,9 @@ pub struct Recipe {
     pub is_mbr: bool = false
     /// Also starts computers with an old BIOS, which takes an MBR.
     pub starts_bios: bool = false
+    /// Marks the partition with the starters as the active one of an MBR even when no old BIOS starts from it. Windows
+    /// that runs from the stick finds its own start settings by that mark.
+    pub is_active: bool = false
     /// Bytes in a cluster, or 0 to pick by drive size.
     pub cluster_bytes: u64 = 0
     /// The name of the drive, short enough for FAT32.
@@ -42,11 +47,20 @@ fn Contents.find(contents: Contents, path: str) -> Option<u64> {
     .Some(place)
 }
 
+/// Copies Microsoft's loader under a name of our own. The start code reads it from a fixed place, and Windows writes
+/// `bootmgr` anew somewhere else when it is put on the stick, and again when it updates itself.
+fn Contents.keep_loader(mut contents: Contents) fails { Unusable } {
+    let .Some(i) = contents.find(BIOS_LOADER) else { return }
+    if contents.find(OWN_LOADER).is_some() { fail Unusable { message: "This image already has a file named $OWN_LOADER." } }
+    contents.items.push(Item { name: OWN_LOADER, naming: Naming { short: [], long: [] }, ..contents.items[i].clone() })
+    name_items(mut contents.items)?
+}
+
 /// Where Microsoft's loader for an old BIOS lies on the drive, in sectors.
 priv struct Loader { first: u64, count: u64 }
 
-priv fn find_loader(contents: Contents, layout: Layout) -> Option<Loader> {
-    let .Some(i) = contents.find(BIOS_LOADER) else { return .None }
+priv fn find_loader(contents: Contents, layout: Layout, recipe: Recipe) -> Option<Loader> {
+    let .Some(i) = contents.find(if recipe.is_active { OWN_LOADER } else { BIOS_LOADER }) else { return .None }
     .Some(Loader { first: layout.place_of(layout.extents[i].first) / SECTOR, count: (contents.items[i].size + SECTOR - 1) / SECTOR })
 }
 

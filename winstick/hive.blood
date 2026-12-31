@@ -1,0 +1,62 @@
+/// Finds one number in a file of the Windows registry.
+namespace winstick
+
+priv const CELLS_AT: u64 = 4096
+priv const ROOT_CELL_AT: u64 = 36
+priv const NUMBER_INSIDE: u64 = 0x8000_0004
+priv const MOST_VALUES: u64 = 100_000
+
+struct Hive { bytes: Vec<u8> }
+
+/// `len` bytes inside the cell at `cell`, counted from its two letters. Nothing when they are outside the file.
+fn Hive.part(hive: Hive, cell: u64, at: u64, len: u64) -> Option<Vec<u8>> {
+    let from = CELLS_AT + cell + 4 + at
+    if cell >= hive.bytes.len() || from + len > hive.bytes.len() { .None } else { .Some(hive.bytes[from..from + len].to_vec()) }
+}
+
+fn Hive.number(hive: Hive, cell: u64, at: u64) -> Option<u64> {
+    if hive.part(cell, at, 4) is .Some(bytes) { .Some(u32_at(bytes, 0)) } else { .None }
+}
+
+/// Whether the cell is called `name`. A name of another length is not read, so that many long ones cost nothing.
+fn Hive.is_called(hive: Hive, cell: u64, len_at: u64, name_at: u64, name: str) -> bool {
+    let len = if hive.part(cell, len_at, 2) is .Some(bytes) { u16_at(bytes, 0) } else { 0 }
+    len == name.len() && hive.part(cell, name_at, len) is .Some(bytes) && std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes)) == name
+}
+
+/// The folder called `name` inside the folder at `cell`.
+fn Hive.folder(hive: Hive, cell: u64, name: str) -> Option<u64> {
+    let list = hive.number(cell, 28)?
+    let waiting: Vec<u64> = [list]
+    let next: u64 = 0
+    let seen: u64 = 0
+    while next < waiting.len() {
+        let at = waiting[next]
+        next += 1
+        let head = hive.part(at, 0, 4)?
+        let is_list_of_lists = std.bytes.starts_with(head, b"ri")
+        let step: u64 = if is_list_of_lists || std.bytes.starts_with(head, b"li") { 4 } else { 8 }
+        seen += 1 + u16_at(head, 2)
+        if seen > MOST_VALUES { return .None }
+        for i in 0..u16_at(head, 2) {
+            let one = hive.number(at, 4 + i * step)?
+            if is_list_of_lists { waiting.push(one) } else if hive.is_called(one, 72, 76, name) { return .Some(one) }
+        }
+    }
+    .None
+}
+
+/// Where in the file the number called `name` in the folder at `path` is stored, both in lower case.
+priv fn find_number(hive: Hive, path: [str], name: str) -> Option<u64> {
+    if hive.bytes.len() < CELLS_AT || !std.bytes.starts_with(hive.bytes, b"regf") { return .None }
+    let cell = u32_at(hive.bytes, ROOT_CELL_AT)
+    for step in path { cell = hive.folder(cell, step)? }
+    let count = std.num.min(hive.number(cell, 36)?, MOST_VALUES)
+    let list = hive.number(cell, 40)?
+    for i in 0..count {
+        let value = hive.number(list, i * 4)?
+        if !hive.is_called(value, 2, 20, name) { continue }
+        return if hive.number(value, 4)? == NUMBER_INSIDE && hive.number(value, 8) is .Some(_) { .Some(CELLS_AT + value + 4 + 8) } else { .None }
+    }
+    .None
+}

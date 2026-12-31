@@ -51,6 +51,7 @@ priv struct PlanView {
     needs_allow_unusual: bool
     checksum: Option<ChecksumView>
     checksum_file_beside: Option<str>
+    notice: Option<str>
 }
 
 @derive(std.Json)
@@ -73,7 +74,7 @@ priv fn plan_id(move print: Fingerprint) -> str {
 priv fn make_plan(request: Request) -> Plan needs { std.sys.Fs, std.sys.Process } fails { Failure } {
     let practice_dir = if request.practice is .Some(dir) { resolve_practice(dir)? } else { "" }
     let task = request.task()
-    let image: Option<etch.Image> = if task is .Write { .Some(read_image(request.operand)?) } else { .None }
+    let image: Option<etch.Image> = if task is .Write { .Some(read_image(request.operand)?.used_for(request.wishes.layout)) } else { .None }
     let file: str = if task is .Save { new_file(request.operand)? } else { "" }
     let checksum: Option<Checksum> = if image is .Some(known) { wanted_checksum(request, known)? } else { .None }
     let size: u64 = 0
@@ -162,19 +163,23 @@ pub fn Plan.view(plan: Plan) -> PlanView {
         erases: if plan.task is .Save { [] } else { [view_drive(drive, plan.image) for drive in plan.drives] }
         reads: if plan.task is .Save { [view_drive(drive, .None) for drive in plan.drives] } else { [] }
         saves_to: if plan.task is .Save { .Some(plan.file.clone()) } else { .None }
-        options: [setting.words() for setting in plan.wishes.changed()], layout: plan.wishes.layout.clone(), windows_setup: plan.wishes.setup.clone()
+        options: [setting.words(plan.image) for setting in plan.wishes.changed()], layout: plan.wishes.layout.clone(), windows_setup: plan.wishes.setup.clone()
         test_passes: plan.wishes.surface_passes
         verify: plan.verify, eject: plan.eject, practice: !plan.practice_dir.is_empty(), needs_allow_unusual: plan.is_unusual()
         checksum: view_checksum(plan.checksum), checksum_file_beside: plan.checksum_beside.clone()
+        notice: if portable_notice(plan.image, plan.wishes).is_empty() { .None } else { .Some(portable_notice(plan.image, plan.wishes)) }
     }
 }
 
 pub fn Plan.describe(plan: Plan) -> str {
     let text = ""
     if plan.image is .Some(image) {
-        text.push("Image: ${describe_image(image)}\n    ${shown_path(image.path)}\n")
+        text.push("Image: ${describe_image(image, plan.wishes.layout)}\n    ${shown_path(image.path)}\n")
         let starts = plan.starts()
         if !starts.is_empty() { text.push("    $starts\n") }
+        let notice = portable_notice(plan.image, plan.wishes)
+        if !notice.is_empty() { text.push("    $notice\n") }
+        if !notice.is_empty() && image.editions.len() > 1 { text.push("    Editions: ${editions_text(image)}\n") }
     }
     let these = if plan.drives.len() == 1 { "this drive" } else { "these ${plan.drives.len()} drives" }
     if plan.task is .Save {
@@ -186,7 +191,7 @@ pub fn Plan.describe(plan: Plan) -> str {
         for drive in plan.drives { text.push(describe_drive(drive, drives.concerns(drive, plan.image))) }
         if plan.task is .Format { text.push("Afterwards ${if plan.drives.len() == 1 { "it is" } else { "they are" }} empty and ready for files\n") }
     }
-    for setting in plan.wishes.changed() { text.push("Option: ${shown(setting.words())}\n") }
+    for setting in plan.wishes.changed() { text.push("Option: ${shown(setting.words(plan.image))}\n") }
     if plan.checksum is .Some(known) { text.push("Checksum: matches ${algorithm_name(known.algorithm)}\n") }
     if !(plan.task is .Format) { text.push("Checked afterwards: ${if plan.verify { "yes" } else { "no" }}\n") }
     text.push(if plan.eject { "Ejected at the end: yes\n" } else { "Ejected at the end: no\n" })
@@ -255,4 +260,8 @@ priv fn show_unagreed(plan: Plan, why: Failure, json: bool) -> u8 needs { std.sy
     explain(why)
     if !json { note(plan.next_step()) }
     why.exit
+}
+
+priv fn editions_text(image: etch.Image) -> str {
+    std.text.join(["$number ${edition_name(image, number)}" for number in 1..image.editions.len() + 1], ", ")
 }

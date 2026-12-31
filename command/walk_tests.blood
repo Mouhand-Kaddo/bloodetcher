@@ -227,3 +227,32 @@ test "a checksum file beside the image is offered but not trusted silently" {
         assert checked.exit == EXIT_OK && checked.out.contains("matches sha256")
     }
 }
+
+test "a chosen edition goes along to another image by its name, not by its number" {
+    if !Topic.Use.is_offered() { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("editions")?
+        defer dir.close()?
+        let (first, second, third) = (dir.join("first.iso")?, dir.join("second.iso")?, dir.join("third.img")?)
+        std.sys.Fs.write(first, windisc.iso(windisc.windows_files(windisc.wim_with([windisc.noise(9_000, 1), windisc.noise(30_000, 2)], 0, ["Windows 11 Home", "Windows 11 Pro"])), .Plain))?
+        std.sys.write_text(third, "0123456789")?
+        let large = STICK.replace("8000000", "64000000000")
+        for (names, edition) in [(["Windows 11 Home", "Windows 11 Home N", "Windows 11 Pro"].to_vec(), 3u64), (["Windows 11 Home", "Windows 11 Enterprise N"].to_vec(), 0)] {
+            std.sys.Fs.write(second, windisc.iso(windisc.windows_files(windisc.wim_with([windisc.noise(9_000, 1), windisc.noise(30_000, 2)], 0, names)), .Plain))?
+            for (next, wanted, use) in [(second.clone(), edition, etch.WindowsUse.Portable), (third.clone(), 0u64, .Install)] {
+                let typed: Vec<str> = ["", first.clone(), "\r", "", "", " ", "\r", "", "", "\u{1b}[D", "\u{1b}[D", "\u{15}", next.clone(), "\r", "", "", "\r", "", "", "y"]
+                let heard = play(["write", "--run-from-stick", "--edition", "2"], Script { listing: listing_of([large.clone()]), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true, typed }, true)?
+                assert heard.exit == EXIT_OK
+                let layout = std.json.decode<etch.Job>(heard.diary.jobs[0])?.layout
+                assert layout.edition == wanted && layout.windows_use == use
+            }
+        }
+        let typed: Vec<str> = ["", first.clone(), "\r", "", "", " ", "\r", "", ""]
+        for next in [third.clone(), first.clone()] { typed.append_cloned(["\u{1b}[D", "\u{1b}[D", "\u{15}", next.clone(), "\r", "", "", "\r", "", ""]) }
+        typed.push("y")
+        let heard = play(["write", "--run-from-stick", "--account", "sam"], Script { listing: listing_of([large.clone()]), chunks: [progress(0, .Done, 1000), finished(1, 0, false)], is_root: true, typed }, true)?
+        assert heard.exit == EXIT_OK
+        let job = std.json.decode<etch.Job>(heard.diary.jobs[0])?
+        assert job.layout.windows_use is .Portable && job.setup.account_name == "sam"
+    }
+}

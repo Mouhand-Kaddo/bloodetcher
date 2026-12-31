@@ -10,6 +10,7 @@ priv fn walk_through(mut screen: Screen, watcher: std.sys.SignalWatcher, request
 {
     let ready = request.clone()
     let task = ready.task()
+    let wanted = ready.wishes.clone()
     let image: Option<etch.Image> = .None
     let steps = steps_of(task)
     let has_operand = !ready.operand.is_empty()
@@ -20,7 +21,12 @@ priv fn walk_through(mut screen: Screen, watcher: std.sys.SignalWatcher, request
     while !(steps[at] is .Work) {
         let answer: Move = match steps[at] {
             .Image => {
-                image = choose_image(mut screen, watcher, mut ready, has_operand)?
+                let picked_image = choose_image(mut screen, watcher, mut ready, has_operand)?
+                if image is .Some(before) && picked_image is .Some(now) && before.path != now.path {
+                    wanted = wanted.with_choices(ready.wishes, Subject { task, image: .Some(before.clone()) }).moved_to(before, now)
+                    ready.wishes = wanted.only_for(Subject { task, image: .Some(now.clone()) })
+                }
+                image = move picked_image
                 if image.is_some() { offer_checksum(mut screen, watcher, mut ready)? } else { .Leave }
             }
             .Drives => choose_drives(mut screen, watcher, mut ready, image, mut ticked, mut chosen, notice)?
@@ -110,6 +116,7 @@ priv fn choose_drives(mut screen: Screen, watcher: std.sys.SignalWatcher, mut re
 {
     let task = request.task()
     let practice = request.practice.clone()
+    let image: Option<etch.Image> = if image is .Some(known) { .Some(known.used_for(request.wishes.layout)) } else { .None }
     let panel = DrivesPanel { task, image: image.clone(), rows: drive_rows(task, image, practice)?, ticked: ticked.clone() }
     renew(mut panel, drive_rows(task, image, practice)?)
     panel.message = notice.clone()

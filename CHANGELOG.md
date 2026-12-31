@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Makes sticks that Windows runs from, without installing it, from ISOs of Windows 11 24H2, Windows Server 2025 or newer. It was tried only in virtual machines, with evaluation ISOs of Windows 11 Enterprise LTSC and Windows Server 2025: to the desktop, through a restart, and with power cuts during the first start. With old BIOS it was tried only as far as the first questions Windows asks. Not tried: physical computers, real USB drives, ordinary Windows 11 Home and Pro ISOs, activation, Windows updates, sleep, and moving the stick between computers.
+
 ## 0.1.0
 
 The first release. Blood, the language it is written in, is in pre-alpha. Expect rough edges, and keep a backup of what matters.

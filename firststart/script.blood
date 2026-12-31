@@ -1,0 +1,188 @@
+namespace firststart
+
+priv const SYSTEM_SETTINGS: [(str, str, u64); 3] = [
+    ("Services\\partmgr\\Parameters", "SanPolicy", 4)
+    ("Control\\BitLocker", "PreventDeviceEncryption", 1)
+    ("Control\\Session Manager\\Power", "HiberbootEnabled", 0)
+]
+
+priv fn script(plan: Plan) -> str {
+    std.text.join([
+        OPENING
+        FIND_WINDOWS
+        "set \"edition=${plan.edition}\"\n"
+        PICK_EDITION
+        UNPACK.replace("@INSTALL@", plan.install_file).replace("@PARTS@", if plan.install_file == "install.swm" { "/swmfile:%windows%\\install*.swm " } else { "" })
+        std.text.join([set_number(folder, name, number) for (folder, name, number) in SYSTEM_SETTINGS], "")
+        CLOSE_SETTINGS
+        SWITCH_OVER.replace("@FIRMWARE@", if plan.starts_bios { "ALL" } else { "UEFI" })
+        MESSAGES
+        question(plan.editions)
+    ], "")
+}
+
+priv fn set_number(folder: str, name: str, number: u64) -> str {
+    "reg add \"HKLM\\stick\\ControlSet001\\$folder\" /v $name /t REG_DWORD /d $number /f >nul || goto broken\n"
+}
+
+priv fn question(editions: [Edition]) -> str {
+    let list = ""
+    for edition in editions { list.push("echo   ${edition.number}  ${plain(edition.name)}\n") }
+    let numbers = std.text.join(["${edition.number}" for edition in editions], " ")
+    ASK_EDITION.replace("@LIST@", list).replace("@NUMBERS@", numbers)
+}
+
+/// Leaves nothing in a name that the command line of Windows would take for a command.
+priv fn plain(name: str) -> str {
+    let kept = ""
+    for c in name.chars() {
+        let code: u32 = c
+        let is_letter = (code >= 'A' && code <= 'Z') || (code >= 'a' && code <= 'z') || (code >= '0' && code <= '9')
+        if is_letter || code == ' ' || code == '.' || code == '-' || code == '(' || code == ')' { kept.push(std.text.from_scalar(code)) }
+    }
+    kept
+}
+
+priv const OPENING: str = "@echo off
+setlocal enabledelayedexpansion
+title BloodEtcher
+cls
+echo.
+echo   Getting Windows ready to run from this drive.
+echo   This takes from a few minutes to over an hour, and only the first time.
+echo   Keep the drive plugged in. The disks of this computer stay as they are.
+echo.
+"
+
+/// The starter is the very drive that Windows says it was loaded from. Exactly one other drive has to carry its id.
+/// Each may get its letter a while after the script starts. The disks inside the computer have none at this point.
+priv const FIND_WINDOWS: str = "wpeinit -unattend:%SystemRoot%\\System32\\bloodetcher.xml
+set \"starter=\"
+set \"id=\"
+set \"matches=0\"
+for /l %%n in (1,1,90) do if \"!matches!\"==\"0\" call :look
+if not \"%matches%\"==\"1\" goto unclear
+"
+
+priv const PICK_EDITION: str = "if exist %windows%\\edition.txt set /p edition=<%windows%\\edition.txt
+if \"%edition%\"==\"0\" call :ask
+>%windows%\\edition.txt echo %edition%
+"
+
+priv const UNPACK: str = "if exist %windows%\\unpacked.txt goto unpacked
+if exist %windows%\\started.txt echo   Starting over after an interruption.
+>%windows%\\started.txt echo %edition%
+dism /apply-image /imagefile:%windows%\\@INSTALL@ @PARTS@/index:%edition% /applydir:%windows%\\ || goto broken
+fsutil volume flush %windows% >nul 2>&1
+>%windows%\\unpacked.txt echo %edition%
+:unpacked
+echo.
+echo   Finishing...
+reg load HKLM\\stick %windows%\\Windows\\System32\\config\\SYSTEM >nul || goto broken
+"
+
+priv const CLOSE_SETTINGS: str = "reg unload HKLM\\stick >nul || goto broken
+if exist %windows%\\answers.xml (
+md %windows%\\Windows\\Panther 2>nul
+copy /y %windows%\\answers.xml %windows%\\Windows\\Panther\\unattend.xml >nul || goto broken
+)
+call :claim || goto broken
+"
+
+priv const SWITCH_OVER: str = "bcdboot %windows%\\Windows /s %starter% /f @FIRMWARE@ >nul || goto broken
+call :only_windows || goto broken
+call :claim || goto broken
+fsutil volume flush %windows% >nul 2>&1
+fsutil volume flush %starter% >nul 2>&1
+del /q %windows%\\install*.* %windows%\\answers.xml %windows%\\started.txt %windows%\\unpacked.txt %windows%\\edition.txt 2>nul
+rd /s /q %starter%\\sources 2>nul
+echo   Done. The computer starts again now.
+wpeutil reboot
+goto rest
+
+:look
+if not defined starter call :find_starter
+if defined starter if not defined id set /p id=<%starter%\\bloodetcher.id
+if defined id call :find_windows
+if \"%matches%\"==\"0\" call :wait_a_moment
+exit /b 0
+
+:find_starter
+wpeutil UpdateBootInfo >nul 2>&1
+for /f \"tokens=3\" %%d in ('reg query HKLM\\SYSTEM\\CurrentControlSet\\Control /v PEBootRamdiskSourceDrive 2^>nul') do if exist %%~dd\\bloodetcher.id set \"starter=%%~dd\"
+exit /b 0
+
+:find_windows
+set \"windows=\"
+for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do if /i not \"%%d:\"==\"%starter%\" (
+call :belongs %%d: && (
+set \"windows=%%d:\"
+set /a matches+=1 >nul
+)
+)
+exit /b 0
+
+:wait_a_moment
+set \"now=%time:~0,8%\"
+:same_second
+if \"%time:~0,8%\"==\"%now%\" goto same_second
+exit /b 0
+
+:belongs
+set \"found=\"
+if exist %1\\bloodetcher.id set /p found=<%1\\bloodetcher.id
+if \"!found!\"==\"%id%\" exit /b 0
+exit /b 1
+
+:only_windows
+for %%s in (EFI\\Microsoft\\Boot\\BCD Boot\\BCD) do if exist %starter%\\%%s (
+bcdedit /store %starter%\\%%s /displayorder {default} >nul || exit /b 1
+)
+exit /b 0
+
+:claim
+for %%s in (EFI\\Microsoft\\Boot\\BCD Boot\\BCD) do if exist %starter%\\%%s (
+reg load HKLM\\store %starter%\\%%s >nul || exit /b 1
+reg add HKLM\\store\\Description /v System /t REG_DWORD /d 1 /f >nul || exit /b 1
+reg add HKLM\\store\\Description /v TreatAsSystem /t REG_DWORD /d 1 /f >nul || exit /b 1
+reg unload HKLM\\store >nul || exit /b 1
+)
+exit /b 0
+
+"
+
+priv const MESSAGES: str = ":unclear
+echo   It is not clear which drive this is, so nothing was changed.
+echo   Unplug every other USB drive and start the computer from this one again.
+goto off
+
+:broken
+echo.
+echo   Windows could not be put on this drive.
+echo   Start the computer from it once more. If that does not help, the drive
+echo   is too small or worn out: write another one with BloodEtcher.
+
+:off
+echo.
+echo   Press any key to turn the computer off.
+pause >nul
+wpeutil shutdown
+:rest
+pause >nul
+goto rest
+
+"
+
+priv const ASK_EDITION: str = ":ask
+echo   Which edition of Windows do you want?
+echo.
+@LIST@echo.
+:ask_again
+set \"edition=\"
+set /p edition=\"  Type its number and press Enter: \"
+for %%n in (@NUMBERS@) do if \"!edition!\"==\"%%n\" (
+echo.
+exit /b 0
+)
+goto ask_again
+"

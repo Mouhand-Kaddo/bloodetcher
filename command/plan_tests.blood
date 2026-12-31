@@ -67,6 +67,11 @@ test "a plan says when it makes a Windows install stick and which computers it s
         if starts is .Some(sentence) { assert notes == [sentence.clone()] && known.describe().contains(sentence) && report.contains("Windows install stick. $sentence") }
         if starts.is_none() { assert notes.is_empty() && !report.contains("Starts") }
     }
+    let portable = Plan { wishes: Wishes { layout: etch.Layout { windows_use: .Portable } }, ..plan.clone() }
+    assert portable.view().notice is .Some(told) && portable.describe().contains(told) && told.contains("keep the power on")
+    assert portable.describe().contains("makes a stick that Windows runs from") && !portable.describe().contains("install stick")
+    assert portable.facts(false).any({ fact => fact.keys.contains("stick that Windows runs from") })
+    assert plan.view().notice.is_none()
     let ntfs = Wishes { layout: etch.Layout { file_system: .Ntfs } }
     let (small, large) = (etch.Drive { size: 32_000_000_000, ..sample_drive(0, "S") }, etch.Drive { size: 5_400_000_000_000, ..sample_drive(3, "L") })
     for (picked_drives, starts) in [([large.clone()].to_vec(), etch.UEFI_ONLY), ([small.clone()].to_vec(), etch.ANY_FIRMWARE), ([large, small].to_vec(), etch.ANY_FIRMWARE)] {

@@ -227,7 +227,7 @@ priv fn checksum_row(s: State, name: str, value: str, ix: u64, width: f32, mut v
 
 /// The changed options, and a checksum that matched, in the question before erasing, one line each.
 priv fn changed_lines(s: State, inner: f32, mut v: ui.View<Msg>) -> Vec<Vec<str>> {
-    let lines = [wrapped(mut v, plain(setting.words()), BODY, inner - 16.0, 2, .Middle) for setting in s.wishes().changed()]
+    let lines = [wrapped(mut v, plain(setting.words(s.image)), BODY, inner - 16.0, 2, .Middle) for setting in s.wishes().changed()]
     if s.task is .Write && s.comparison() is .Matches(printed) { lines.push(["${printed.kind} checksum matches"]) }
     lines
 }

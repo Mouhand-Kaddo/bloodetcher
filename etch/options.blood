@@ -34,6 +34,8 @@ pub enum FileSystem { Automatic, Fat32, ExFat, Ntfs, Udf, Ext4, ReFs }
 @derive(std.Json, Eq, Show)
 pub struct Layout {
     pub windows_use: WindowsUse = .Install
+    /// Which of `Image.editions` a stick that runs Windows gets, counted from 1, or 0 to ask at its first start.
+    pub edition: u64 = 0
     pub table: PartitionTable = .Automatic
     pub firmware: Firmware = .Automatic
     pub file_system: FileSystem = .Automatic

@@ -9,7 +9,7 @@ priv const TOO_BIG_A_FILE: str = "This Windows image has a file of more than 4 G
 priv const NO_STARTER: str = "This Windows image has nothing that starts a computer. Download the ISO from Microsoft instead."
 priv const ODD_NAME: str = "This Windows image has a file name that an install stick cannot hold. Download the ISO from Microsoft instead."
 
-priv enum Body { Folder, Copied(Vec<Run>), Piece { split: u64, part: u64 }, Extra(Vec<u8>) }
+priv enum Body { Folder, Copied(Vec<Run>), Piece { split: u64, part: u64 }, Extra(Vec<u8>), Amended(Amended) }
 
 /// A file or folder as it will be on the stick. The root folder comes first and is its own parent.
 struct Item { name: str, parent: u64, size: u64, stamp: Stamp, naming: Naming, body: Body }

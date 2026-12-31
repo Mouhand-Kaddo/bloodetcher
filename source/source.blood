@@ -42,6 +42,10 @@ pub fn inspect(path: str) -> etch.Image needs { std.sys.Fs, std.sys.Process } fa
         modified_ns: std.num.max(modified.ns, 0).to_u64()
         windows: install.is_some()
         starts_on: if install is .Some(found) { found.starts_on } else { etch.Firmware.Automatic }
+        editions: if install is .Some(found) { found.editions.clone() } else { [] }
+        portable_size: if install is .Some(found) { found.portable_size } else { 0 }
+        portable_refusal: if install is .Some(found) { found.portable_refusal.clone() } else { "" }
+        needs_edition: if install is .Some(found) { found.needs_edition } else { false }
     }
     if !(packing is .Raw) && holds_windows_disc(image) { image.windows = true }
     image
@@ -57,15 +61,23 @@ priv fn holds_windows_disc(image: etch.Image) -> bool needs { std.sys.Fs, std.sy
     winstick.names_windows_files(head.view_of())
 }
 
-/// The smallest drive that holds an install stick made from an image, and which computers that stick can start.
-priv struct Install { smallest_drive: u64, starts_on: etch.Firmware }
+/// What the sticks made from a Windows image need, and which computers they can start.
+priv struct Install { smallest_drive: u64, starts_on: etch.Firmware, editions: Vec<str>, portable_size: u64, portable_refusal: str, needs_edition: bool }
 
 /// What an install stick made from this image is like, or nothing when it is not a Windows one.
 priv fn find_install(fd: std.os.Fd, size: u64) -> Option<Install> needs { std.sys.Fs } fails { Unreadable } {
     let found = winstick.recognise(fd, size) catch { winstick.Unusable { message } => fail Unreadable { message } }
     let .Some(contents) = found else { return .None }
     let starts_on: etch.Firmware = if !contents.can_start_bios() { .Uefi } else if contents.can_start_uefi() { .UefiAndBios } else { .Bios }
-    .Some(Install { smallest_drive: contents.needed_bytes(), starts_on })
+    let refusal = ""
+    let editions = contents.editions(fd) catch {
+        winstick.Unusable { message } => {
+            refusal = message
+            []
+        }
+    }
+    let portable_size = if editions.is_empty() { 0 } else { contents.portable_bytes(editions) }
+    .Some(Install { smallest_drive: contents.needed_bytes(), starts_on, editions: [edition.name.clone() for edition in editions], portable_size, portable_refusal: refusal, needs_edition: editions.len() > 1 && !winstick.can_ask(editions) })
 }
 
 /// Unpacks `image` from start to end into `sink`, which answers false to stop early.

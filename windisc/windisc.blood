@@ -330,7 +330,10 @@ priv fn push_record(mut out: std.bytes.Bytes, name: [u8], piece: Extent, is_fold
 
 /// A WIM with one unpacked resource per entry of `contents`, the first of them an image's metadata.
 /// `span` is how many bytes each integrity hash covers, or 0 for none.
-pub fn wim(contents: [Vec<u8>], span: u32) -> Vec<u8> {
+pub fn wim(contents: [Vec<u8>], span: u32) -> Vec<u8> { wim_with(contents, span, []) }
+
+/// The same, holding these editions of Windows, each a thousand million bytes once it is unpacked.
+pub fn wim_with(contents: [Vec<u8>], span: u32, editions: [str]) -> Vec<u8> {
     let out = std.bytes.Bytes.zeroed(WIM_HEADER)
     let table = std.bytes.Bytes.new()
     for i in 0..contents.len() {
@@ -346,7 +349,9 @@ pub fn wim(contents: [Vec<u8>], span: u32) -> Vec<u8> {
     let table_at = out.len()
     out.push_bytes(table.view_of())
     let xml_at = out.len()
-    let xml = b"\xff\xfe<\x00W\x00I\x00M\x00/\x00>\x00"
+    let images = ["<IMAGE INDEX=\"${i + 1}\"><TOTALBYTES>1000000000</TOTALBYTES><NAME>short</NAME><DISPLAYNAME>${editions[i]}</DISPLAYNAME><WINDOWS><EDITIONID>Kind${i + 1}</EDITIONID><VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26100</BUILD></VERSION></WINDOWS></IMAGE>" for i in 0..editions.len()]
+    let xml: Vec<u8> = [0xff, 0xfe]
+    for byte in std.bytes.of_str(if images.is_empty() { "<WIM/>" } else { "<WIM>${std.text.join(images, "")}</WIM>" }) { xml.push_u16_le(byte.to_u16()) }
     out.push_bytes(xml)
     let integrity_at = out.len()
     if span > 0 { out.push_bytes(integrity(out.view_range(WIM_HEADER, xml_at), span)) }

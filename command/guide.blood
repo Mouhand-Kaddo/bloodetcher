@@ -71,6 +71,7 @@ A Linux .iso:
 
 priv const RUN_WINDOWS_HELP: str = """
   --run-from-stick    Windows runs from the stick itself instead of being installed
+  --edition NUMBER    with --run-from-stick, which edition; otherwise the first start asks
 """
 
 priv const WINDOWS_OPTIONS_HELP: str = """
@@ -188,12 +189,15 @@ write, format, save
 DRIVE    path, name, model, vendor, serial, transport, size, removable, read_only, system,
          mounts, writable, needs_allow_unusual, concerns [{code, blocks, message}]
 IMAGE    path, name, packing, packed_size, unpacked_size (null if unknown), bootable,
-         windows_install_stick, starts (which computers the stick starts, in one sentence;
-         null when that is not known)
+         windows_install_stick, editions (of Windows, in the order --edition counts them),
+         run_from_stick_size (the smallest drive for --run-from-stick, 0 if unknown),
+         starts (which computers the stick starts, in one sentence; null when that is not
+         known)
 PLAN     id, task (write, format, save), image (null unless write), erases [DRIVE],
          reads [DRIVE] (save), saves_to (save), options (the changed ones, in plain words),
          layout, windows_setup, test_passes, verify, eject, practice, needs_allow_unusual,
-         checksum, checksum_file_beside (path or null)
+         checksum, checksum_file_beside (path or null), notice (null unless there is something to
+         know first, such as the size and the slow first start of a stick that Windows runs from)
 CHECKSUM algorithm, value, matches; null when none was given
 RESULT   path, name, outcome (done, failed, cancelled), message, blake3, seconds
 blake3 is the hash of the unpacked image. warnings, such as a drive that could not be
@@ -201,6 +205,8 @@ ejected, do not change the exit code; pass them on to the user.
 When windows_install_stick is true, the drives get an install stick built from the image: unless
 options say otherwise one FAT32 partition for computers with UEFI and, when the image has files for them, old BIOS ones. unpacked_size is then
 the smallest drive that holds it, and blake3 is the hash of the stick up to its last file.
+With --run-from-stick the drives get a stick that Windows runs from instead: one FAT32 and one
+NTFS partition, and unpacked_size is run_from_stick_size. notice in PLAN says what to tell the user.
 Sizes are in bytes. total is 0 when the unpacked size is not known yet.
 stage    waiting, unpacking (only a packed Windows ISO), testing, writing, flushing, verifying, done, failed, cancelled
 concerns system, read_only, too_small, no_media, holds_image can never be overridden.
