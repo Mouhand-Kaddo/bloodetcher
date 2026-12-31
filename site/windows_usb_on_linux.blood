@@ -24,11 +24,9 @@ pub fn windows_usb_on_linux() -> Page {
                 scene: "options-windows", up: "../"
                 alt: "The options for a Windows 11 image. Use the stick to is set to Install Windows. Below are settings such as a local account and skipping the TPM checks."
             }.shown()
-            h2("With the command")
-            said("Find the stick and ask for a plan. Neither changes anything:")
-            command("bloodetcher drives\nbloodetcher plan Win11.iso --to /dev/sdX")
-            said("If the plan is right, write with the id it printed:")
-            command("bloodetcher write Win11.iso --to /dev/sdX --plan ID")
+            h2("Or in a terminal")
+            said("One command. It asks for the stick, shows what it will erase, and waits for your yes:")
+            command("bloodetcher write Win11.iso")
             h2("Before you install")
             list([
                 item([text("Unplug all other USB drives. Windows Setup may follow a setup file ("), code("autounattend.xml"), text(") that it finds on one of them.")])

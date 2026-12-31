@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+out=$root/site/static
+work=$(mktemp -d)
+compositor=
+trap '[ -z "$compositor" ] || kill "$compositor" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+unset WAYLAND_DISPLAY DISPLAY SWAYSOCK
+export HOME="$work" XDG_RUNTIME_DIR="$work" WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+mkdir "$work/drives"
+head -c 480M /dev/urandom >"$work/linux-desktop.img"
+cat >"$work/foot.ini" <<FOOT
+font=JetBrainsMono Nerd Font:size=22
+pad=36x30
+[colors-dark]
+background=120e0c
+foreground=f0e8dc
+FOOT
+
+capture() {
+  name=$1 size=$2
+  for drive in "Red Stick:8G" "Bone Card:16G" "Marrow Disk:32G"; do
+    rm -f "$work/drives/${drive%:*}.drive"
+    truncate -s "${drive#*:}" "$work/drives/${drive%:*}.drive"
+  done
+  cat >"$work/sway" <<SWAY
+output HEADLESS-1 resolution $size
+default_border none
+seat * hide_cursor 1
+exec cd $work && COLORTERM=truecolor foot --config foot.ini --hold $root/dist/bin/bloodetcher write linux-desktop.img --practice drives
+SWAY
+  sway --config "$work/sway" >"$work/log" 2>&1 &
+  compositor=$!
+  sleep 2
+  export WAYLAND_DISPLAY=wayland-1
+  wtype -s 500 -k a -s 500 -k Return -s 900 -k y
+  sleep 6
+  grim "$work/$name.png"
+  kill "$compositor"
+  wait "$compositor" 2>/dev/null || true
+  compositor=
+  magick "$work/$name.png" -quality 90 -define webp:method=6 "$out/$name.webp"
+}
+
+capture terminal 1640x1240
+magick "$work/terminal.png" -resize 50% -quality 90 -define webp:method=6 "$out/terminal-small.webp"
+capture terminal-narrow 960x1240
+echo "Drew the terminal in $out"

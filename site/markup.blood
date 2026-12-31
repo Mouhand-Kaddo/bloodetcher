@@ -89,6 +89,19 @@ pub struct Picture {
 priv const PHONE: str = "(max-width: 34rem)"
 priv const DARK: str = "(prefers-color-scheme: dark)"
 
+/// The terminal while it checks three drives. It is dark in both themes, as most terminals are.
+pub fn terminal_picture(up: str) -> Html {
+    let at = "${up}terminal"
+    let sizes = "(min-width: 75rem) 44rem, 95vw"
+    el("picture", [("class", "shot")], [
+        lone("source", [("media", PHONE), ("srcset", "$at-narrow.webp"), ("width", "960"), ("height", "1240")])
+        lone("img", [
+            ("src", "$at.webp"), ("srcset", "$at-small.webp 820w, $at.webp 1640w"), ("sizes", sizes), ("width", "1640"), ("height", "1240"), ("loading", "lazy")
+            ("alt", "BloodEtcher in a terminal, 71% done. Three drives are written and now being checked. A chart shows the speed of writing in red and of checking in white.")
+        ])
+    ])
+}
+
 priv fn source(media: str, files: str, size: (str, str)) -> Html {
     lone("source", [("media", media.clone()), ("srcset", files.clone()), ("sizes", "(min-width: 75rem) 72rem, 95vw"), ("width", size.0.clone()), ("height", size.1.clone())])
 }

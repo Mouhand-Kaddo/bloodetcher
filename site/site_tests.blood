@@ -36,7 +36,7 @@ test "every download is of the release that the site is built for" {
     for path in downloads { assert path.starts_with("v$VERSION/") && count(path, VERSION) == 2 }
     for path in quoted_after(file, "href=\"$SOURCE/releases/tag/") { assert path == "v$VERSION" }
     assert count(file, "\"softwareVersion\":\"$VERSION\"") == 1
-    assert count(file, "Download version $VERSION") == 1
+    assert count(file, "Version $VERSION.") == 1
 }
 
 test "Google finds its proof on the home page only" {

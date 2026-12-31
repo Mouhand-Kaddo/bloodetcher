@@ -31,11 +31,9 @@ pub fn windows_to_go() -> Page {
                 scene: "options-portable", up: "../"
                 alt: "The options for a Windows 11 image. Use the stick to is set to Run Windows, and the edition to Pro."
             }.shown()
-            h2("With the command")
-            said("Find the drive and ask for a plan. Neither changes anything:")
-            command("bloodetcher drives\nbloodetcher plan Win11.iso --to /dev/sdX --run-from-stick")
-            said("If the plan is right, write with the id it printed:")
-            command("bloodetcher write Win11.iso --to /dev/sdX --run-from-stick --plan ID")
+            h2("Or in a terminal")
+            said("One command. It asks for the drive, shows what it will erase, and waits for your yes:")
+            command("bloodetcher write Win11.iso --run-from-stick")
             h2("The first start")
             steps([
                 item([text("Plug the drive into the computer, and choose it in the start menu of the computer. The key for that menu is often F12, F11, F9 or Esc.")])

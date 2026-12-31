@@ -156,7 +156,7 @@ tools/benchmark            # speed against Caligula and balena CLI, in a sandbox
 
 ## Website
 
-`tools/build-site` writes the pages into `dist/site`, with downloads of the version that `packaging/version` prints. `tools/site-pictures` draws the pictures again after the window has changed; it needs `tools/build`, ImageMagick and `rsvg-convert`. The `site` workflow publishes the pages when they change on `master` and when a release is published. It stops if a download is not there yet.
+`tools/build-site` writes the pages into `dist/site`, with downloads of the version that `packaging/version` prints. `tools/site-pictures` draws the pictures again after the window has changed; it needs `tools/build`, ImageMagick and `rsvg-convert`. `tools/site-terminal-picture` does the same for the terminal, with files as drives in a hidden desktop; it also needs sway, foot, grim and wtype. The `site` workflow publishes the pages when they change on `master` and when a release is published. It stops if a download is not there yet.
 
 ## Licence
 

@@ -27,13 +27,9 @@ pub fn live_usb() -> Page {
                 scene: "options-linux", up: "../"
                 alt: "The options for an Ubuntu image. Room to keep files offers None, 2, 4, 8 and 16 GB. 32 and 64 GB are grey."
             }.shown()
-            h2("With the command")
-            said("Find the stick, then ask for a plan. Neither changes anything:")
-            command("bloodetcher drives\nbloodetcher plan ubuntu.iso --to /dev/sdX --keep-files 8GB")
-            p([
-                text("Read what the plan would erase. If it is right, write with the id it printed and the same options. On Windows, the drive is a letter such as "), code("E:"), text(".")
-            ])
-            command("bloodetcher write ubuntu.iso --to /dev/sdX --keep-files 8GB --plan ID")
+            h2("Or in a terminal")
+            said("One command. It asks for the stick, shows what it will erase, and waits for your yes:")
+            command("bloodetcher write ubuntu.iso --keep-files 8GB")
             h2("Check that it works")
             said("Start the live system, save a file on the desktop, and restart from the stick. The file should still be there. Shut down properly before you pull the stick out, or the last changes may be lost.")
             h2("What it changes")
