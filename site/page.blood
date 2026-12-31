@@ -3,7 +3,7 @@ namespace site
 pub const ADDRESS: str = "https://bloodetcher.bloodpkgs.org/"
 pub const SOURCE: str = "https://github.com/Mouhand-Kaddo/bloodetcher"
 /// Shows Google Search Console whose site this is. Without it, the owner loses access there.
-priv const GOOGLE_PROOF: str = "c-RjnxYIuvmdYFGw_eXNx-ZGgicoywBe0WRmz7epzqQ"
+priv const GOOGLE_PROOF: str = "L4tUDNYlD_Y9qsqbFMoSGJW9y4Pw8MK7LhnBc7cwHDE"
 /// Shows Bing and other search engines that a note about new pages comes from the owner. It is public: the site has a file of this name that holds it.
 priv const INDEXNOW_KEY: str = "0d15f18b539f4d2937876b49d3e6c882"
 
