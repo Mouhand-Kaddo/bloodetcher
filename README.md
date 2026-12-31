@@ -64,6 +64,7 @@ To check that a file was built from this repository: `gh attestation verify FILE
 - An ext4 drive made on Windows belongs to user 1000, the first user on most Linux computers.
 - Windows adds a folder of its own to a Debian live stick once it is made, so Debian's *verify checksums* start entry may report `efi.img`.
 - Windows sticks started in virtual machines, with old BIOS and with UEFI and Secure Boot; one of them was a real USB stick. No physical computer was tried.
+- Live Linux sticks that keep files started in virtual machines, with old BIOS and with UEFI and Secure Boot: Debian 12 and 13 without a desktop, and Ubuntu Desktop 22.04, 24.04 and 26.04. No physical computer was tried.
 - If the power goes off while a drive is being written, write it again. It may show a start menu and still not start.
 - The Windows version was tried on one computer with Windows 11, with virtual disks and a real USB stick. Not tried there: Windows 10, accounts without administrator rights, and starting a computer from a stick it made.
 
