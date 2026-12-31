@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+out=site/static
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+draw() {
+  scene=$1 theme=$2 size=$3
+  if [ "$theme" = light ]; then set -- light; else set --; fi
+  dist/bin/bloodetcher --headless-render "$scene" "$work/shot.png" "$size" "$@" >/dev/null
+}
+
+save() {
+  name=$1
+  shift
+  magick "$work/shot.png" -alpha off "$@" -quality 88 -define webp:method=6 "$out/$name.webp"
+}
+
+for scene in writing finished options-linux options-windows options-portable; do
+  for theme in light dark; do
+    draw "$scene" "$theme" 820x520
+    save "$scene-$theme"
+    save "$scene-$theme-small" -resize 50%
+    draw "$scene" "$theme" 480x600
+    save "$scene-$theme-narrow"
+  done
+done
+
+draw writing light 820x520
+rsvg-convert --width 1200 --height 630 site/card.svg --output "$work/card.png"
+magick "$work/card.png" \( "$work/shot.png" -alpha off -resize 900x -bordercolor '#8c7967' -border 2 \) -geometry +150+330 -composite \
+  -strip -colors 200 "$out/card.png"
+echo "Drew the pictures in $out"

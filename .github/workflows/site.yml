@@ -1,0 +1,57 @@
+name: site
+on:
+  push:
+    branches: [master]
+    paths: ["site/**", "app/app.blood", "packaging/version", "tools/build-site", "tools/env", "workspace.blood", ".github/workflows/site.yml"]
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: site-${{ github.event_name == 'release' && 'release' || 'publish' }}
+jobs:
+  start-again-on-master:
+    name: A release may not publish from its tag, so start this on master
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run site.yml --repo "$GITHUB_REPOSITORY" --ref master
+  build:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: tools/setup-ubuntu
+      - run: tools/setup
+      - run: tools/build-site
+      - name: Every download must be there, which it is not before its release is published
+        run: |
+          grep -o 'https://github.com[^"]*/releases/[^"]*' dist/site/index.html | sort -u |
+            xargs -n 1 curl -fsSIL -o /dev/null -w '%{http_code} %{url}\n'
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        with:
+          path: dist/site
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346

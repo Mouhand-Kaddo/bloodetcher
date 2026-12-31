@@ -1,0 +1,114 @@
+namespace site
+
+/// A finished piece of a page. Text gets in only through `text` and `el`, which escape it.
+pub struct Html { priv markup: str }
+
+/// `t` with everything that means something in HTML made harmless.
+priv fn escaped(t: str) -> str {
+    t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+pub fn text(t: str) -> Html { Html { markup: escaped(t) } }
+
+priv fn joined(children: [Html]) -> str {
+    let all = ""
+    for child in children { all.push(child.markup) }
+    all
+}
+
+/// Everything in a row, without an element around it.
+pub fn group(children: [Html]) -> Html { Html { markup: joined(children) } }
+
+priv fn opening(name: str, attributes: [(str, str)]) -> str {
+    let tag = "<$name"
+    for a in attributes { tag.push(" ${a.0}=\"${escaped(a.1)}\"") }
+    tag.push(">")
+    tag
+}
+
+/// An element, such as `el("p", [("class", "small")], [text("Hello")])`.
+pub fn el(name: str, attributes: [(str, str)], children: [Html]) -> Html {
+    Html { markup: "${opening(name, attributes)}${joined(children)}</$name>" }
+}
+
+/// An element that never has anything in it, such as `img`.
+pub fn lone(name: str, attributes: [(str, str)]) -> Html { Html { markup: opening(name, attributes) } }
+
+/// Style rules, or data for search engines. Only for text from this repository, because nothing is escaped.
+priv fn verbatim(name: str, attributes: [(str, str)], inside: str) -> Html {
+    Html { markup: "${opening(name, attributes)}$inside</$name>" }
+}
+
+pub fn h2(t: str) -> Html { el("h2", [], [text(t)]) }
+pub fn h3(t: str) -> Html { el("h3", [], [text(t)]) }
+pub fn p(children: [Html]) -> Html { el("p", [], children) }
+pub fn said(t: str) -> Html { p([text(t)]) }
+pub fn strong(t: str) -> Html { el("strong", [], [text(t)]) }
+pub fn code(t: str) -> Html { el("code", [], [text(t)]) }
+
+/// Lines for a terminal. Each word keeps together, so that a narrow page never splits an option such as `--to`.
+pub fn command(t: str) -> Html {
+    let parts: Vec<Html> = []
+    for line in t.lines() {
+        if !parts.is_empty() { parts.push(text("\n")) }
+        let words = line.split(" ")
+        for i in 0..words.len() {
+            if i > 0 { parts.push(text(" ")) }
+            parts.push(el("span", [], [text(words[i])]))
+        }
+    }
+    el("pre", [], [el("code", [], parts)])
+}
+
+pub fn link(to: str, t: str) -> Html { el("a", [("href", to.clone())], [text(t)]) }
+pub fn item(children: [Html]) -> Html { el("li", [], children) }
+pub fn list(items: [Html]) -> Html { el("ul", [], items) }
+pub fn steps(items: [Html]) -> Html { el("ol", [("class", "steps")], items) }
+
+/// A heading with a short answer under it.
+pub fn fact(heading: str, answer: [Html]) -> Html { el("div", [], [h3(heading), el("div", [("class", "answer")], answer)]) }
+
+/// A titled part of a page, with facts side by side.
+pub fn facts(id: str, heading: str, all: [Html]) -> Html {
+    el("section", [("class", "wide part"), ("id", id.clone())], [h2(heading), el("div", [("class", "facts")], all)])
+}
+
+/// Red ground, which this site keeps for one thing: what gets erased.
+pub fn erases(children: [Html]) -> Html { el("p", [("class", "erases")], children) }
+
+pub struct Picture {
+    /// The state of the window, as `tools/site-pictures` names its files.
+    pub scene: str
+    pub alt: str
+    /// How the page reaches the home page.
+    pub up: str
+    /// Whether it is in sight when the page opens.
+    pub first: bool = false
+}
+
+priv const PHONE: str = "(max-width: 34rem)"
+priv const DARK: str = "(prefers-color-scheme: dark)"
+
+priv fn source(media: str, files: str, size: (str, str)) -> Html {
+    lone("source", [("media", media.clone()), ("srcset", files.clone()), ("sizes", "(min-width: 75rem) 72rem, 95vw"), ("width", size.0.clone()), ("height", size.1.clone())])
+}
+
+/// The window of the app: light or dark as the visitor's computer is set, and in its narrow form on a phone.
+pub fn Picture.shown(picture: Picture) -> Html {
+    let at = "${picture.up}${picture.scene}"
+    let attributes: Vec<(str, str)> = [
+        ("src", "$at-light.webp")
+        ("srcset", "$at-light-small.webp 820w, $at-light.webp 1640w")
+        ("sizes", "(min-width: 75rem) 72rem, 95vw")
+        ("width", "1640")
+        ("height", "1040")
+        ("alt", picture.alt.clone())
+    ]
+    attributes.push(if picture.first { ("fetchpriority", "high") } else { ("loading", "lazy") })
+    el("picture", [("class", "shot")], [
+        source("$PHONE and $DARK", "$at-dark-narrow.webp 960w", ("960", "1200"))
+        source(PHONE, "$at-light-narrow.webp 960w", ("960", "1200"))
+        source(DARK, "$at-dark-small.webp 820w, $at-dark.webp 1640w", ("1640", "1040"))
+        lone("img", attributes)
+    ])
+}

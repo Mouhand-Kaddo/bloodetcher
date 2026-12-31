@@ -1,0 +1,68 @@
+namespace site
+
+priv const MICROSOFT_ISO: str = "https://www.microsoft.com/en-us/software-download/windows11"
+
+pub fn windows_to_go() -> Page {
+    let body = article(
+        "Run Windows 11 from a USB stick"
+        "You can start Windows from a USB drive without installing it on the computer. Microsoft called this Windows To Go and dropped it in 2020. Here is how to do it today."
+        [
+            h2("What you need")
+            list([
+                item([link("../#download", "BloodEtcher"), text(", on Windows or Linux.")])
+                item([text("An ISO of Windows 11 24H2 or newer. "), link(MICROSOFT_ISO, "Microsoft has it"), text(" under “Disk Image (ISO) for x64 devices”.")])
+                item([text("A USB drive of 64 GB or more, best a USB SSD. Windows is slow on an ordinary stick.")])
+                item([text("A Windows licence, as for any other computer.")])
+            ])
+            erases([text("Everything on the USB drive will be erased.")])
+            el("aside", [("class", "note")], [
+                h2("This is new")
+                said("It was tried only in virtual machines, with test versions of Windows 11 Enterprise LTSC and Windows Server 2025. Not tried yet: physical computers, real USB drives, the Home and Pro ISOs, activation, Windows updates, sleep, and moving the drive between computers. Do not keep your only copy of anything on it.")
+            ])
+            h2("With the window")
+            steps([
+                item([text("Open BloodEtcher and choose the Windows ISO.")])
+                item([text("Pick the USB drive. Check its name and size.")])
+                item([text("Open "), strong("More options"), text(". For "), strong("Use the stick to"), text(", choose "), strong("Run Windows"), text(".")])
+                item([text("Choose the edition you have a licence for, or leave it to the first start.")])
+                item([text("Press "), strong("Write"), text(", then "), strong("Erase and write"), text(".")])
+            ])
+            Picture {
+                scene: "options-portable", up: "../"
+                alt: "The options for a Windows 11 image. Use the stick to is set to Run Windows, and the edition to Pro."
+            }.shown()
+            h2("With the command")
+            said("Find the drive and ask for a plan. Neither changes anything:")
+            command("bloodetcher drives\nbloodetcher plan Win11.iso --to /dev/sdX --run-from-stick")
+            said("If the plan is right, write with the id it printed:")
+            command("bloodetcher write Win11.iso --to /dev/sdX --run-from-stick --plan ID")
+            h2("The first start")
+            steps([
+                item([text("Plug the drive into the computer, and choose it in the start menu of the computer. The key for that menu is often F12, F11, F9 or Esc.")])
+                item([text("Wait. Windows unpacks itself onto the drive, which can take over an hour. Keep the power on.")])
+                item([text("Answer the questions of Windows. After that it starts like any other.")])
+            ])
+            p([
+                text("If the power goes off during this, you may have to write the drive again. If the computer only keeps restarting, turn it off, take the drive out and write it again.")
+            ])
+            h2("What happens to the computer’s own disks?")
+            said("Nothing: Windows on the stick leaves them switched off, so its files and yours stay apart.")
+            h2("Why did Microsoft drop Windows To Go?")
+            p([
+                text("It could not take the big feature updates, and it needed special USB drives that many makers no longer sold. "), link("https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/deployment/windows-to-go/windows-to-go-overview", "Microsoft removed it in Windows 10, version 2004")
+                text(". A stick made today is your own project, not something Microsoft supports.")
+            ])
+            h2("When to use Rufus instead")
+            p([
+                text("If you are on Windows, "), link("https://github.com/pbatard/rufus/wiki/FAQ", "Rufus"), text(" has made Windows To Go drives for years and has far more users. It also takes older versions of Windows. BloodEtcher also works from Linux. ")
+                link("../compare/", "Compare them"), text(".")
+            ])
+        ]
+    )
+    Page {
+        path: "windows-to-go/"
+        title: "Run Windows 11 from a USB stick: Windows To Go today"
+        description: "How to run Windows 11 from a USB drive without installing it, now that Windows To Go is gone. What you need, the steps, and what was not tried yet."
+        body
+    }
+}

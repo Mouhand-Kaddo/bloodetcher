@@ -1,0 +1,104 @@
+namespace site
+
+priv const VERSION: str = "7.8.9"
+
+priv fn count(t: str, part: str) -> u64 { t.split(part).len() - 1 }
+
+/// What stands in `t` between each `before` and the next quotation mark.
+priv fn quoted_after(t: str, before: str) -> Vec<str> {
+    let pieces = t.split(before)
+    [pieces[i].split("\"")[0].clone() for i in 1..pieces.len()]
+}
+
+test "text cannot become markup" {
+    let sly = el("a", [("href", "\"><script>")], [text("<b>&\"")])
+    assert sly.markup == "<a href=\"&quot;&gt;&lt;script&gt;\">&lt;b&gt;&amp;&quot;</a>"
+}
+
+test "every page says what it is" {
+    let titles: Vec<str> = []
+    for page in pages(VERSION) {
+        let file = page.file("")
+        assert count(file, "<h1>") == 1
+        assert count(file, "<main ") == 1
+        assert count(file, "<link rel=\"canonical\" href=\"$ADDRESS${page.path}\">") == 1
+        assert page.title.len() <= 60
+        assert page.description.len() >= 50 && page.description.len() <= 160
+        assert !titles.contains(page.title)
+        titles.push(page.title.clone())
+    }
+}
+
+test "every download is of the release that the site is built for" {
+    let file = home(VERSION).file("")
+    let downloads = quoted_after(file, "href=\"$SOURCE/releases/download/")
+    assert downloads.len() == 4
+    for path in downloads { assert path.starts_with("v$VERSION/") && count(path, VERSION) == 2 }
+    for path in quoted_after(file, "href=\"$SOURCE/releases/tag/") { assert path == "v$VERSION" }
+    assert count(file, "\"softwareVersion\":\"$VERSION\"") == 1
+    assert count(file, "Download version $VERSION") == 1
+}
+
+test "Google finds its proof on the home page only" {
+    for page in pages(VERSION) {
+        let expected: u64 = if page.path.is_empty() { 1 } else { 0 }
+        assert count(page.file(""), "<meta name=\"google-site-verification\" content=\"$GOOGLE_PROOF\">") == expected
+    }
+}
+
+test "links inside the site lead to a page and a place on it" {
+    let places: Vec<str> = []
+    for page in pages(VERSION) {
+        places.push("$ADDRESS${page.path}")
+        for id in quoted_after(page.file(""), " id=\"") { places.push("$ADDRESS${page.path}#$id") }
+    }
+    for page in pages(VERSION) {
+        for tag in page.file("").split("<a ") {
+            if tag.starts_with("<!DOCTYPE") { continue }
+            let to = quoted_after(tag, "href=\"")[0].clone()
+            if to.starts_with("https://") { continue }
+            let whole = if to.starts_with("../") { "$ADDRESS${to.replace("../", "")}" }
+                else { "$ADDRESS${page.path}${to.replace("./", "")}" }
+            assert places.contains(whole)
+        }
+    }
+}
+
+test "nothing loads from another site" {
+    for page in pages(VERSION) {
+        let file = page.file("")
+        for from in quoted_after(file, " src=\"") { assert !from.contains("//") }
+        for from in quoted_after(file, " srcset=\"") { assert !from.contains("//") }
+        for tag in file.split("<script") { assert tag.starts_with("<!DOCTYPE") || tag.starts_with(" type=\"application/ld+json\">") }
+    }
+}
+
+test "every picture says what it shows and how big it is" {
+    for page in pages(VERSION) {
+        for tag in page.file("").split("<img ") {
+            if tag.starts_with("<!DOCTYPE") { continue }
+            let inside = tag.split(">")[0].clone()
+            assert inside.contains("width=") && inside.contains("height=") && inside.contains("alt=")
+            assert inside.contains("icon.svg") || quoted_after(inside, "alt=\"")[0].len() > 40
+        }
+    }
+}
+
+test "the site is written in full" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/from")?
+        std.sys.write_text("/from/style.css", "a {\n  color: red;\n}\n")?
+        std.sys.write_text("/from/icon.svg", "<svg/>")?
+        write_site("/from", "/to", VERSION)?
+        for page in pages(VERSION) {
+            assert std.sys.Fs.read_text("/to/${page.path}index.html")?.contains("<style>a {color: red;}</style>")
+        }
+        assert std.sys.Fs.read_text("/to/icon.svg")? == "<svg/>"
+        assert !std.sys.Fs.exists("/to/style.css")?
+        let map = std.sys.Fs.read_text("/to/sitemap.xml")?
+        assert count(map, "<loc>") == pages(VERSION).len()
+        assert !map.contains(INDEXNOW_KEY)
+        assert std.sys.Fs.read_text("/to/$INDEXNOW_KEY.txt")? == INDEXNOW_KEY
+        assert std.sys.Fs.read_text("/to/404.html")?.contains("noindex")
+    }
+}

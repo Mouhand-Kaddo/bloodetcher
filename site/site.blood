@@ -1,0 +1,38 @@
+/// The website. `site.main FROM TO VERSION` writes every page into the folder TO, with the style of the folder FROM and downloads of the release VERSION.
+namespace site
+
+pub fn pages(version: str) -> Vec<Page> { [home(version), live_usb(), windows_to_go(), windows_usb_on_linux(), compare()] }
+
+/// Style rules without the line breaks and the spaces that start each line.
+priv fn tight(style: str) -> str {
+    let all = ""
+    for line in style.lines() { all.push(line.trim()) }
+    all
+}
+
+pub fn write_site(from: str, to: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let style = tight(std.sys.Fs.read_text("$from/style.css")?)
+    let all = pages(version)
+    for page in all {
+        std.sys.Fs.make_dir_all("$to/${page.path}")?
+        std.sys.write_text("$to/${page.path}index.html", page.file(style))?
+    }
+    std.sys.write_text("$to/404.html", missing_page(style))?
+    std.sys.write_text("$to/sitemap.xml", sitemap(all))?
+    std.sys.write_text("$to/$INDEXNOW_KEY.txt", INDEXNOW_KEY)?
+    for entry in std.sys.Fs.list(from)? {
+        if entry.name != "style.css" { let _ = std.sys.Fs.copy_file("$from/${entry.name}", "$to/${entry.name}")? }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let words = std.os.args()
+        if words.len() != 3 {
+            std.sys.Stdio.eprintln("Say which folder to read, which to write and the version of the release: site/static dist/site 1.2.3")
+            return 2
+        }
+        write_site(words[0], words[1], words[2])?
+    }
+    0
+}
