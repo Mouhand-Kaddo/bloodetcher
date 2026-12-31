@@ -1,5 +1,6 @@
 Package {
     name: "command"
+    version: "0.1.1"
     ffi: Ffi {}
     deps: [
         Dep { name: "etch" }

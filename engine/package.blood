@@ -1,5 +1,6 @@
 Package {
     name: "engine"
+    version: "0.1.1"
     ffi: Ffi { symbols: ["capget", "capset"] }
     deps: [
         Dep { name: "etch" }

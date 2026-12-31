@@ -1,1 +1,4 @@
-Package { name: "windisc" }
+Package {
+    name: "windisc"
+    version: "0.1.1"
+}
