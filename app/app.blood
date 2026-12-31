@@ -1,6 +1,6 @@
 namespace app
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 priv const HELP: str = """
 BloodEtcher writes operating system images to USB sticks and SD cards. It also empties them and saves them to files.
