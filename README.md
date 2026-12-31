@@ -25,7 +25,18 @@ Get a file from the [releases](https://github.com/Mouhand-Kaddo/bloodetcher/rele
 
 Prefer the `.deb` or `.rpm` where you can: they put the program where only an administrator can change it. The AppImage and the unpacked folder ask for your password too, but any program you run could replace them first.
 
-On Windows, the files are not signed. Windows warns about an unknown publisher: choose *More info*, then *Run anyway*. The installer puts the program where only an administrator can change it. With the zip, use a folder that other programs and people cannot write to. Windows asks for administrator rights each time you write, format or save a drive.
+On Windows, the files are not signed. Windows warns about an unknown publisher: choose *More info*, then *Run anyway*. The installer puts the program where only an administrator can change it. Before you unpack the zip, open its Properties, tick *Unblock* and choose *OK*, or Windows may warn about every file from it. Unpack it to a folder that other programs and people cannot write to. Windows asks for administrator rights each time you write, format or save a drive.
+
+With [Scoop](https://scoop.sh) on Windows:
+
+```powershell
+scoop bucket add bloodetcher https://github.com/Mouhand-Kaddo/scoop-bloodetcher
+scoop install bloodetcher
+```
+
+Scoop keeps programs in a folder that your other programs can change, so prefer the installer where you can.
+
+From 0.1.1 on, [AppImageUpdate](https://github.com/AppImageCommunity/AppImageUpdate) of October 2025 or newer can update the AppImage, and downloads only the parts that changed.
 
 To check that a file was built from this repository: `gh attestation verify FILE --repo Mouhand-Kaddo/bloodetcher`.
 
@@ -130,7 +141,7 @@ tools/benchmark            # speed against Caligula and balena CLI, in a sandbox
 
 ## Releases
 
-`packaging/build` makes the Linux files in `dist/release` with Docker, on Ubuntu 22.04. `packaging/test/run dist/release debian:13 deb appimage tarball` installs, uses and removes them, inside a sandbox. The version number is `VERSION` in `app/app.blood`; `packaging/windows/build.ps1` makes the Windows files on Windows, with Inno Setup. Pushing the tag `v` plus the version number makes both and puts them into a draft release. Starting the `release` workflow by hand builds the files without a release.
+`packaging/build` makes the Linux files in `dist/release` with Docker, on Ubuntu 22.04. `packaging/test/run dist/release debian:13 deb appimage tarball` installs, uses and removes them, inside a sandbox. `packaging/version` prints the version number; `packaging/version 1.2.3` sets it and gives the unreleased changes in `CHANGELOG.md` that heading. `packaging/windows/build.ps1` makes the Windows files on Windows, with Inno Setup. Pushing the tag `v` plus the version number makes both and puts them into a draft release. Starting the `release` workflow by hand builds the files without a release.
 
 ## Licence
 

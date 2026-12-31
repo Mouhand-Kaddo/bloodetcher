@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: The tag must name the version in app/app.blood
+      - name: The tag must name the version of the app
         if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(packaging/version)"
       - run: packaging/build

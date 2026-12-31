@@ -4,6 +4,7 @@ set -eu
 cd "$root"
 python3 -m unittest discover --quiet --start-directory tools --pattern 'test_*.py'
 python3 tools/check_rules.py
+packaging/version >/dev/null
 git grep -lE '^#!/bin/sh' -- tools packaging .githooks | xargs shellcheck -x -P SCRIPTDIR tools/env
 uvx --quiet ruff@0.17.6 check --quiet tools packaging
 uvx --quiet ruff@0.17.6 format --check --quiet tools packaging
