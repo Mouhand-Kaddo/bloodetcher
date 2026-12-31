@@ -197,14 +197,16 @@ class Computer:
         self.line.close()
 
     def shut_down(self):
-        self.type("sync; sudo poweroff\n")
+        self.press("ctrl", "alt", "f4")
+        time.sleep(2)
+        self.type("sync; sudo systemctl poweroff -i\n")
         for _ in range(45):
             time.sleep(4)
             if self.process.poll() is not None:
                 break
             with contextlib.suppress(OSError):
                 self.press("ret")
-        print("   turned itself off" if self.process.poll() is not None else "   had to be cut off")
+        check("it turns itself off", self.process.poll() is not None)
         self.pull_the_plug()
 
 
@@ -275,9 +277,11 @@ def prove_keeping(image):
         works = first.log_in() and first.says(f"echo {word} > {kept}; sync; cat {kept} | sudo tee /dev/ttyS0", word, 1)
         check(f"{image.name} starts on {kind}", works)
         if works:
-            first.says("(mokutil --sb-state; cat /run/casper-md5check.json; echo done) | sudo tee /dev/ttyS0", "done", 1)
-            print("  ", first.heard(300))
-            check("its own check of the disc found nothing wrong", "missmatch" not in first.heard(100_000))
+            first.says("(mokutil --sb-state; echo done) 2>&1 | sudo tee /dev/ttyS0", "done", 1)
+            if "ubuntu" in image.name:
+                first.says("cat /run/casper-md5check.json | sudo tee /dev/ttyS0", '"result"', 15)
+                check("Ubuntu's own check of the disc passes", '"result": "pass"' in first.heard(100_000), first.heard(300))
+            print("  ", first.heard(200))
         first.picture(f"{image.stem}-first-{int(is_uefi)}")
         if is_uefi:
             first.shut_down()
@@ -321,12 +325,13 @@ def prove_power_cuts(image, size):
     half = image.stat().st_size // 2
     moments = [
         ("half-an-image", False, lambda event, rounds: rounds == 1 and event.get("bytes", 0) > half),
-        ("half-the-room", True, lambda event, rounds: rounds == 2 and event.get("bytes", 0) > 0),
+        ("half-the-room", True, lambda event, rounds: rounds == 2 and event.get("stage") == "Writing" and event.get("bytes", 0) > 0),
         ("before-the-table", True, lambda event, rounds: rounds == 2 and event.get("stage") == "Flushing"),
     ]
     for name, must_start, moment in moments:
         STICK.unlink(missing_ok=True)
-        status, said = write(image, size, 4 * GIB, cut_when=moment)
+        slowly = 40 * MIB if name == "half-the-room" else 0
+        status, said = write(image, size, 4 * GIB, cut_when=moment, max_bytes_per_second=slowly)
         check(f"the power is cut: {name}", status < 0, said)
         print("  ", said.splitlines()[-1], run("sfdisk", "-l", str(STICK))[1].splitlines()[-1])
         works = starts(image, f"cut-{name}", True)
