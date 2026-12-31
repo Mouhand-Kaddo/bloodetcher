@@ -34,8 +34,9 @@ for package in deb rpm tarball appimage; do
     [ -z "$(library_folders "$library")" ] || fail "$library in the $package looks for libraries in: $(library_folders "$library")"
     name=$(basename -- "$library")
     found=$(env -u LD_LIBRARY_PATH ldd "$program" | awk -v name="$name" '$1 == name {print $3}')
-    [ -n "$found" ] && [ "$(realpath "$found")" = "$(realpath "$library")" ] ||
+    if [ -z "$found" ] || [ "$(realpath "$found")" != "$(realpath "$library")" ]; then
       fail "the program in the $package does not find its own $name but: ${found:-nothing}"
+    fi
   done <"$work/libraries"
   [ -s "$work/libraries" ] || fail "the $package has no bundled libraries"
   echo "$package: finds its own $(xargs -n 1 basename <"$work/libraries"), searches nowhere else"
