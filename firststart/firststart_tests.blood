@@ -1,0 +1,80 @@
+namespace firststart
+
+priv fn plan(edition: u64) -> Plan {
+    Plan {
+        install_file: "install.wim", edition, starts_bios: true, setup: etch.SetupAnswers {}
+        editions: [Edition { number: 1, name: "Windows 11 Home" }, Edition { number: 2, name: "Pro & del C:\\ %temp% \"!x!\" \n家" }]
+    }
+}
+
+priv fn text_of(files: [File], name: str) -> str {
+    for file in files { if file.name == name { return std.text.from_utf8_lossy(file.bytes) } }
+    ""
+}
+
+test "Windows starts our script and nothing else, and every line of it ends as Windows expects" {
+    let made = files(plan(0))?
+    let script = text_of(made.inside, SCRIPT_FILE)
+    assert !script.replace("\r\n", "").contains("\n") && !script.contains("@I") && !script.contains("@P")
+    assert text_of(made.inside, LAUNCH_FILE).contains("[LaunchApps]\r\n%SYSTEMROOT%\\System32\\cmd.exe, /c") && text_of(made.inside, LAUNCH_FILE).contains(SCRIPT_FILE)
+    assert script.contains("wpeinit -unattend:%SystemRoot%\\System32\\$DEVICES_FILE\r\n") && text_of(made.inside, DEVICES_FILE).contains("EnableNetwork")
+}
+
+test "Windows gets answers for every step it has left, also when nothing was asked of us" {
+    let answers = text_of(files(plan(0))?.windows, ANSWERS_FILE)
+    for step in ["<settings pass=\"specialize\">", "<settings pass=\"oobeSystem\">", "exit 0", "DisableAutoDaylightTimeSet"] { assert answers.contains(step) }
+}
+
+priv fn steps_of(script: str, label: str) -> str { script.split("\r\n:$label\r\n")[1].split("\r\n\r\n")[0].clone() }
+
+priv fn is_in_order(text: str, steps: [str]) -> bool {
+    let rest: str = text.clone()
+    for step in steps {
+        let parts = rest.split(step)
+        if parts.len() != 2 { return false }
+        rest = parts[1].clone()
+    }
+    true
+}
+
+test "both partitions are looked for again and again, until one fits, several do or time is up" {
+    let script = text_of(files(plan(0))?.inside, SCRIPT_FILE)
+    let opening = script.split("\r\n:look\r\n")[0]
+    assert is_in_order(opening, ["wpeinit", "in (1,1,90) do if \"!matches!\"==\"0\" call :look\r\n", "if not \"%matches%\"==\"1\" goto unclear\r\n", "dism /apply-image", "bcdboot"])
+    assert is_in_order(steps_of(script, "look"), ["if not defined starter call :find_starter", "if not defined id set /p id=", "if defined id call :find_windows", "if \"%matches%\"==\"0\" call :wait_a_moment", "exit /b 0"])
+    assert steps_of(script, "find_starter").contains("UpdateBootInfo") && is_in_order(steps_of(script, "find_windows"), ["for %%d in", "call :belongs", "matches+=1"])
+    assert !script.contains("ping") && !script.contains("timeout")
+}
+
+test "names of editions cannot run commands" {
+    let script = text_of(files(plan(0))?.inside, SCRIPT_FILE)
+    assert script.contains("echo   1  Windows 11 Home\r\n") && script.contains("echo   2  Pro  del C temp x \r\n")
+}
+
+test "a chosen edition is not asked for, and answers for Windows go with it" {
+    let made = files(Plan { setup: etch.SetupAnswers { account_name: "Sam", ..etch.SetupAnswers {} }, starts_bios: false, install_file: "install.swm", ..plan(2) })?
+    let script = text_of(made.inside, SCRIPT_FILE)
+    assert script.contains("set \"edition=2\"\r\n") && script.contains("/swmfile:%windows%\\install*.swm") && script.contains("/f UEFI")
+    assert text_of(made.windows, ANSWERS_FILE).contains("<Name>Sam</Name>")
+}
+
+test "every place the script jumps to exists" {
+    let script = text_of(files(plan(0))?.inside, SCRIPT_FILE)
+    for word in ["goto ", "call :"] {
+        for part in script.split(word)[1..] {
+            let label = part.split("\r\n")[0].split(" ")[0]
+            assert script.contains("\r\n:$label\r\n")
+        }
+    }
+}
+
+test "the start menu lists only Windows before the stick is marked as finished" {
+    let script = text_of(files(plan(1))?.inside, SCRIPT_FILE)
+    let made = script.split("bcdboot %windows%")[1]
+    assert made.contains("\r\ncall :only_windows || goto broken\r\ncall :claim || goto broken\r\n") && made.contains("/displayorder {default}")
+}
+
+test "the start code for old BIOS stays, because the one from Microsoft hangs on some computers" {
+    let script = text_of(files(plan(1))?.inside, SCRIPT_FILE)
+    assert !script.contains("bootsect") && script.contains("/f ALL")
+}

@@ -1,0 +1,286 @@
+namespace ext4
+
+priv const HAS_JOURNAL: u32 = 0x4
+priv const EXTRA_ATTRIBUTES: u32 = 0x8
+priv const INDEXED_FOLDERS: u32 = 0x20
+priv const KINDS_IN_FOLDERS: u32 = 0x2
+priv const SPREAD_DESCRIPTORS: u32 = 0x10
+priv const EXTENTS: u32 = 0x40
+priv const WIDE_NUMBERS: u32 = 0x80
+priv const GROUPED_LISTS: u32 = 0x200
+priv const FEWER_COPIES: u32 = 0x1
+priv const LARGE_FILES: u32 = 0x2
+priv const HUGE_FILES: u32 = 0x8
+priv const MANY_FOLDERS: u32 = 0x20
+priv const ROOMY_INODES: u32 = 0x40
+priv const CHECKSUMS: u32 = 0x400
+priv const ATTRIBUTES_AND_RIGHTS: u32 = 0xc
+priv const NO_INODES_YET: u16 = 1
+priv const IMPLIED_MAP: u16 = 2
+priv const HAS_EXTENTS: u32 = 0x8_0000
+priv const LONGEST_EXTENT: u64 = 32_768
+priv const ROOT_NUMBER: u64 = 2
+priv const JOURNAL_NUMBER: u64 = 8
+priv const LOST_NUMBER: u64 = 11
+priv const FILE_NUMBER: u64 = 12
+priv const FOLDER: u8 = 2
+priv const PLAIN_FILE: u8 = 1
+priv const FOLDER_TAIL: u64 = 12
+priv const MAPPING_AT: u64 = 0x28
+priv const MAPPING: u64 = 60
+priv const SUPERBLOCK: u64 = 1024
+
+/// One inode in use.
+@derive(Copy)
+priv struct Node { mode: u16, links: u16, owner: Owner, size: u64, run: Run }
+
+/// The checksum of ext4 over `bytes`, as something to go on from with `more`.
+priv fn Volume.salted(volume: Volume, bytes: [u8]) -> u32 { std.hash.crc32c_from(std.hash.crc32c(volume.uuid), bytes) }
+
+priv fn more(sum: u32, bytes: [u8]) -> u32 { std.hash.crc32c_from(sum, bytes) }
+
+/// ext4 keeps the checksum without the last step that others end with.
+priv fn stored(sum: u32) -> u32 { sum ^ 0xffff_ffff }
+
+priv fn word(value: u64) -> [u8; 4] { [(value & 0xff).to_u8(), (value >> 8 & 0xff).to_u8(), (value >> 16 & 0xff).to_u8(), (value >> 24 & 0xff).to_u8()] }
+
+priv fn low(value: u64) -> u32 { (value & 0xffff_ffff).to_u32() }
+
+priv fn high(value: u64) -> u32 { (value >> 32).to_u32() }
+
+priv fn half(value: u64) -> u16 { (value & 0xffff).to_u16() }
+
+priv fn put(mut into: std.bytes.Bytes, at: u64, bytes: [u8]) { let _ = std.slice.copy_bytes(mut into.slice_mut(at, at + bytes.len()), bytes) }
+
+/// The block with the superblock, or with the copy of it that `group` has.
+fn Volume.superblock(volume: Volume, group: u64) -> Vec<u8> {
+    let head = std.bytes.Bytes.zeroed(SUPERBLOCK)
+    let scale: u32 = match volume.block {
+        1024 => 0
+        2048 => 1
+        _ => 2
+    }
+    head.put_u32_le(0x00, low(volume.inodes * volume.groups))
+    head.put_u32_le(0x04, low(volume.blocks))
+    head.put_u32_le(0x0c, low(volume.free))
+    head.put_u32_le(0x10, low(volume.inodes * volume.groups - volume.used_inodes()))
+    head.put_u32_le(0x14, low(volume.first))
+    head.put_u32_le(0x18, scale)
+    head.put_u32_le(0x1c, scale)
+    head.put_u32_le(0x20, low(volume.per_group))
+    head.put_u32_le(0x24, low(volume.per_group))
+    head.put_u32_le(0x28, low(volume.inodes))
+    head.put_u32_le(0x30, volume.time)
+    head.put_u16_le(0x36, 0xffff)
+    head.put_u16_le(0x38, 0xef53)
+    head.put_u16_le(0x3a, 1)
+    head.put_u16_le(0x3c, 1)
+    head.put_u32_le(0x40, volume.time)
+    head.put_u32_le(0x4c, 1)
+    head.put_u32_le(0x54, LOST_NUMBER.to_u32())
+    head.put_u16_le(0x58, INODE.to_u16())
+    head.put_u16_le(0x5a, half(group))
+    head.put_u32_le(0x5c, HAS_JOURNAL | EXTRA_ATTRIBUTES | INDEXED_FOLDERS)
+    head.put_u32_le(0x60, KINDS_IN_FOLDERS | EXTENTS | WIDE_NUMBERS | GROUPED_LISTS | (if volume.is_spread { SPREAD_DESCRIPTORS } else { 0 }))
+    head.put_u32_le(0x64, FEWER_COPIES | LARGE_FILES | HUGE_FILES | MANY_FOLDERS | ROOMY_INODES | CHECKSUMS)
+    put(mut head, 0x68, volume.uuid)
+    put(mut head, 0x78, std.bytes.of_str(volume.label))
+    head.put_u32_le(0xe0, JOURNAL_NUMBER.to_u32())
+    put(mut head, 0xec, volume.hash_seed)
+    put(mut head, 0xfc, [1])
+    put(mut head, 0xfd, [1])
+    head.put_u16_le(0xfe, DESCRIPTOR.to_u16())
+    head.put_u32_le(0x100, ATTRIBUTES_AND_RIGHTS)
+    head.put_u32_le(0x108, volume.time)
+    put(mut head, 0x10c, mapping(volume.journal))
+    head.put_u32_le(0x14c, low(volume.journal.len * volume.block))
+    head.put_u32_le(0x150, high(volume.blocks))
+    head.put_u32_le(0x158, high(volume.free))
+    head.put_u16_le(0x15c, 32)
+    head.put_u16_le(0x15e, 32)
+    head.put_u32_le(0x160, 1)
+    put(mut head, 0x174, [4])
+    put(mut head, 0x175, [1])
+    head.put_u32_le(0x3fc, stored(std.hash.crc32c(head.view_range(0, 0x3fc))))
+    if group > 0 || volume.first > 0 { return head.into_vec() }
+    let whole: Vec<u8> = Vec.filled(SUPERBLOCK, 0)
+    whole.push_bytes(head.view_of())
+    whole
+}
+
+fn Volume.descriptor_block(volume: Volume, index: u64) -> Vec<u8> {
+    let block: Vec<u8> = Vec.with_capacity(volume.block)
+    let count = volume.block / DESCRIPTOR
+    for group in index * count..std.num.min((index + 1) * count, volume.groups) { block.push_bytes(volume.descriptor(group)) }
+    block
+}
+
+priv fn Volume.descriptor(volume: Volume, group: u64) -> Vec<u8> {
+    let entry = std.bytes.Bytes.zeroed(DESCRIPTOR)
+    let used: u64 = if group == 0 { volume.used_inodes() } else { 0 }
+    let has_implied_map = volume.has_implied_map(group)
+    for (at, block) in [(0x00u64, volume.block_map_at(group)), (0x04, volume.inode_map_at(group)), (0x08, volume.table_at(group))] {
+        entry.put_u32_le(at, low(block))
+        entry.put_u32_le(at + 0x20, high(block))
+    }
+    entry.put_u16_le(0x0c, half(volume.group_len(group) - volume.used_in(group)))
+    entry.put_u16_le(0x0e, half(volume.inodes - used))
+    entry.put_u16_le(0x10, if group == 0 { 2 } else { 0 })
+    entry.put_u16_le(0x12, (if group == 0 { 0 } else { NO_INODES_YET }) | (if has_implied_map { IMPLIED_MAP } else { 0 }))
+    entry.put_u16_le(0x1c, half(volume.inodes - used))
+    if !has_implied_map {
+        let sum = stored(volume.salted(volume.block_map(group)))
+        entry.put_u16_le(0x18, half(sum.to_u64()))
+        entry.put_u16_le(0x38, (sum >> 16).to_u16())
+    }
+    if group == 0 {
+        let sum = stored(volume.salted(volume.inode_map().view_of()[..volume.inodes / 8]))
+        entry.put_u16_le(0x1a, half(sum.to_u64()))
+        entry.put_u16_le(0x3a, (sum >> 16).to_u16())
+    }
+    entry.put_u16_le(0x1e, half(stored(more(volume.salted(word(group)), entry.view_of())).to_u64()))
+    entry.into_vec()
+}
+
+/// A bitmap of one block with the bits of `runs` set.
+priv fn Volume.map_of(volume: Volume, runs: [Run]) -> Vec<u8> {
+    let bits: Vec<u8> = Vec.filled(volume.block, 0)
+    for run in runs {
+        let at = run.at
+        let end = run.at + run.len
+        while at < end {
+            if at % 8 == 0 && end - at >= 8 {
+                bits[at / 8] = 0xff
+                at += 8
+            } else {
+                bits[at / 8] |= 1u8 << (at % 8).to_u8()
+                at += 1
+            }
+        }
+    }
+    bits
+}
+
+/// Which blocks of a group are taken. What lies behind the end of the drive counts as taken.
+fn Volume.block_map(volume: Volume, group: u64) -> Vec<u8> {
+    let len = volume.group_len(group)
+    let runs: Vec<Run> = [Run { at: 0, len: volume.front_len(group) + volume.lists_len(group) }, Run { at: len, len: volume.per_group - len }]
+    for run in volume.contents() { runs.push(volume.share_of(run, group)) }
+    volume.map_of(runs)
+}
+
+/// Which inodes of the first group are taken.
+fn Volume.inode_map(volume: Volume) -> Vec<u8> {
+    volume.map_of([Run { at: 0, len: volume.used_inodes() }, Run { at: volume.inodes, len: 8 * volume.block - volume.inodes }])
+}
+
+/// Where the data of an inode is, as the start of an extent tree that needs no more room.
+priv fn mapping(run: Run) -> Vec<u8> {
+    let tree = std.bytes.Bytes.zeroed(MAPPING)
+    let count = blocks_for(run.len, LONGEST_EXTENT)
+    tree.put_u16_le(0, 0xf30a)
+    tree.put_u16_le(2, half(count))
+    tree.put_u16_le(4, 4)
+    for i in 0..count {
+        let at = run.at + i * LONGEST_EXTENT
+        let entry = 12 + 12 * i
+        tree.put_u32_le(entry, low(i * LONGEST_EXTENT))
+        tree.put_u16_le(entry + 4, half(std.num.min(LONGEST_EXTENT, run.len - i * LONGEST_EXTENT)))
+        tree.put_u16_le(entry + 6, half(at >> 32))
+        tree.put_u32_le(entry + 8, low(at))
+    }
+    tree.into_vec()
+}
+
+priv fn Volume.node(volume: Volume, number: u64) -> Option<Node> {
+    match number {
+        ROOT_NUMBER => .Some(Node { mode: 0x41ed, links: 3, owner: volume.owner, size: volume.block, run: volume.root })
+        JOURNAL_NUMBER => .Some(Node { mode: 0x8180, links: 1, owner: Owner {}, size: volume.journal.len * volume.block, run: volume.journal })
+        LOST_NUMBER => .Some(Node { mode: 0x41c0, links: 2, owner: Owner {}, size: LOST_BYTES, run: volume.lost })
+        FILE_NUMBER => {
+            let file = volume.file.clone()?
+            .Some(Node { mode: 0x81a4, links: 1, owner: volume.owner, size: file.bytes.len(), run: volume.note })
+        }
+        _ => .None
+    }
+}
+
+/// One block of the first inode table.
+fn Volume.inode_block(volume: Volume, row: u64) -> Vec<u8> {
+    let block: Vec<u8> = Vec.with_capacity(volume.block)
+    let count = volume.block / INODE
+    for number in row * count + 1..std.num.min((row + 1) * count, volume.used_inodes()) + 1 { block.push_bytes(volume.inode(number)) }
+    block
+}
+
+/// An inode. The reserved ones without a use have nothing but their checksum.
+priv fn Volume.inode(volume: Volume, number: u64) -> Vec<u8> {
+    let entry = std.bytes.Bytes.zeroed(INODE)
+    entry.put_u16_le(0x80, 32)
+    if volume.node(number) is .Some(node) {
+        entry.put_u16_le(0x00, node.mode)
+        entry.put_u16_le(0x02, half(node.owner.user.to_u64()))
+        entry.put_u32_le(0x04, low(node.size))
+        for at in [0x08u64, 0x0c, 0x10, 0x90] { entry.put_u32_le(at, volume.time) }
+        entry.put_u16_le(0x18, half(node.owner.group.to_u64()))
+        entry.put_u16_le(0x1a, node.links)
+        entry.put_u32_le(0x1c, low(node.run.len * volume.block / 512))
+        entry.put_u32_le(0x20, HAS_EXTENTS)
+        put(mut entry, MAPPING_AT, mapping(node.run))
+        entry.put_u16_le(0x78, (node.owner.user >> 16).to_u16())
+        entry.put_u16_le(0x7a, (node.owner.group >> 16).to_u16())
+    }
+    let sum = stored(more(volume.salted_for(number), entry.view_of()))
+    entry.put_u16_le(0x7c, half(sum.to_u64()))
+    entry.put_u16_le(0x82, (sum >> 16).to_u16())
+    entry.into_vec()
+}
+
+/// The start of every checksum that belongs to one inode, whose generation is 0.
+priv fn Volume.salted_for(volume: Volume, number: u64) -> u32 { more(volume.salted(word(number)), word(0)) }
+
+/// One block of a folder with `entries`, the last of which takes the rest of the block.
+priv fn Volume.folder_block(volume: Volume, own: u64, entries: [(u64, str, u8)]) -> Vec<u8> {
+    let block = std.bytes.Bytes.zeroed(volume.block)
+    let end = volume.block - FOLDER_TAIL
+    let at: u64 = 0
+    for i in 0..entries.len() {
+        let (number, name, kind) = entries[i]
+        let len = if i + 1 == entries.len() { end - at } else { 8 + blocks_for(name.len(), 4) * 4 }
+        block.put_u32_le(at, low(number))
+        block.put_u16_le(at + 4, half(len))
+        put(mut block, at + 6, [name.len().to_u8()])
+        put(mut block, at + 7, [kind])
+        put(mut block, at + 8, std.bytes.of_str(name))
+        at += len
+    }
+    block.put_u16_le(end + 4, FOLDER_TAIL.to_u16())
+    put(mut block, end + 7, [0xde])
+    block.put_u32_le(end + 8, stored(more(volume.salted_for(own), block.view_range(0, end))))
+    block.into_vec()
+}
+
+fn Volume.root_folder(volume: Volume) -> Vec<u8> {
+    let entries: Vec<(u64, str, u8)> = [(ROOT_NUMBER, ".", FOLDER), (ROOT_NUMBER, "..", FOLDER), (LOST_NUMBER, "lost+found", FOLDER)]
+    if volume.file is .Some(file) { entries.push((FILE_NUMBER, file.name.clone(), PLAIN_FILE)) }
+    volume.folder_block(ROOT_NUMBER, entries)
+}
+
+fn Volume.lost_folder(volume: Volume, is_first: bool) -> Vec<u8> {
+    let entries: Vec<(u64, str, u8)> = if is_first { [(LOST_NUMBER, ".", FOLDER), (ROOT_NUMBER, "..", FOLDER)] } else { [(0, "", 0)] }
+    volume.folder_block(LOST_NUMBER, entries)
+}
+
+/// The first block of a journal with nothing in it.
+fn Volume.journal_head(volume: Volume) -> Vec<u8> {
+    let head = std.bytes.Bytes.zeroed(SUPERBLOCK)
+    head.put_u32_be(0x00, 0xc03b_3998)
+    head.put_u32_be(0x04, 4)
+    head.put_u32_be(0x0c, low(volume.block))
+    head.put_u32_be(0x10, low(volume.journal.len))
+    head.put_u32_be(0x14, 1)
+    head.put_u32_be(0x18, 1)
+    put(mut head, 0x30, volume.uuid)
+    head.put_u32_be(0x40, 1)
+    head.into_vec()
+}

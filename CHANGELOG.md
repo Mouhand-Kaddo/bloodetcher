@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.1
+
+- Live sticks of Ubuntu 22.04 or Debian 12, or newer, can get room where the system keeps your files and settings after a restart: choose the size under More options, or use `--keep-files 8GB`. The image has to be an `.iso` that is not packed. Other images are refused before anything is erased. Sticks with Debian 13, Ubuntu 24.04 and Ubuntu 26.04 were started in virtual machines and kept their files. No physical computer was tried.
+- Makes sticks that Windows runs from, without installing it, from ISOs of Windows 11 24H2, Windows Server 2025 or newer. It was tried only in virtual machines, with evaluation ISOs of Windows 11 Enterprise LTSC and Windows Server 2025: to the desktop, through a restart, and with power cuts during the first start. With old BIOS it was tried only as far as the first questions Windows asks. Not tried: physical computers, real USB drives, ordinary Windows 11 Home and Pro ISOs, activation, Windows updates, sleep, and moving the stick between computers.
+- The window is light or dark as the computer is set, and follows a change while it is open. It stays dark when the computer does not say.
+- The AppImage can be updated with AppImageUpdate and similar tools, which download only the parts that changed. This starts with this version: the AppImage of 0.1.0 does not know where to look for updates, so download this one by hand.
+- On Windows, a drive with a read-only partition, such as an Ubuntu stick, can be written and formatted again. Version 0.1.0 said that the drive stopped accepting data. The drive is fine.
+- The Linux program loads its bundled library only from its own folder. Version 0.1.0 also looked in `/usr/local/lib`.
+- Makes ext4 by itself, so that formatting as ext4 and room to keep files work on Windows too, and Linux no longer needs e2fsprogs.
+
 ## 0.1.0
 
 The first release. Blood, the language it is written in, is in pre-alpha. Expect rough edges, and keep a backup of what matters.

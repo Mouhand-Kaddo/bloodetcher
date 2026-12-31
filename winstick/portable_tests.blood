@@ -1,0 +1,293 @@
+namespace winstick
+
+priv fn portable_files() -> Vec<windisc.File> {
+    let install = windisc.wim_with([windisc.noise(9_000, 1), windisc.noise(400_000, 2)], 0, ["Windows 11 Home", "Windows 11 Pro"])
+    [if file.path == "sources/boot.wim" { windisc.File { path: file.path.clone(), bytes: windisc.start_wim() } } else { windisc.File { path: file.path.clone(), bytes: file.bytes.clone() } } for file in windisc.windows_files(move install)]
+}
+
+priv fn contents_of(fd: std.os.Fd, image: [u8]) -> Contents needs { std.sys.Fs } fails { Unusable } {
+    recognise_within(fd, image.len(), Limits { whole: MAX_CONTENTS })? ?? Contents { items: [], splits: [] }
+}
+
+test "the editions of an image are known by number, name and size" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(portable_files(), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let contents = contents_of(fd, image)?
+        let editions = contents.editions(fd)?
+        assert editions == [Edition { number: 1, name: "Windows 11 Home", unpacked: 1_000_000_000, kind: "Kind1", build: 26_100 }, Edition { number: 2, name: "Windows 11 Pro", unpacked: 1_000_000_000, kind: "Kind2", build: 26_100 }]
+        assert contents.portable_bytes(editions) > WORKING_ROOM + 1_000_000_000 && contents.install_file()? == "install.wim"
+    }
+}
+
+test "the Windows that starts first is told to leave the disks inside the computer alone, and nothing else in it changes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(portable_files(), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let contents = contents_of(fd, image)?
+        contents.change_start(fd, [ExtraFile { name: "winpeshl.ini", bytes: b"[LaunchApps]" }])?
+        let .Some(i) = contents.find(START_IMAGE) else { fail failed_audit() }
+        let .Amended(amended) = contents.items[i].body else { fail failed_audit() }
+        let made: Vec<u8> = amended.head.clone()
+        made.push_bytes(read_runs(fd, amended.runs)?)
+        made.push_bytes(amended.tail)
+        assert made.len() == contents.items[i].size
+        let before = windisc.start_wim()
+        assert made[WIM_HEADER..before.len()] == before[WIM_HEADER..]
+        let slot = Slot.read(made, WIM_HEAD_TABLE)
+        let table = made[slot.at..slot.at + slot.len]
+        let place = Slot.read(table, 0)
+        let registry = Hive { bytes: made[place.at..place.at + place.len].to_vec() }
+        let .Some(at) = find_number(registry, DISK_FOLDER, DISK_RULE) else { fail failed_audit() }
+        assert registry.bytes[at..at + 4] == [4u8, 0, 0, 0]
+        assert std.crypto.sha1(registry.bytes) == table[30..WIM_RESOURCE]
+        let tree_place = Slot.read(made, WIM_HEAD_BOOT)
+        let tree = made[tree_place.at..tree_place.at + tree_place.len]
+        let .Some(hash_at) = find_hash(tree, REGISTRY_PATH) else { fail failed_audit() }
+        assert tree[hash_at..hash_at + SHA1_LEN] == table[30..WIM_RESOURCE] && std.crypto.sha1(tree) == table[80..100]
+        let .Some(program_at) = find_hash(tree, ["windows", "system32", "winpeshl.ini"]) else { fail failed_audit() }
+        let program = Slot.read(table, table.len() - WIM_RESOURCE)
+        assert made[program.at..program.at + program.len] == b"[LaunchApps]"
+        assert std.crypto.sha1(b"[LaunchApps]") == tree[program_at..program_at + SHA1_LEN] && table[table.len() - SHA1_LEN..] == tree[program_at..program_at + SHA1_LEN]
+        let .Some(replaced) = with_programs(tree, [ExtraFile { name: "WINPESHL.INI", bytes: b"other" }]) else { fail failed_audit() }
+        let .Some(replaced_at) = find_hash(replaced, ["windows", "system32", "winpeshl.ini"]) else { fail failed_audit() }
+        assert replaced[replaced_at..replaced_at + SHA1_LEN] == std.crypto.sha1(b"other")
+    }
+}
+
+test "damage in the image that starts first is refused, never a crash" (seed: u64) {
+    provide { std.sys.Host } {
+        let files = portable_files()
+        for file in mut files {
+            if file.path != "sources/boot.wim" { continue }
+            let at = std.hash.mix64(seed) % file.bytes.len()
+            file.bytes[at] = file.bytes[at] ^ (1 + std.hash.mix64(seed + 1) % 255).to_u8()
+        }
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(files, .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let contents = contents_of(fd, image)?
+        if (try contents.change_start(fd, [ExtraFile { name: "winpeshl.ini", bytes: b"[LaunchApps]" }])) is .Err(problem) { assert problem.message.contains("Download") }
+    }
+}
+
+test "a stick that runs Windows has an MBR, whatever starts it, and leaves unused what that cannot reach" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(portable_files(), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let contents = contents_of(fd, image)?
+        let stick = Stick.plan_portable(contents, fd, 4_000_000_000_000, Recipe { is_ntfs: true, cluster_bytes: 65_536 }, [], [])?
+        let .Some(annex) = stick.annex else { fail failed_audit() }
+        let table = old_partition_list(stick)
+        assert !stick.recipe.starts_bios && table[0] == 0 && table[16] == 0x80 && table[20] == FAT32_KIND
+        assert stick.recipe.is_mbr && annex.first_sector + annex.sectors <= 0x1_0000_0000 && annex.sectors > 0xff00_0000
+    }
+}
+
+test "a stick that runs Windows holds the packed Windows alone on NTFS, and what was put beside it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(portable_files(), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let contents = contents_of(fd, image)?
+        let recipe = Recipe { is_mbr: true, starts_bios: true, is_ntfs: true }
+        let capacity = contents.portable_bytes(contents.editions(fd)?)
+        let stick = Stick.plan_portable(contents, fd, capacity, recipe, [ExtraFile { name: "start.cmd", bytes: b"go" }], [ExtraFile { name: "answers.xml", bytes: b"7" }])?
+        let .Some(annex) = stick.annex else { fail failed_audit() }
+        assert [item.name.clone() for item in annex.contents.items] == ["", "install.wim", STICK_ID, "answers.xml"]
+        assert stick.contents.holds(STICK_ID) && stick.contents.holds("sources/boot.wim") && !stick.contents.holds("setup.exe")
+        assert (stick.layout.clusters - stick.layout.used) * stick.layout.cluster_bytes() >= BOOT_ROOM
+    }
+}
+
+test "a registry file that ends right behind the name of a number is not read past its end" {
+    let bytes = std.bytes.Bytes.zeroed(CELLS_AT + 200)
+    put(mut bytes, 0, b"regf")
+    let value: u64 = 170
+    bytes.put_u32_le(CELLS_AT + 4 + 36, 1)
+    bytes.put_u32_le(CELLS_AT + 4 + 40, 100)
+    bytes.put_u32_le(CELLS_AT + 104, value.to_u32())
+    bytes.put_u16_le(CELLS_AT + value + 4 + 2, 1)
+    bytes.put_u32_le(CELLS_AT + value + 4 + 4, NUMBER_INSIDE.to_u32())
+    put(mut bytes, CELLS_AT + value + 4 + 20, b"x")
+    assert find_number(Hive { bytes: bytes.view_of().to_vec() }, [], "x") == .Some(CELLS_AT + value + 12)
+    assert find_number(Hive { bytes: bytes.view_range(0, CELLS_AT + value + 12).to_vec() }, [], "x").is_none()
+    assert find_number(Hive { bytes: bytes.view_range(0, CELLS_AT + value + 12).to_vec() }, [], "").is_none()
+}
+
+test "folders of the registry that list each other without end are given up on" {
+    let bytes = std.bytes.Bytes.zeroed(CELLS_AT + 400_000)
+    put(mut bytes, 0, b"regf")
+    bytes.put_u32_le(CELLS_AT + 4 + 28, 100)
+    put(mut bytes, CELLS_AT + 104, b"ri\xff\xff")
+    for i in 0..65_535u64 { bytes.put_u32_le(CELLS_AT + 108 + i * 4, 270_000) }
+    put(mut bytes, CELLS_AT + 270_004, b"lh\x00\x40")
+    let begun = provide { std.sys.Host } { std.sys.Clock.now() }
+    assert Hive { bytes: bytes.into_vec() }.folder(0, "services").is_none()
+    assert provide { std.sys.Host } { std.sys.Clock.now() } - begun < 2_000_000_000
+}
+
+priv fn said(name: str, size: str) -> str { "<IMAGE INDEX=\"1\"><TOTALBYTES>$size</TOTALBYTES><DISPLAYNAME>$name</DISPLAYNAME><EDITIONID>Professional</EDITIONID><BUILD>26100</BUILD>" }
+
+test "editions with absurd sizes are refused, and one with an absurd name is numbered" {
+    assert vetted(read_editions(said("N".repeat(300), "5")))?[0].name == "Edition 1"
+    assert (try vetted(read_editions(said("Pro", "18446744073709551615")))).is_err()
+    assert (try vetted(read_editions(said("Pro", "5").repeat(300)))).is_err()
+}
+
+priv fn refused(xml: str, message: str) -> bool { (try vetted(read_editions(xml))) is .Err(problem) && problem.message == message }
+
+test "old Windows, and editions out of order, are refused" {
+    assert refused(said("Pro", "5").replace("26100", "22631"), TOO_OLD) && refused(said("Pro", "5").replace("26100", ""), TOO_OLD)
+    assert refused(said("Pro", "5").replace("INDEX=\"1\"", "INDEX=\"2\""), MIXED_EDITIONS)
+}
+
+test "editions whose names the first start cannot show go by Microsoft's short name, or have to be chosen before" {
+    let home = Edition { number: 1, name: "Windows 11 家庭版", unpacked: 1, kind: "Core" }
+    let pro = Edition { number: 2, name: "Windows 11 专业版", unpacked: 1, kind: "Professional" }
+    assert home.label() == "Core" && can_ask([home.clone(), pro.clone()]) && !can_ask([home.clone(), Edition { kind: "Core", ..pro.clone() }]) && !can_ask([Edition { kind: "", ..pro.clone() }])
+    assert !can_ask([home.clone(), Edition { name: "Windows 11 Pro", ..pro.clone() }]) && can_ask([home.clone()]) && !can_ask([Edition { kind: "K".repeat(201), ..home.clone() }])
+    assert Edition { number: 1, name: "Standard (Desktop)", unpacked: 1 }.label() == "Standard (Desktop)"
+}
+
+priv fn ids_of(stick: Stick, seed: [u8]) -> Vec<Vec<u8>> {
+    [patch.bytes.clone() for patch in stick.finishing_touches(20_000_000_000, seed) if stick.id_places().contains(patch.at)]
+}
+
+test "two sticks get different ids, and both partitions of one the same" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(portable_files(), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let stick = Stick.plan_portable(contents_of(fd, image)?, fd, 20_000_000_000, Recipe { is_ntfs: true }, [], [])?
+        let (one, other) = (ids_of(stick, b"a"), ids_of(stick, b"b"))
+        assert one.len() == 2 && one[0] == one[1] && one[0] != other[0] && one[0][32] == 0x0d
+    }
+}
+
+test "files that FAT32 cannot hold are refused while planning, with either use of NTFS" {
+    let big = Item { size: 1u64 << 32, body: .Copied([Run { at: .None, len: 1u64 << 32 }]), ..folder_item("boot.wim") }
+    let contents = Contents { items: [folder_item(""), folder_item("sources"), Item { parent: 1, ..big }], splits: [] }
+    let .Err(problem) = try Stick.plan(move contents, 64_000_000_000, Recipe { is_ntfs: true }) else { assert false; return }
+    assert problem.message == TOO_BIG_A_FILE
+}
+
+test "the audit notices partitions whose ids differ" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(portable_files(), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let capacity: u64 = 20_000_000_000
+        let stick = Stick.plan_portable(contents_of(fd, image)?, fd, capacity, Recipe { is_ntfs: true }, [], [])?
+        let front: Vec<u8> = []
+        stick.stream(fd, { bytes =>
+            front.push_bytes(bytes)
+            true
+        })?
+        let outside: Vec<Patch> = []
+        for patch in stick.finishing_touches(capacity, b"one drive") {
+            if patch.at + patch.bytes.len() <= front.len() { let _ = std.slice.copy_bytes(mut front.slice_mut(patch.at, patch.at + patch.bytes.len()), patch.bytes) } else { outside.push(patch.clone()) }
+        }
+        assert holds_up(stick, front, outside, capacity)
+        for at in stick.id_places() {
+            front[at] = front[at] ^ 1
+            assert !holds_up(stick, front, outside, capacity)
+            front[at] = front[at] ^ 1
+        }
+    }
+}
+
+priv fn holds_up(stick: Stick, front: [u8], outside: [Patch], capacity: u64) -> bool {
+    (try stick.audit(capacity, { (at: u64, len: u64) -> Option<Vec<u8>> =>
+        if read_drive(front, at, len) is .Some(bytes) { return .Some(bytes) }
+        for patch in outside { if at >= patch.at && at + len <= patch.at + patch.bytes.len() { return .Some(patch.bytes[at - patch.at..at - patch.at + len].to_vec()) } }
+        .None
+    })).is_ok()
+}
+
+/// The files of the start image, with other entries for its programs.
+priv fn tree_with(entries: [u8]) -> Vec<u8> {
+    let image = windisc.start_wim()
+    let place = Slot.read(image, WIM_HEAD_BOOT)
+    let tree = std.bytes.Bytes.from_vec(image[place.at..place.at + place.len].to_vec())
+    let folder = (std.num.max(u32_at(tree.view_of(), 0), 8) + 7) / 8 * 8
+    for step in PROGRAM_FOLDER { folder = find_node(tree.view_of(), std.bytes.load_u64_le(tree.view_of(), folder + 16), step) ?? 0 }
+    tree.put_u64_le(folder + 16, tree.len())
+    tree.push_bytes(entries)
+    tree.push_bytes(Vec.filled(70_000, 0u8))
+    tree.into_vec()
+}
+
+test "programs that claim the bytes behind them as their name, or come in absurd numbers, are refused" {
+    let one = std.bytes.Bytes.from_vec(program_node(Vec.filled(NODE_HASH, 0u8), ExtraFile { name: "a", bytes: [] }))
+    let added = [ExtraFile { name: "b", bytes: b"b" }]
+    assert with_programs(tree_with(one.view_of()), added).is_some()
+    let claimed = std.bytes.Bytes.from_vec(one.view_of().to_vec())
+    claimed.put_u16_le(100, 65_534)
+    assert with_programs(tree_with(claimed.view_of()), added).is_none()
+    let many: Vec<u8> = []
+    for _ in 0..MOST_PROGRAMS { many.push_bytes(one.view_of()) }
+    assert with_programs(tree_with(many), added).is_none()
+}
+
+test "an image that brings a file with the name of our loader cannot take its place" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let files = portable_files()
+        files.push(windisc.File { path: OWN_LOADER, bytes: windisc.noise(700, 3) })
+        let image = windisc.iso(files, .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let recipe = Recipe { is_mbr: true, starts_bios: true }
+        let stick = Stick.plan(contents_of(fd, image)?, 20_000_000_000, recipe)?
+        let .Some(theirs) = stick.contents.find(BIOS_LOADER) else { fail failed_audit() }
+        let .Some(used) = find_loader(stick.contents, stick.layout, stick.recipe) else { fail failed_audit() }
+        assert used.first * SECTOR == stick.layout.place_of(stick.layout.extents[theirs].first)
+        let contents = contents_of(fd, image)?
+        contents.keep_loader() catch { Unusable { message } => { assert message.contains(OWN_LOADER); return } }
+        assert false
+    }
+}
+
+test "an old BIOS gets a loader of its own, which stays where it is when Windows writes bootmgr anew" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(portable_files(), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for starts_bios in [true, false] {
+            let stick = Stick.plan_portable(contents_of(fd, image)?, fd, 20_000_000_000, Recipe { is_mbr: true, is_ntfs: true, starts_bios }, [], [])?
+            assert stick.contents.holds(OWN_LOADER) == starts_bios
+            let front: Vec<u8> = []
+            stick.stream(fd, { bytes =>
+                front.push_bytes(bytes)
+                true
+            })?
+            if !starts_bios { continue }
+            let sector = front[PARTITION_AT..PARTITION_AT + SECTOR]
+            let .Some(theirs) = stick.contents.find(BIOS_LOADER) else { fail failed_audit() }
+            let (first, size) = (u32_at(sector, LOADER_PLACE_AT) * SECTOR, stick.contents.items[theirs].size)
+            let bootmgr = stick.layout.place_of(stick.layout.extents[theirs].first)
+            assert (first >= bootmgr + size || first + size <= bootmgr) && size > 0 && front[first..first + size] == front[bootmgr..bootmgr + size]
+        }
+    }
+}

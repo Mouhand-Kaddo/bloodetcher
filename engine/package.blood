@@ -7,7 +7,10 @@ Package {
         Dep { name: "source" }
         Dep { name: "winstick" }
         Dep { name: "setupanswers" }
+        Dep { name: "firststart" }
         Dep { name: "blank" }
+        Dep { name: "ext4" }
+        Dep { name: "livestick" }
         Dep { name: "xz", source: .Blood }
         Dep { name: "win", allow_ffi: true }
     ]

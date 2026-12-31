@@ -45,10 +45,23 @@ ln -s usr/share/icons/hicolor/scalable/apps/bloodetcher.svg "$appdir/bloodetcher
 rsvg-convert --width 256 --height 256 assets/icon.svg --output "$appdir/.DirIcon"
 find "$appdir" -exec touch --no-dereference --date="@$SOURCE_DATE_EPOCH" {} +
 mksquashfs "$appdir" "$work/payload" -quiet -no-progress -root-owned -noappend -comp zstd
-cat /opt/tools/runtime "$work/payload" >"/release/BloodEtcher-$version-x86_64.AppImage"
-chmod 755 "/release/BloodEtcher-$version-x86_64.AppImage"
+update='gh-releases-zsync|Mouhand-Kaddo|bloodetcher|latest-all|BloodEtcher-*-x86_64.AppImage.zsync'
+cp /opt/tools/runtime "$work/runtime"
+readelf --sections --wide "$work/runtime" | sed -n 's/^ *\[ *[0-9]*\] \.upd_info  *PROGBITS  *[0-9a-f]* \([0-9a-f]*\) \([0-9a-f]*\) .*/\1 \2/p' >"$work/update-field"
+read -r offset size <"$work/update-field"
+if [ "${#update}" -ge "$((0x$size))" ]; then
+  echo "assemble: the AppImage runtime has no room for the update information" >&2
+  exit 1
+fi
+printf %s "$update" | dd of="$work/runtime" bs=1 seek="$((0x$offset))" conv=notrunc status=none
+appimage=BloodEtcher-$version-x86_64.AppImage
+cat "$work/runtime" "$work/payload" >"/release/$appimage"
+chmod 755 "/release/$appimage"
+touch --date="@$SOURCE_DATE_EPOCH" "/release/$appimage"
+(cd /release && zsyncmake -u "$appimage" -o "$appimage.zsync" "$appimage")
 
 cp packaging/third-party/appimage-runtime.txt THIRD_PARTY.md /release/
 packaging/fill packaging/aur /release/aur "TARBALL=/release/$folder.tar.gz"
 (cd /release && sha256sum BloodEtcher-* bloodetcher* >SHA256SUMS)
+packaging/check /release
 chown -R "$OWNER" /release

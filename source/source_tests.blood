@@ -434,3 +434,15 @@ test "a packed Windows ISO is recognised and unpacks to the same ISO, whatever p
         }
     }
 }
+
+test "a live image can keep files on every system, unless it is packed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/live.iso", windisc.live_disc("Official Debian GNU/Linux Live 13.8.0", "linux /live/vmlinuz boot=live quiet\n"))?
+        let live = inspect("${dir.path()}/live.iso")?
+        assert live.keeps_files && live.room_reach == 2_199_023_255_552
+        std.sys.Fs.write("${dir.path()}/other.img", windisc.noise(4096, 3))?
+        assert !inspect("${dir.path()}/other.img")?.keeps_files
+    }
+}

@@ -1,0 +1,42 @@
+/// Writes what a stick needs to turn itself into a running Windows the first time a computer starts from it.
+/// Only Microsoft's own tools from the image do the work, and only on the disk that the computer started from.
+namespace firststart
+
+priv const ANSWERS_FILE: str = "answers.xml"
+priv const SCRIPT_FILE: str = "bloodetcher.cmd"
+priv const DEVICES_FILE: str = "bloodetcher.xml"
+
+/// Windows starts what this file lists instead of its own Setup, which would look for answers on every drive.
+priv const LAUNCH_FILE: str = "winpeshl.ini"
+priv const LAUNCH: str = "[LaunchApps]\r\n%SYSTEMROOT%\\System32\\cmd.exe, /c %SYSTEMROOT%\\System32\\bloodetcher.cmd\r\n"
+
+/// One edition of Windows inside the image, by the number Microsoft's tools know it by.
+@derive(Eq, Show)
+pub struct Edition { pub number: u64, pub name: str }
+
+/// What the first start has to know.
+pub struct Plan {
+    /// The packed Windows in the top folder of the NTFS partition, such as `install.wim`.
+    pub install_file: str
+    pub editions: Vec<Edition>
+    /// The number of the chosen edition, or 0 to ask at the first start.
+    pub edition: u64
+    pub starts_bios: bool
+    pub setup: etch.SetupAnswers
+}
+
+pub struct File { pub name: str, pub bytes: Vec<u8> }
+
+/// What goes among the programs of the Windows that starts first, and what goes beside the packed Windows.
+pub struct Files { pub inside: Vec<File>, pub windows: Vec<File> }
+
+pub fn files(plan: Plan) -> Files fails { setupanswers.Refused } {
+    Files {
+        inside: [
+            File { name: LAUNCH_FILE, bytes: std.bytes.of_str(LAUNCH) }
+            File { name: SCRIPT_FILE, bytes: std.bytes.of_str(script(plan).replace("\n", "\r\n")) }
+            File { name: DEVICES_FILE, bytes: std.bytes.of_str(setupanswers.empty_start_file()) }
+        ]
+        windows: [File { name: ANSWERS_FILE, bytes: std.bytes.of_str(setupanswers.own_answer_file(plan.setup)?) }]
+    }
+}

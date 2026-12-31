@@ -1,0 +1,5 @@
+Package {
+    name: "livestick"
+    deps: [Dep { name: "blank" }]
+    test_deps: [Dep { name: "windisc" }]
+}

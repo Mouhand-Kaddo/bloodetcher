@@ -95,6 +95,8 @@ pub shareable extern service Win32 {
     @target(os: "windows")
     priv fn home_region(mut into: [u8], mut len: u32) -> u32 = "bloodetcher_region"
     @target(os: "windows")
+    priv fn apps_use_light(mut value: u32) -> u32 = "bloodetcher_apps_use_light"
+    @target(os: "windows")
     priv fn amd_effort(mut at: u64, mut spent: u64) -> u32 = "bloodetcher_amd_effort"
     @target(os: "windows")
     priv fn input_ready(wait_ms: u32) -> u32 = "bloodetcher_input_ready"
@@ -335,6 +337,14 @@ pub fn home_region() -> Option<str> needs { Win32 } {
         let len: u32 = 0
         if Win32.home_region(mut bytes, mut len) != 0 { return .None }
         .Some(std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()]))
+    } else { .None }
+}
+
+/// The number Windows keeps for "Choose your app mode", or nothing when it keeps none.
+pub fn apps_use_light() -> Option<u32> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let value: u32 = 0
+        if Win32.apps_use_light(mut value) == 0 { .Some(value) } else { .None }
     } else { .None }
 }
 

@@ -1,0 +1,144 @@
+namespace livestick
+
+priv const INFO: str = ".disk/info"
+priv const LONGEST_TEXT: u64 = 1_048_576
+/// The part of a disc that holds partition tables and never files.
+priv const FRONT: u64 = 32_768
+priv const OLDEST_UBUNTU: u64 = 22
+priv const OLDEST_DEBIAN: u64 = 12
+priv const DEBIAN_LIVE: str = "Official Debian GNU/Linux Live "
+priv const CHECKSUM_LISTS: [str; 2] = ["md5sum.txt", "sha256sum.txt"]
+
+/// The live systems known to keep files, each in its own way.
+@derive(Copy, Eq, Show)
+pub enum Family { Ubuntu, Debian }
+
+/// One start menu, as it is and as it has to be.
+priv struct Menu { path: str, found: Found, before: Vec<u8>, after: Vec<u8> }
+
+/// A live image that can keep files on the stick it starts from.
+pub struct Live { pub family: Family, pub size: u64, priv menus: Vec<Menu>, priv front: Vec<u8> }
+
+/// The name by which the live system finds the partition.
+pub fn Family.label(family: Family) -> str {
+    match family {
+        .Ubuntu => "writable"
+        .Debian => "persistence"
+    }
+}
+
+/// The file that tells Debian what to keep: everything.
+pub fn Family.instructions(family: Family) -> Option<(str, str)> {
+    match family {
+        .Ubuntu => .None
+        .Debian => .Some(("persistence.conf", "/ union\n"))
+    }
+}
+
+/// Recognises a live image by what it says about itself and by start menus that can be changed. Nothing for all others.
+pub fn recognise(fd: std.os.Fd, size: u64) -> Option<Live> needs { std.sys.Fs } {
+    let info = std.text.from_utf8_lossy(text_of(fd, size, find_file(fd, size, INFO)?)?)
+    let family = family_of(info)?
+    let menus: Vec<Menu> = [changed_menu(fd, size, "boot/grub/grub.cfg", family)?]
+    if family is .Debian && find_file(fd, size, "isolinux/isolinux.bin").is_some() { menus.push(changed_menu(fd, size, "isolinux/live.cfg", family)?) }
+    let front = read_whole(fd, 0, FRONT)?
+    if add_partition(front, Room { at: size, len: 0 }, size, b"").is_none() { return .None }
+    .Some(Live { family, size, menus: move menus, front: move front })
+}
+
+priv fn family_of(info: str) -> Option<Family> {
+    let words = std.text.split(info, " ")
+    let flavour = std.text.ascii_lower_str(words[0])
+    if flavour.contains("buntu") && !flavour.contains("server") {
+        let version = [major(word) for word in words if major(word) > 0]
+        return if !version.is_empty() && version[0] >= OLDEST_UBUNTU { .Some(.Ubuntu) } else { .None }
+    }
+    if major(info.strip_prefix(DEBIAN_LIVE) ?? "") >= OLDEST_DEBIAN { .Some(.Debian) } else { .None }
+}
+
+priv fn major(version: str) -> u64 { std.text.parse_u64(std.text.split(version, ".")[0]) ?? 0 }
+
+priv fn text_of(fd: std.os.Fd, size: u64, found: Found) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if found.len > LONGEST_TEXT || found.at > size || found.len > size - found.at { return .None }
+    read_whole(fd, found.at, found.len)
+}
+
+/// The menu with the option that keeps files. Nothing when it does not fit where the menu is on the disc.
+priv fn changed_menu(fd: std.os.Fd, size: u64, path: str, family: Family) -> Option<Menu> needs { std.sys.Fs } {
+    let found = find_file(fd, size, path)?
+    let before = text_of(fd, size, found)?
+    let after = std.bytes.of_str(with_option((try std.text.from_utf8(before)).ok()?, family)?)
+    let room = sectors_for(found.len)
+    if after.len() > room || room > size - found.at { return .None }
+    let rest = read_whole(fd, found.at + found.len, room - found.len)?
+    if rest.any({ byte => byte != 0 }) { return .None }
+    .Some(Menu { path: path.clone(), found, before: move before, after: move after })
+}
+
+priv fn sectors_for(len: u64) -> u64 { (len + DISC_SECTOR - 1) / DISC_SECTOR * DISC_SECTOR }
+
+/// Adds the kernel option to every entry that starts the live system, or answers nothing when there is none.
+priv fn with_option(menu: str, family: Family) -> Option<str> {
+    let is_changed = false
+    let lines: Vec<str> = []
+    for line in std.text.split(menu, "\n") {
+        let changed = if line.trim().starts_with("#") { line.clone() } else { line_with_option(line, family) }
+        if changed != line { is_changed = true }
+        lines.push(changed)
+    }
+    if is_changed { .Some(std.text.join(lines, "\n")) } else { .None }
+}
+
+priv fn line_with_option(line: str, family: Family) -> str {
+    let (sign, anchor, replacement) = match family {
+        .Ubuntu => ("/casper/vmlinuz", " ---", " persistent ---")
+        .Debian => ("boot=live", "boot=live", "boot=live persistence")
+    }
+    if !line.contains(sign) || line.contains(" persisten") { return line.clone() }
+    let at = std.text.find(line, anchor) ?? line.len()
+    if at == line.len() { return line.clone() }
+    "${line[..at]}$replacement${line[at + anchor.len()..]}"
+}
+
+/// Whole disc sectors to put over the written image: the menus, their new lengths, and their entries in the disc's own checksum lists.
+pub fn Live.changes(live: Live, fd: std.os.Fd, md5: |[u8]| -> str from {}) -> Option<Vec<blank.Stretch>> needs { std.sys.Fs } {
+    let sectors: Map<u64, Vec<u8>> = Map.new()
+    for menu in live.menus {
+        overlay(fd, mut sectors, menu.found.at, menu.after)?
+        for record in menu.found.records {
+            let len = std.bytes.Bytes.new()
+            len.push_u32_le(menu.after.len().to_u32())
+            len.push_u32_be(menu.after.len().to_u32())
+            overlay(fd, mut sectors, record + 10, len.view_of())?
+        }
+        for list in CHECKSUM_LISTS {
+            let .Some(found) = find_file(fd, live.size, list) else { continue }
+            let is_md5 = list == "md5sum.txt"
+            let old = if is_md5 { md5(menu.before) } else { std.enc.hex_str(std.crypto.sha256(menu.before)) }
+            let new = if is_md5 { md5(menu.after) } else { std.enc.hex_str(std.crypto.sha256(menu.after)) }
+            let text = text_of(fd, live.size, found)?
+            let at = std.bytes.find(text, 0, text.len(), std.bytes.of_str("$old  ./${menu.path}\n"))
+            if at < text.len() && new.len() == old.len() { overlay(fd, mut sectors, found.at + at, std.bytes.of_str(new))? }
+        }
+    }
+    let stretches: Vec<blank.Stretch> = []
+    sectors.for_each { at, bytes => stretches.push(blank.Stretch { at, len: DISC_SECTOR, bytes: bytes.clone() }) }
+    .Some(stretches)
+}
+
+priv fn overlay(fd: std.os.Fd, mut sectors: Map<u64, Vec<u8>>, at: u64, bytes: [u8]) -> Option<()> needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let start = (at + done) / DISC_SECTOR * DISC_SECTOR
+        let inside = at + done - start
+        let len = std.num.min(DISC_SECTOR - inside, bytes.len() - done)
+        let sector = match sectors.remove(start) {
+            .Some(known) => known
+            .None => read_whole(fd, start, DISC_SECTOR)?
+        }
+        for i in 0..len { sector[inside + i] = bytes[done + i] }
+        sectors.insert(start, move sector)
+        done += len
+    }
+    .Some(())
+}

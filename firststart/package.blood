@@ -1,0 +1,4 @@
+Package {
+    name: "firststart"
+    deps: [Dep { name: "etch" }, Dep { name: "setupanswers" }]
+}

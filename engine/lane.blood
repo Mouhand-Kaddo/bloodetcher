@@ -99,6 +99,7 @@ pub linear struct Lane {
     sector: Option<u64>
     plan: Plan
     stick: Shared<Option<winstick.Stick>>
+    keeping: Shared<Option<Keeping>>
     inbox: std.sync.Channel<Parcel>
     empties: std.sync.Sink<Buffer>
     desk: Desk
@@ -106,9 +107,10 @@ pub linear struct Lane {
 
 /// Closes the drive and hands every waiting buffer back.
 pub fn Lane.abandon(move lane: Lane) needs { std.sys.Fs } {
-    let Lane { fd, stick, inbox, empties, desk, .. } = move lane
+    let Lane { fd, stick, keeping, inbox, empties, desk, .. } = move lane
     close_shared(move fd)
     Shared.release(move stick)
+    Shared.release(move keeping)
     std.sync.Channel.close_drain(move inbox) { move parcel => discard(move parcel, empties) }
     std.sync.Sink.release(move empties)
     desk.release()
@@ -128,12 +130,12 @@ priv fn lone_lane(move opened: Opened, plan: Plan, desk: Desk) -> Lane {
     let empties = unused.sink()
     std.sync.Channel.release(move unused)
     Lane {
-        index, drive: move drive, fd: Shared.new(move fd), is_direct, sector, plan, stick: Shared.new(Option<winstick.Stick>.None)
+        index, drive: move drive, fd: Shared.new(move fd), is_direct, sector, plan, stick: Shared.new(Option<winstick.Stick>.None), keeping: Shared.new(Option<Keeping>.None)
         inbox: std.sync.Channel.new(0), empties: move empties, desk: desk.share()
     }
 }
 
-priv fn tend(move lane: Lane) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, Media } {
+priv fn tend(move lane: Lane) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc, Media } {
     see_through(move lane) { (at_work: Lane, mut gauge: Gauge) -> Result<(), Setback> => try put_image(at_work, mut gauge) }
 }
 
@@ -212,6 +214,8 @@ priv fn eject_or_warn(drive: etch.Drive) needs { std.sys.Process, std.sys.Stdio 
 
 priv fn put_image(lane: Lane, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } fails { Setback } {
     check_sectors(lane.drive, lane.sector, lane.stick.with { planned => planned.is_some() })?
+    let rooms = prepare_room(lane)?
+    defer release_rooms(move rooms)
     let digests = write_image(lane, mut gauge)?
     let written = gauge.bytes
     if lane.plan.is_full { blank_rest(lane, written, mut gauge)? }
@@ -224,6 +228,7 @@ priv fn put_image(lane: Lane, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Cloc
         verify_image(lane, move digests, written, mut gauge)?
     }
     finish_stick(lane)?
+    for canvas in rooms.view_linear() { finish_room(lane, canvas)? }
 }
 
 /// Overwrites everything after the first `written` bytes, so that nothing of what was on the drive is left.

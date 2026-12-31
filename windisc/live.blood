@@ -1,0 +1,67 @@
+namespace windisc
+
+priv const LIVE_BYTES: u64 = 2_097_152
+/// Stands in the disc's checksum list where the MD5 of its start menu belongs.
+pub const FAKE_MD5: str = "0123456789abcdef0123456789abcdef"
+
+priv fn disc_record(name: [u8], sector: u64, len: u64, is_folder: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(33 + name.len() + (name.len() + 1) % 2)
+    let _ = std.slice.copy_bytes(mut out.slice_mut(33, 33 + name.len()), name)
+    out.put_u32_le(2, sector.to_u32())
+    out.put_u32_le(10, len.to_u32())
+    out.put_u16_le(25, if is_folder { 2 } else { 0 })
+    let bytes = out.into_vec()
+    bytes[0] = bytes.len().to_u8()
+    bytes[32] = name.len().to_u8()
+    bytes
+}
+
+priv fn spelled(name: str, is_joliet: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for byte in std.bytes.of_str(name) {
+        if is_joliet { out.push(0) }
+        out.push(byte)
+    }
+    out
+}
+
+priv fn put_at(mut disc: Vec<u8>, at: u64, bytes: [u8]) { for i in 0..bytes.len() { disc[at + i] = bytes[i] } }
+
+/// Where the disc keeps the length of its start menu: in two trees for the whole disc and in two for its first partition.
+pub const MENU_RECORDS: [u64; 4] = [23 * BLOCK, 27 * BLOCK, 39 * BLOCK, 43 * BLOCK]
+pub const INFO_BLOCK: u64 = 60
+pub const MENU_BLOCK: u64 = 61
+pub const LIST_BLOCK: u64 = 62
+
+/// A disc with its directory trees, a start menu, the disc's name and a checksum list.
+pub fn live_disc(info: str, menu: str) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(LIVE_BYTES, 0u8)
+    let list = "$FAKE_MD5  ./boot/grub/grub.cfg\n"
+    for base in [0u64, 16] {
+        for tree in 0..2u64 { put_tree(mut bytes, base, tree == 1, info.len(), menu.len(), list.len()) }
+        put_at(mut bytes, (base + 18) * BLOCK, b"\xffCD001")
+    }
+    put_at(mut bytes, INFO_BLOCK * BLOCK, std.bytes.of_str(info))
+    put_at(mut bytes, MENU_BLOCK * BLOCK, std.bytes.of_str(menu))
+    put_at(mut bytes, LIST_BLOCK * BLOCK, std.bytes.of_str(list))
+    put_at(mut bytes, 446, b"\x80\x00\x01\x00\x00\xfe\xff\xff\x40\x00\x00\x00\x00\x08\x00\x00")
+    put_at(mut bytes, 510, b"\x55\xaa")
+    bytes
+}
+
+/// Lists the same files once more, with every place counted from `base`.
+priv fn put_tree(mut bytes: Vec<u8>, base: u64, is_joliet: bool, info_len: u64, menu_len: u64, list_len: u64) {
+    let at = (base + if is_joliet { 17 } else { 16 }) * BLOCK
+    let folders = if is_joliet { 24u64 } else { 20 }
+    let here = (base + folders) * BLOCK
+    put_at(mut bytes, at, if is_joliet { b"\x02CD001" } else { b"\x01CD001" })
+    if is_joliet { put_at(mut bytes, at + 88, b"%/E") }
+    put_at(mut bytes, at + 156, disc_record(b"\x00", folders, BLOCK, true))
+    let root = disc_record(spelled(".disk", is_joliet), folders + 1, BLOCK, true)
+    root.push_bytes(disc_record(spelled("boot", is_joliet), folders + 2, BLOCK, true))
+    root.push_bytes(disc_record(spelled("md5sum.txt;1", is_joliet), LIST_BLOCK - base, list_len, false))
+    put_at(mut bytes, here, root)
+    put_at(mut bytes, here + BLOCK, disc_record(spelled("info", is_joliet), INFO_BLOCK - base, info_len, false))
+    put_at(mut bytes, here + 2 * BLOCK, disc_record(spelled("grub", is_joliet), folders + 3, BLOCK, true))
+    put_at(mut bytes, here + 3 * BLOCK, disc_record(spelled("grub.cfg", is_joliet), MENU_BLOCK - base, menu_len, false))
+}

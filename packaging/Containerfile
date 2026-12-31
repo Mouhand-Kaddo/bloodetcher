@@ -1,6 +1,6 @@
 FROM ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
 RUN apt-get update -qq \
- && apt-get install -y -qq --no-install-recommends ca-certificates curl file git unzip xz-utils squashfs-tools desktop-file-utils appstream \
+ && apt-get install -y -qq --no-install-recommends ca-certificates curl file git unzip xz-utils squashfs-tools libarchive-tools desktop-file-utils appstream \
       libwayland-dev libxcb1-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev pkg-config librsvg2-bin >/dev/null \
  && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/llvm.asc \
  && echo "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d  /etc/apt/trusted.gpg.d/llvm.asc" | sha256sum -c - \
@@ -12,7 +12,10 @@ RUN apt-get update -qq \
 RUN mkdir /opt/tools && cd /opt/tools \
  && curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_Linux_x86_64.tar.gz -o nfpm.tar.gz \
  && curl -fsSL https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 -o runtime \
+ && curl -fsSL https://launchpad.net/ubuntu/+archive/primary/+files/zsync_0.6.2-3ubuntu1_amd64.deb -o zsync.deb \
  && echo "494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15  nfpm.tar.gz" | sha256sum -c - \
  && echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime" | sha256sum -c - \
+ && echo "abe0e8d49e237682c51dd83006d6861cfc5d35abc30b4316afb94ca8ea9f5178  zsync.deb" | sha256sum -c - \
+ && dpkg --install zsync.deb \
  && tar xzf nfpm.tar.gz -C /usr/local/bin nfpm \
- && rm nfpm.tar.gz
+ && rm nfpm.tar.gz zsync.deb

@@ -1,0 +1,93 @@
+namespace windisc
+
+priv const REGISTRY_FOLDERS: [str; 4] = ["ControlSet001", "Services", "partmgr", "Parameters"]
+priv const REGISTRY_FILE: [str; 4] = ["Windows", "System32", "config", "SYSTEM"]
+priv const FIRST_CELL: u64 = 32
+priv const NODE_LEN: u64 = 152
+
+/// A start image whose registry tells Windows to open every disk it finds, as Microsoft's does.
+pub fn start_wim() -> Vec<u8> {
+    let hive = registry()
+    let tree = file_tree(REGISTRY_FILE, std.crypto.sha1(hive))
+    let out = std.bytes.Bytes.zeroed(WIM_HEADER)
+    let table = std.bytes.Bytes.new()
+    for (bytes, flags) in [(hive, 0u64), (tree, 2u64)] {
+        table.push_u64_le(bytes.len() | (flags << 56))
+        table.push_u64_le(out.len())
+        table.push_u64_le(bytes.len())
+        table.push_u16_le(1)
+        table.push_u32_le(1)
+        table.push_bytes(std.crypto.sha1(bytes))
+        out.push_bytes(bytes)
+    }
+    let table_at = out.len()
+    out.push_bytes(table.view_of())
+    overwrite(mut out, 0, b"MSWIM\0\0\0")
+    out.put_u32_le(8, WIM_HEADER.to_u32())
+    out.put_u32_le(12, 0x10d00)
+    out.put_u32_le(16, 0x40002)
+    out.put_u32_le(20, 32768)
+    out.put_u16_le(40, 1)
+    out.put_u16_le(42, 1)
+    out.put_u32_le(44, 1)
+    put_slot(mut out, 48, table_at, out.len())
+    overwrite(mut out, 96, table.view_range(WIM_ENTRY, WIM_ENTRY + 24))
+    out.into_vec()
+}
+
+/// A registry file with one number called SanPolicy, set to 1.
+priv fn registry() -> Vec<u8> {
+    let cells = std.bytes.Bytes.zeroed(FIRST_CELL)
+    let value = push_cell(mut cells, 20 + 9)
+    overwrite(mut cells, value + 4, b"vk\x09\x00\x04\x00\x00\x80\x01\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00SanPolicy")
+    let list = push_cell(mut cells, 4)
+    cells.put_u32_le(list + 4, value.to_u32())
+    let below: u64 = 0
+    for i in 0..REGISTRY_FOLDERS.len() + 1 {
+        let name = if i == REGISTRY_FOLDERS.len() { "ROOT" } else { REGISTRY_FOLDERS[REGISTRY_FOLDERS.len() - 1 - i] }
+        let node = push_cell(mut cells, 76 + name.len())
+        overwrite(mut cells, node + 4, b"nk")
+        cells.put_u16_le(node + 4 + 72, name.len().to_u16())
+        overwrite(mut cells, node + 4 + 76, std.bytes.of_str(name))
+        cells.put_u32_le(node + 4 + 28, below.to_u32())
+        cells.put_u32_le(node + 4 + 36, if i == 0 { 1 } else { 0 })
+        cells.put_u32_le(node + 4 + 40, list.to_u32())
+        below = push_cell(mut cells, 12)
+        overwrite(mut cells, below + 4, b"lh\x01\x00")
+        cells.put_u32_le(below + 8, node.to_u32())
+    }
+    let file = std.bytes.Bytes.zeroed(4096)
+    overwrite(mut file, 0, b"regf")
+    file.put_u32_le(36, std.bytes.load_u32_le(cells.view_of(), below + 8))
+    file.push_bytes(cells.view_of())
+    file.into_vec()
+}
+
+priv fn push_cell(mut cells: std.bytes.Bytes, len: u64) -> u64 {
+    let at = cells.len()
+    cells.resize(at + (4 + len + 7) / 8 * 8, 0)
+    at
+}
+
+/// The folders on the way to one file, and what the SHA-1 of that file is.
+priv fn file_tree(path: [str], hash: [u8]) -> Vec<u8> {
+    let tree = std.bytes.Bytes.zeroed(8)
+    tree.put_u32_le(0, 8)
+    push_node(mut tree, "", 8 + NODE_LEN + 8, hash[..0])
+    for i in 0..path.len() {
+        let is_file = i + 1 == path.len()
+        push_node(mut tree, path[i], if is_file { 0 } else { tree.len() + NODE_LEN + 8 }, if is_file { hash } else { hash[..0] })
+    }
+    tree.into_vec()
+}
+
+/// One entry and the mark that its folder ends there.
+priv fn push_node(mut tree: std.bytes.Bytes, name: str, below: u64, hash: [u8]) {
+    let at = tree.len()
+    tree.resize(at + NODE_LEN + 8, 0)
+    tree.put_u64_le(at, NODE_LEN)
+    tree.put_u64_le(at + 16, below)
+    overwrite(mut tree, at + 64, hash)
+    tree.put_u16_le(at + 100, (name.len() * 2).to_u16())
+    for i in 0..name.len() { tree.put_u16_le(at + 102 + i * 2, name.byte(i).to_u16()) }
+}

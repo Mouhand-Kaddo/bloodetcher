@@ -1,0 +1,233 @@
+/// Changes the small Windows that a stick starts first, so that it runs only what we put into it and leaves the disks
+/// inside the computer alone.
+/// Left as it is, it opens every disk it finds, which writes to them before anything was asked.
+namespace winstick
+
+priv const START_IMAGE: str = "sources/boot.wim"
+priv const DISK_FOLDER: [str; 4] = ["controlset001", "services", "partmgr", "parameters"]
+priv const DISK_RULE: str = "sanpolicy"
+priv const LEAVE_INSIDE_DISKS: u8 = 4
+priv const PROGRAM_FOLDER: [str; 2] = ["windows", "system32"]
+priv const REGISTRY_PATH: [str; 4] = ["windows", "system32", "config", "system"]
+priv const WIM_HEAD_PACKING: u32 = 0x40000
+priv const WIM_HEAD_CHUNK: u64 = 20
+priv const WIM_IS_BOOT_LEN: u64 = 24
+priv const NODE_HEAD: u64 = 102
+priv const NODE_HASH: u64 = 64
+priv const STREAM_HEAD: u64 = 38
+priv const STREAM_HASH: u64 = 16
+/// How much of the Windows that starts first may be read, packed and unpacked together.
+priv const MOST_STARTED: u64 = 268_435_456
+priv const MOST_NODES: u64 = 1_000_000
+priv const MOST_PROGRAMS: u64 = 100_000
+priv const UNKNOWN_START: str = "Windows cannot run from a stick made from this image, because it starts in a way BloodEtcher does not know. Download the ISO from Microsoft instead."
+
+/// A file of the image with some bytes in front replaced and others added behind it.
+priv struct Amended { head: Vec<u8>, runs: Vec<Run>, tail: Vec<u8> }
+
+fn Amended.len(amended: Amended) -> u64 {
+    let len = amended.head.len() + amended.tail.len()
+    for run in amended.runs { len += run.len }
+    len
+}
+
+/// Puts `programs` beside those of the Windows that the stick starts first, in place of any with the same name, and
+/// makes it keep its hands off the disks inside the computer.
+pub fn Contents.change_start(mut contents: Contents, fd: std.os.Fd, programs: [ExtraFile]) needs { std.sys.Fs } fails { Unusable } {
+    let .Some(i) = contents.find(START_IMAGE) else { fail Unusable { message: UNKNOWN_START } }
+    let .Copied(runs) = contents.items[i].body else { fail Unusable { message: UNKNOWN_START } }
+    let amended = quiet_start(fd, runs, contents.items[i].size, programs)?
+    contents.items[i].size = amended.len()
+    contents.items[i].body = .Amended(move amended)
+}
+
+priv fn quiet_start(fd: std.os.Fd, runs: [Run], size: u64, programs: [ExtraFile]) -> Amended needs { std.sys.Fs } fails { Unusable } {
+    if size < WIM_HEADER { fail damaged() }
+    let left = Allowance { steps: MOST_STEPS, bytes: MOST_STARTED }
+    let head = std.bytes.Bytes.from_vec(read_runs(fd, cut(runs, 0, WIM_HEADER, mut left)?)?)
+    let is_known = std.bytes.starts_with(head.view_of(), b"MSWIM\0\0\0") && u16_at(head.view_of(), WIM_HEAD_PARTS) == 1
+        && (std.bytes.load_u32_le(head.view_of(), WIM_HEAD_FLAGS) & WIM_HEAD_PACKING) != 0 && u32_at(head.view_of(), WIM_HEAD_CHUNK) == CHUNK
+    if !is_known { fail Unusable { message: UNKNOWN_START } }
+    let table = std.bytes.Bytes.from_vec(read_slot(fd, runs, size, Slot.read(head.view_of(), WIM_HEAD_TABLE), mut left)?)
+    let boot = head.view_range(WIM_HEAD_BOOT, WIM_HEAD_BOOT + WIM_IS_BOOT_LEN).to_vec()
+    let .Some(tree_entry) = entry_where(table.view_of(), { entry => entry[8..16] == boot[8..16] }) else { fail Unusable { message: UNKNOWN_START } }
+    let tree = unpack_resource(fd, runs, size, table.view_range(tree_entry, tree_entry + WIM_RESOURCE), mut left)?
+    let .Some(hash_at) = find_hash(tree, REGISTRY_PATH) else { fail Unusable { message: UNKNOWN_START } }
+    let hash = tree[hash_at..hash_at + SHA1_LEN].to_vec()
+    let .Some(registry_entry) = entry_where(table.view_of(), { entry => entry[30..WIM_RESOURCE] == hash }) else { fail damaged() }
+    let hive = Hive { bytes: unpack_resource(fd, runs, size, table.view_range(registry_entry, registry_entry + WIM_RESOURCE), mut left)? }
+    let .Some(rule_at) = find_number(hive, DISK_FOLDER, DISK_RULE) else { fail Unusable { message: UNKNOWN_START } }
+    hive.bytes[rule_at] = LEAVE_INSIDE_DISKS
+    let new_hash = std.crypto.sha1(hive.bytes)
+    for i in 0..SHA1_LEN { tree[hash_at + i] = new_hash[i] }
+
+    let .Some(changed) = with_programs(tree, programs) else { fail Unusable { message: UNKNOWN_START } }
+    tree = move changed
+
+    let tail = std.bytes.Bytes.new()
+    for program in programs {
+        let entry = table.len()
+        table.push_bytes(Vec.filled(WIM_RESOURCE, 0u8))
+        point_entry(mut table, entry, size + tail.len(), program.bytes, 0)
+        table.put_u16_le(entry + 24, 1)
+        table.put_u32_le(entry + 26, 1)
+        tail.push_bytes(program.bytes)
+    }
+    if u32_at(table.view_of(), registry_entry + 26) > 1 {
+        table.put_u32_le(registry_entry + 26, (u32_at(table.view_of(), registry_entry + 26) - 1).to_u32())
+        let added = table.view_range(registry_entry, registry_entry + WIM_RESOURCE).to_vec()
+        registry_entry = table.len()
+        table.push_bytes(added)
+        table.put_u32_le(registry_entry + 26, 1)
+    }
+    point_entry(mut table, registry_entry, size + tail.len(), hive.bytes, 0)
+    tail.push_bytes(hive.bytes)
+    point_entry(mut table, tree_entry, size + tail.len(), tree, WIM_IS_METADATA)
+    put(mut head, WIM_HEAD_BOOT, table.view_range(tree_entry, tree_entry + WIM_IS_BOOT_LEN))
+    tail.push_bytes(tree)
+    put_slot(mut head, WIM_HEAD_TABLE, table.len(), size + tail.len())
+    tail.push_bytes(table.view_of())
+    for i in 0..WIM_IS_BOOT_LEN / 4 { head.put_u32_le(WIM_HEAD_INTEGRITY + i * 4, 0) }
+    Amended { head: head.into_vec(), runs: cut(runs, WIM_HEADER, size - WIM_HEADER, mut left)?, tail: tail.into_vec() }
+}
+
+/// Makes a line of the table stand for `bytes`, stored unpacked at `at`.
+priv fn point_entry(mut table: std.bytes.Bytes, entry: u64, at: u64, bytes: [u8], flags: u8) {
+    table.put_u64_le(entry, bytes.len() | (flags.to_u64() << 56))
+    table.put_u64_le(entry + 8, at)
+    table.put_u64_le(entry + 16, bytes.len())
+    put(mut table, entry + 30, std.crypto.sha1(bytes))
+}
+
+priv fn entry_where(table: [u8], fits: |[u8]| -> bool) -> Option<u64> {
+    for i in 0..table.len() / WIM_RESOURCE { if fits(table[i * WIM_RESOURCE..(i + 1) * WIM_RESOURCE]) { return .Some(i * WIM_RESOURCE) } }
+    .None
+}
+
+/// Unpacks what a line of the table stands for, and checks it against the SHA-1 in that line.
+priv fn unpack_resource(fd: std.os.Fd, runs: [Run], size: u64, entry: [u8], mut left: Allowance) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    let slot = Slot.read(entry, 0)
+    let unpacked_len = std.bytes.load_u64_le(entry, 16)
+    if slot.at > size || slot.len > size - slot.at || unpacked_len > MOST_STARTED || (slot.flags & WIM_IS_SOLID) != 0 { fail damaged() }
+    left.spend(0, slot.len + unpacked_len)?
+    let stored = read_runs(fd, cut(runs, slot.at, slot.len, mut left)?)?
+    let bytes = if (slot.flags & WIM_IS_PACKED) == 0 { move stored } else { unpack_chunks(stored, unpacked_len) ?? [] }
+    if std.crypto.sha1(bytes) != entry[30..WIM_RESOURCE] { fail damaged() }
+    bytes
+}
+
+priv fn unpack_chunks(stored: [u8], len: u64) -> Option<Vec<u8>> {
+    let count = (len + CHUNK - 1) / CHUNK
+    let list = if count == 0 { 0 } else { (count - 1) * 4 }
+    if list > stored.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..count {
+        let from = if i == 0 { 0 } else { u32_at(stored, (i - 1) * 4) }
+        let to = if i + 1 == count { stored.len() - list } else { u32_at(stored, i * 4) }
+        if from > to || to > stored.len() - list { return .None }
+        let wanted = std.num.min(CHUNK, len - i * CHUNK)
+        let packed = stored[list + from..list + to]
+        if packed.len() == wanted { out.push_bytes(packed) } else { out.append_move(unpack_chunk(packed, wanted)?) }
+    }
+    .Some(move out)
+}
+
+/// The tree with `programs` in the folder for programs. Its list is written anew at the end, in the order of names.
+priv fn with_programs(tree: [u8], programs: [ExtraFile]) -> Option<Vec<u8>> {
+    if tree.len() < 8 { return .None }
+    let root = (std.num.max(u32_at(tree, 0), 8) + 7) / 8 * 8
+    if root + NODE_HEAD > tree.len() { return .None }
+    let folder = root
+    for step in PROGRAM_FOLDER { folder = find_node(tree, std.bytes.load_u64_le(tree, folder + 16), step)? }
+    let nodes: Vec<(str, Vec<u8>)> = [(std.text.ascii_lower_str(program.name), program_node(tree[folder..folder + NODE_HASH], program)) for program in programs]
+    let at = std.bytes.load_u64_le(tree, folder + 16)
+    while node_end(tree, at) is .Some(own_end) {
+        if nodes.len() >= MOST_PROGRAMS { return .None }
+        let end = own_end
+        let name = node_name(tree, at)
+        for _ in 0..u16_at(tree, at + 96) { end = stream_end(tree, end)? }
+        if end > tree.len() { return .None }
+        if !programs.any({ program => std.text.ascii_lower_str(program.name) == name }) { nodes.push((name, tree[at..end].to_vec())) }
+        at = end
+    }
+    if at + 8 > tree.len() || std.bytes.load_u64_le(tree, at) != 0 { return .None }
+    nodes.sort_by { (a: (str, Vec<u8>), b: (str, Vec<u8>)) -> Ordering => a.0.cmp(b.0) }
+    let made = std.bytes.Bytes.from_vec(tree.to_vec())
+    made.resize((made.len() + 7) / 8 * 8, 0)
+    made.put_u64_le(folder + 16, made.len())
+    for (_, node) in nodes { made.push_bytes(node) }
+    made.push_u64_le(0)
+    .Some(made.into_vec())
+}
+
+/// The entry of a new file, with the dates and rights of the folder that starts with `like`.
+priv fn program_node(like: [u8], program: ExtraFile) -> Vec<u8> {
+    let units = to_units(program.name)
+    let node = std.bytes.Bytes.zeroed((NODE_HEAD + units.len() * 2 + 2 + 7) / 8 * 8)
+    put(mut node, 0, like)
+    node.put_u64_le(0, node.len())
+    node.put_u32_le(8, FILE_MARK.to_u32())
+    node.put_u64_le(16, 0)
+    put(mut node, NODE_HASH, std.crypto.sha1(program.bytes))
+    node.put_u16_le(100, (units.len() * 2).to_u16())
+    for i in 0..units.len() { node.put_u16_le(NODE_HEAD + i * 2, units[i]) }
+    node.into_vec()
+}
+
+/// Where the tree of files and folders keeps the SHA-1 of the file at `path`, in lower case.
+priv fn find_hash(tree: [u8], path: [str]) -> Option<u64> {
+    if tree.len() < 8 { return .None }
+    let root = (std.num.max(u32_at(tree, 0), 8) + 7) / 8 * 8
+    if root + NODE_HEAD > tree.len() { return .None }
+    let folder = std.bytes.load_u64_le(tree, root + 16)
+    for i in 0..path.len() {
+        let node = find_node(tree, folder, path[i])?
+        if i + 1 == path.len() { return hash_place(tree, node) }
+        folder = std.bytes.load_u64_le(tree, node + 16)
+    }
+    .None
+}
+
+priv fn find_node(tree: [u8], folder: u64, name: str) -> Option<u64> {
+    let at = folder
+    for _ in 0..MOST_NODES {
+        let end = node_end(tree, at)?
+        if u16_at(tree, at + 100) == name.len() * 2 && node_name(tree, at) == name { return .Some(at) }
+        let streams = u16_at(tree, at + 96)
+        at = end
+        for _ in 0..streams { at = stream_end(tree, at)? }
+    }
+    .None
+}
+
+/// The name in lower case of an entry that `node_end` accepted.
+priv fn node_name(tree: [u8], at: u64) -> str {
+    let from = at + NODE_HEAD
+    std.text.ascii_lower_str(utf16_text(tree[from..from + u16_at(tree, at + 100)]))
+}
+
+/// Where a file or folder ends, or nothing at the end of the list or when it is damaged. An entry holds its own name:
+/// if it could claim bytes behind itself, many small ones would each make us read a long name.
+priv fn node_end(tree: [u8], at: u64) -> Option<u64> {
+    if at == 0 || at > tree.len() || tree.len() - at < NODE_HEAD { return .None }
+    let len = std.bytes.load_u64_le(tree, at)
+    if len < NODE_HEAD || len > tree.len() - at || NODE_HEAD + u16_at(tree, at + 100) > len { .None } else { .Some((at + len + 7) / 8 * 8) }
+}
+
+priv fn stream_end(tree: [u8], at: u64) -> Option<u64> {
+    if at > tree.len() || tree.len() - at < STREAM_HEAD { return .None }
+    let len = std.bytes.load_u64_le(tree, at)
+    if len < STREAM_HEAD || len > tree.len() - at { .None } else { .Some((at + len + 7) / 8 * 8) }
+}
+
+/// The SHA-1 is in the entry of the file itself or, when it has several streams, in that of the one without a name.
+priv fn hash_place(tree: [u8], node: u64) -> Option<u64> {
+    if tree[node + NODE_HASH..node + NODE_HASH + SHA1_LEN].any({ byte => byte != 0 }) { return .Some(node + NODE_HASH) }
+    let at = node_end(tree, node)?
+    for _ in 0..u16_at(tree, node + 96) {
+        let end = stream_end(tree, at)?
+        if u16_at(tree, at + 36) == 0 { return .Some(at + STREAM_HASH) }
+        at = end
+    }
+    .None
+}

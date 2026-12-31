@@ -1,0 +1,155 @@
+namespace winstick
+
+/// One edition of Windows inside an install image, with what it takes up once it is unpacked.
+@derive(Eq, Show)
+pub struct Edition { pub number: u64, pub name: str, pub unpacked: u64, pub kind: str = "", pub build: u64 = 0 }
+
+/// The name in letters that the first start can show, or Microsoft's own short one when some would be lost.
+pub fn Edition.label(edition: Edition) -> str {
+    if is_shown_whole(edition.name) { edition.name.clone() } else { edition.kind.clone() }
+}
+
+priv fn is_shown_whole(name: str) -> bool {
+    !name.is_empty() && name.len() <= LONGEST_EDITION_NAME && std.bytes.of_str(name).all { byte => (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == ' ' || byte == '.' || byte == '-' || byte == '(' || byte == ')' }
+}
+
+/// Whether the first start can ask for the edition: no two would look the same there, and either all have their usual
+/// names or none has. Beside a usual name, Microsoft's short one would not say how the two differ.
+pub fn can_ask(editions: [Edition]) -> bool {
+    let seen: Set<str> = Set.new()
+    let renamed = [edition.number for edition in editions if edition.label() != edition.name].len()
+    (renamed == 0 || renamed == editions.len()) && editions.all { edition => is_shown_whole(edition.label()) && seen.insert(std.text.ascii_lower_str(edition.label())) }
+}
+
+/// The file that says which partitions belong to the same stick.
+pub const STICK_ID: str = "bloodetcher.id"
+priv const STICK_ID_LEN: u64 = 34
+priv const BOOT_ROOM: u64 = 256 * MEBIBYTE
+priv const WORKING_ROOM: u64 = 8 * 1024 * MEBIBYTE
+priv const MOST_DESCRIBED: u64 = 4 * MEBIBYTE
+priv const MOST_EDITIONS: u64 = 200
+priv const LONGEST_EDITION_NAME: u64 = 200
+/// The oldest Windows that was seen to run from a stick: Windows 11 24H2 and Windows Server 2025.
+priv const OLDEST_BUILD: u64 = 26_100
+priv const TOO_OLD: str = "This Windows is too old to run from a stick. Use an ISO of Windows 11 24H2, Windows Server 2025 or newer."
+priv const MIXED_EDITIONS: str = "This Windows image lists its editions in an unusual way, so Windows cannot run from a stick made from it. Download the ISO from Microsoft instead."
+priv const NO_EDITIONS: str = "This Windows image does not say which editions are inside. Download the ISO from Microsoft instead."
+priv const ODD_INSTALL: str = "Windows cannot run from a stick made from this image. Download the ISO for a single processor type from Microsoft instead."
+
+/// The place among the items of the file that Windows is packed in, or nothing when the image has one per processor type.
+priv fn Contents.find_install(contents: Contents) -> Option<u64> {
+    for file in INSTALL_FILES { if contents.find("sources/$file") is .Some(i) { return .Some(i) } }
+    .None
+}
+
+/// The name of the file that Windows is packed in.
+pub fn Contents.install_file(contents: Contents) -> str fails { Unusable } {
+    let .Some(i) = contents.find_install() else { fail Unusable { message: ODD_INSTALL } }
+    std.text.ascii_lower_str(contents.items[i].name)
+}
+
+/// The editions of Windows in the image `fd`, in Microsoft's own order.
+pub fn Contents.editions(contents: Contents, fd: std.os.Fd) -> Vec<Edition> needs { std.sys.Fs } fails { Unusable } {
+    let .Some(i) = contents.find_install() else { fail Unusable { message: ODD_INSTALL } }
+    let (runs, size) = match contents.items[i].body {
+        .Copied(runs) => (runs.clone(), contents.items[i].size)
+        .Piece { split, .. } => {
+            let whole: u64 = 0
+            for run in contents.splits[split].image_runs { whole += run.len }
+            (contents.splits[split].image_runs.clone(), whole)
+        }
+        .Folder | .Extra(_) | .Amended(_) => fail Unusable { message: ODD_INSTALL }
+    }
+    if size < WIM_HEADER { fail damaged() }
+    let left = Allowance { bytes: MOST_DESCRIBED }
+    let header = read_runs(fd, cut(runs, 0, WIM_HEADER, mut left)?)?
+    vetted(read_editions(utf16_text(read_slot(fd, runs, size, Slot.read(header, WIM_HEAD_XML), mut left)?)))?
+}
+
+/// Refuses a list of editions that no real image has.
+priv fn vetted(move found: Vec<Edition>) -> Vec<Edition> fails { Unusable } {
+    if found.is_empty() { fail Unusable { message: NO_EDITIONS } }
+    if found.len() > MOST_EDITIONS || found.any({ edition => edition.unpacked > MAX_CONTENTS }) { fail damaged() }
+    for i in 0..found.len() { if found[i].number != i + 1 { fail Unusable { message: MIXED_EDITIONS } } }
+    if found.any({ edition => edition.build < OLDEST_BUILD }) { fail Unusable { message: TOO_OLD } }
+    found
+}
+
+priv fn utf16_text(bytes: [u8]) -> str {
+    let units = [u16_at(bytes, i * 2).to_u16() for i in 0..bytes.len() / 2]
+    decode_units(units) ?? ""
+}
+
+priv fn read_editions(xml: str) -> Vec<Edition> {
+    let found: Vec<Edition> = []
+    for part in xml.split("<IMAGE INDEX=\"")[1..] {
+        let number = number_in(part.split("\"")[0])
+        let name = between(part, "<DISPLAYNAME>", "</DISPLAYNAME>")
+        let spare_name = between(part, "<NAME>", "</NAME>")
+        let unpacked = number_in(between(part, "<TOTALBYTES>", "</TOTALBYTES>"))
+        if number > 0 { found.push(Edition { number, name: name_or_number(if name.is_empty() { spare_name } else { name }, number), unpacked, kind: between(part, "<EDITIONID>", "</EDITIONID>"), build: number_in(between(part, "<BUILD>", "</BUILD>")) }) }
+    }
+    found
+}
+
+priv fn name_or_number(name: str, number: u64) -> str { if name.trim().is_empty() || name.len() > LONGEST_EDITION_NAME { "Edition $number" } else { name.trim().clone() } }
+
+priv fn number_in(text: str) -> u64 { std.num.parse_u64(text.trim()) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } }
+
+priv fn between(text: str, start: str, end: str) -> str {
+    let rest = text.split(start)
+    if rest.len() < 2 { "" } else { rest[1].split(end)[0].clone() }
+}
+
+/// The smallest drive that Windows can unpack itself on and then run from, in bytes.
+pub fn Contents.portable_bytes(contents: Contents, editions: [Edition]) -> u64 {
+    let unpacked: u64 = 0
+    for edition in editions { unpacked = std.num.max(unpacked, edition.unpacked) }
+    let packed: u64 = 0
+    for item in contents.only_install().items { packed += item.size }
+    contents.only_starters().needed_bytes() + BOOT_ROOM + packed + unpacked + WORKING_ROOM
+}
+
+/// Only the packed Windows, in the top folder.
+priv fn Contents.only_install(contents: Contents) -> Contents {
+    let items: Vec<Item> = [contents.items[0].clone()]
+    for item in contents.items { if is_packed_windows(contents, item) { items.push(Item { parent: 0, ..item.clone() }) } }
+    Contents { items: move items, splits: contents.splits.clone(), name: contents.name.clone() }
+}
+
+priv fn is_packed_windows(contents: Contents, item: Item) -> bool {
+    let name = std.text.ascii_lower_str(item.name)
+    let is_named_so = name.starts_with("install") && (name.ends_with(".wim") || name.ends_with(".esd") || name.ends_with(".swm"))
+    is_named_so && !item.is_folder() && contents.find("sources") == .Some(item.parent)
+}
+
+/// Plans a stick that unpacks Windows onto itself when a computer first starts from it, without opening the disks
+/// inside that computer. It has an MBR with an active partition, as Microsoft's own did, because Windows looks for its
+/// start settings in another place otherwise. Of a drive that an MBR cannot reach to the end, the rest stays unused.
+/// `inside_start` goes into the small Windows that starts first, and `beside_windows` into the top folder of the NTFS
+/// partition. Both partitions get the file `STICK_ID`, whose text `finishing_touches` makes different on every stick.
+pub fn Stick.plan_portable(contents: Contents, fd: std.os.Fd, capacity: u64, recipe: Recipe, inside_start: [ExtraFile], move beside_windows: Vec<ExtraFile>) -> Stick needs { std.sys.Fs } fails { Unusable } {
+    let starters = contents.only_starters()
+    starters.change_start(fd, inside_start)?
+    if recipe.starts_bios { starters.keep_loader()? }
+    starters.put_file(ExtraFile { name: STICK_ID, bytes: Vec.filled(STICK_ID_LEN, 0u8) })?
+    let windows = contents.only_install()
+    windows.put_file(ExtraFile { name: STICK_ID, bytes: Vec.filled(STICK_ID_LEN, 0u8) })?
+    for file in move beside_windows { windows.put_file(move file)? }
+    plan_pair(move starters, move windows, BOOT_ROOM, std.num.min(capacity, MBR_REACH), Recipe { is_mbr: true, is_active: true, ..recipe.clone() })?
+}
+
+/// Where the ids of a stick that runs Windows lie on the drive.
+fn Stick.id_places(stick: Stick) -> Vec<u64> {
+    let places: Vec<u64> = []
+    if stick.contents.find(STICK_ID) is .Some(i) && stick.recipe.is_active { places.push(stick.layout.place_of(stick.layout.extents[i].first)) }
+    if stick.annex is .Some(annex) && stick.recipe.is_active && annex.contents.find(STICK_ID) is .Some(i) { places.push(annex.at() + annex.volume.runs[i].first * annex.volume.cluster) }
+    places
+}
+
+/// The text of an id: 32 letters that follow from `seed`, and the end of the line.
+priv fn id_sector(seed: [u8]) -> Vec<u8> {
+    let sector = std.bytes.of_str("${std.enc.hex_str(std.hash.blake3(seed)[..16])}\r\n")
+    sector.append_move(Vec.filled(SECTOR - sector.len(), 0u8))
+    sector
+}

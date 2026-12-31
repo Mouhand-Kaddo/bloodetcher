@@ -39,7 +39,6 @@ overrides:
       - mesa-vulkan-drivers
       - fonts-dejavu-core
       - zenity | kdialog
-      - e2fsprogs
     suggests:
       - ntfs-3g
       - xz-utils
@@ -66,7 +65,6 @@ overrides:
       - dejavu-sans-fonts
       - dejavu-fonts
       - zenity
-      - e2fsprogs
     suggests:
       - xz
 rpm:

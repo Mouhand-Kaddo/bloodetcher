@@ -49,6 +49,11 @@ function Add-TestVolume($disk, [string]$kind = 'NTFS') {
     $mount
 }
 
+function Add-GuardedVolume($disk) {
+    $null = Add-TestVolume $disk
+    Get-Partition -DiskNumber $disk.Number | Where-Object Size -GT 20MB | Set-Partition -IsReadOnly $true
+}
+
 function Read-Disk($disk, [int]$count) {
     $handle = [IO.File]::OpenHandle($disk.Path, 'Open', 'Read', 'ReadWrite')
     $stream = [IO.FileStream]::new($handle, 'Read', 0)
@@ -60,6 +65,18 @@ function Read-Disk($disk, [int]$count) {
 }
 
 function Get-Digest([byte[]]$bytes) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) }
+
+function Get-SettledDigest($disk) {
+    $known = ''
+    $since = [Diagnostics.Stopwatch]::StartNew()
+    while ($since.Elapsed.TotalSeconds -lt 4) {
+        $digest = Get-Digest (Read-Disk $disk $disk.Size)
+        if ($digest -ne $known) { $since.Restart() }
+        $known = $digest
+        Start-Sleep -Milliseconds 500
+    }
+    $known
+}
 
 function Invoke-Write([string]$image, $disks) {
     foreach ($disk in $disks) { Assert-Own $disk.Number $disk.File }
@@ -122,6 +139,21 @@ function Test-Format($disk, [string]$kind, [string[]]$options, [string]$label) {
     [IO.File]::WriteAllBytes("$mount\kept.bin", $bytes)
     Assert-That ((Get-Digest ([IO.File]::ReadAllBytes("$mount\kept.bin"))) -eq (Get-Digest $bytes)) "$kind keeps a file"
     $partition | Remove-PartitionAccessPath -AccessPath $mount
+}
+
+function Get-Text([byte[]]$bytes, [int]$at, [int]$count) { [Text.Encoding]::UTF8.GetString($bytes, $at, $count).TrimEnd([char]0) }
+
+function Test-Linux($disk, [long]$at, [string]$label, [string]$what) {
+    Update-Disk -Number $disk.Number
+    $partition = Get-Partition -DiskNumber $disk.Number | Where-Object Offset -EQ $at
+    if ((Get-Disk -Number $disk.Number).PartitionStyle -eq 'GPT') {
+        Assert-That ("$($partition.GptType)" -eq '{0fc63daf-8483-4772-8e79-3d69d8477de4}') "$what is a Linux partition: $($partition.GptType)"
+        Assert-That (-not [int]$partition.DriveLetter) "Windows gives $what no letter, so it does not ask to format it"
+    } else {
+        Assert-That ($partition.MbrType -eq 0x83) "$what is a Linux partition: $($partition.MbrType)"
+    }
+    $bytes = Read-Disk $disk ($at + 4096)
+    Assert-That ([BitConverter]::ToUInt16($bytes, $at + 1080) -eq 0xef53 -and (Get-Text $bytes ($at + 1144) 16) -eq $label) "$what holds ext4 called $label"
 }
 
 function Start-Save([string]$file, $disk, [int]$caller) {
@@ -273,11 +305,31 @@ try {
     Test-Format $blank 'NTFS' @('--cluster-size', '8K') 'Größe 骨 stick'
     Test-Format $blank 'NTFS' @('--table', 'gpt', '--full-format', '--test', '1') 'Tested'
     Test-Format $blank 'UDF' @() 'Bones'
-    foreach ($kind in 'ext4', 'refs') {
-        $before = Get-Digest (Read-Disk $blank 4MB)
-        $result = Invoke-Task @('format', '--to', $blank.Path, '--file-system', $kind)
-        Assert-That ($result.Exit -ne 0 -and (Get-Digest (Read-Disk $blank 4MB)) -eq $before) "$kind is refused and the disk stays as it was: $($result.Last.error.message)"
+    foreach ($options in @('--table', 'mbr'), @('--cluster-size', '1K', '--full-format')) {
+        $result = Invoke-Task (@('format', '--to', $blank.Path, '--file-system', 'ext4', '--name', 'Größe') + $options)
+        Assert-That ($result.Exit -eq 0) "a disk is formatted as ext4 ($options): $(Get-Problem $result)"
+        Test-Linux $blank 1MB 'Größe' "the ext4 disk ($options)"
     }
+    $before = Get-Digest (Read-Disk $blank 4MB)
+    $result = Invoke-Task @('format', '--to', $blank.Path, '--file-system', 'refs')
+    Assert-That ($result.Exit -ne 0 -and (Get-Digest (Read-Disk $blank 4MB)) -eq $before) "refs is refused and the disk stays as it was: $($result.Last.error.message)"
+
+    $live = Join-Path $folder 'live.iso'
+    python "$PSScriptRoot/live_disc.py" $live
+    if ($LASTEXITCODE -ne 0) { throw 'the live image could not be made' }
+    $before = Get-Digest (Read-Disk $blank 4MB)
+    $result = Invoke-Task @('write', $live, '--to', $blank.Path, '--keep-files', '2GB')
+    Assert-That ($result.Exit -ne 0 -and (Get-Digest (Read-Disk $blank 4MB)) -eq $before) "more room than the disk has is refused: $(Get-Problem $result)"
+    Test-Format $blank 'exFAT' @() 'After ext4'
+    foreach ($round in 'a live stick with room to keep files', 'the same stick again') {
+        $result = Invoke-Task @('write', $live, '--to', $blank.Path, '--keep-files', '300MB')
+        Assert-That ($result.Exit -eq 0) "$round is written: $(Get-Problem $result)"
+        if ($result.Exit -ne 0) { continue }
+        Test-Linux $blank 2MB 'persistence' "the room on $round"
+        $menu = Get-Text (Read-Disk $blank 1MB) (31 * 2048) 2048
+        Assert-That ($menu -eq "linux /live/vmlinuz boot=live persistence quiet`n") "the start menu of $round turns the room on"
+    }
+    Test-Format $blank 'exFAT' @() 'After live'
     $result = Invoke-Task @('write', $image, '--to', $first.Path, '--test', '2')
     Assert-That ($result.Exit -eq 0 -and $result.Said -match '"stage":"testing"') "a disk is tested twice and then written: $(Get-Problem $result)"
     Assert-That ((Get-Digest (Read-Disk $first $bytes.Length)) -eq (Get-Digest $bytes)) 'the tested disk holds the image'
@@ -327,7 +379,7 @@ try {
     Set-Content (Join-Path (Add-TestVolume $coming 'FAT32') 'precious.txt') 'precious'
     Dismount-DiskImage -ImagePath $coming.File | Out-Null
     $coming = Connect-TestDisk $coming.File
-    $before = Get-Digest (Read-Disk $coming $coming.Size)
+    $before = Get-SettledDigest $coming
     foreach ($isUndo in $false, $true) {
         foreach ($count in 'one more', 'unknown') {
             $target = Get-Target $coming
@@ -364,6 +416,31 @@ try {
     Test-Swap 'while it is checked' ($begun -f 'Verifying') @{} $spare.File $digest
     Test-Swap 'while Windows formats it' '"stage":"Flushing"' @{ task = 'Format'; image = ''; layout = @{ file_system = 'Ntfs' } } $spare.File $digest
     Test-Swap 'while it is saved' ($begun -f 'Writing') @{ task = 'Save'; image = (Join-Path $folder 'swapped.img') } $spare.File $digest
+
+    $bystander = New-TestDisk 'bystander' 64
+    Add-GuardedVolume $bystander
+    $untouched = Get-SettledDigest $bystander
+    $guarded = New-TestDisk 'guarded' 128
+    foreach ($task in 'write', 'format') {
+        Add-GuardedVolume $guarded
+        $result = if ($task -eq 'write') { Invoke-Write $image @($guarded) } else { Invoke-Task @('format', '--to', $guarded.Path, '--file-system', 'ext4') }
+        Assert-That ($result.Exit -eq 0) "$task replaces a read-only partition, as on an Ubuntu stick: $(Get-Problem $result)"
+        Assert-Own $guarded.Number $guarded.File
+        Clear-Disk -Number $guarded.Number -RemoveData -Confirm:$false -ErrorAction SilentlyContinue
+        Remove-Item (Join-Path $folder "mount$($guarded.Number)")
+    }
+    Assert-That ((Get-Digest (Read-Disk $bystander $bystander.Size)) -eq $untouched) 'another disk with a read-only partition keeps every byte'
+
+    Dismount-DiskImage -ImagePath $bystander.File | Out-Null
+    $bystander = Connect-TestDisk $bystander.File -ReadOnly
+    $untouched = Get-SettledDigest $bystander
+    foreach ($wishes in @{ image = $image }, @{ image = ''; task = 'Format'; layout = @{ file_system = 'Ext4' } }) {
+        $worker = Start-Work ($wishes + @{ verify = $true; eject = $false; practice_dir = ''; max_bytes_per_second = 0; targets = @(Get-Target $bystander) })
+        $said = $worker.StandardOutput.ReadToEnd()
+        $worker.WaitForExit()
+        $isSame = (Get-Digest (Read-Disk $bystander $bystander.Size)) -eq $untouched
+        Assert-That ($said -match 'This drive is write-protected' -and $said -match '"succeeded":0' -and $isSame) "the writer itself refuses a write-protected disk with a read-only partition: $(($said -split "`n")[0])"
+    }
 
     $limited = New-TestDisk 'limited' 512
     $mount = Add-TestVolume $limited

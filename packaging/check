@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+release=$(CDPATH='' cd -- "$1" && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+version=$("$root/packaging/version")
+appimage=$release/BloodEtcher-$version-x86_64.AppImage
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  echo "check: $*" >&2
+  exit 1
+}
+
+mkdir "$work/deb" "$work/rpm" "$work/tarball" "$work/appimage"
+dpkg-deb --extract "$release/bloodetcher_${version}_amd64.deb" "$work/deb"
+bsdtar -xf "$release/bloodetcher-$version-1.x86_64.rpm" -C "$work/rpm"
+tar -xzf "$release/bloodetcher-$version-linux-x86_64.tar.gz" -C "$work/tarball"
+(cd "$work/appimage" && "$appimage" --appimage-extract >/dev/null)
+
+library_folders() {
+  readelf --dynamic --wide "$1" | sed -nE 's/.*\((RPATH|RUNPATH)\).*\[(.*)\]$/\1 \2/p'
+}
+
+for package in deb rpm tarball appimage; do
+  program=$(find "$work/$package" -type f -path '*/bin/bloodetcher')
+  [ -f "$program" ] || fail "the $package has no program"
+  # shellcheck disable=SC2016
+  [ "$(library_folders "$program")" = 'RUNPATH $ORIGIN/../lib/bloodetcher' ] ||
+    fail "the program in the $package looks for libraries in: $(library_folders "$program")"
+  bundled=$(dirname -- "$program")/../lib/bloodetcher
+  find "$bundled" -type f >"$work/libraries"
+  while read -r library; do
+    [ -z "$(library_folders "$library")" ] || fail "$library in the $package looks for libraries in: $(library_folders "$library")"
+    name=$(basename -- "$library")
+    found=$(env -u LD_LIBRARY_PATH ldd "$program" | awk -v name="$name" '$1 == name {print $3}')
+    if [ -z "$found" ] || [ "$(realpath "$found")" != "$(realpath "$library")" ]; then
+      fail "the program in the $package does not find its own $name but: ${found:-nothing}"
+    fi
+  done <"$work/libraries"
+  [ -s "$work/libraries" ] || fail "the $package has no bundled libraries"
+  echo "$package: finds its own $(xargs -n 1 basename <"$work/libraries"), searches nowhere else"
+done
+[ -z "$(library_folders "$appimage")" ] || fail "the AppImage runtime looks for libraries in: $(library_folders "$appimage")"
+
+wanted='gh-releases-zsync|Mouhand-Kaddo|bloodetcher|latest-all|BloodEtcher-*-x86_64.AppImage.zsync'
+embedded=$("$appimage" --appimage-updateinformation)
+[ "$embedded" = "$wanted" ] || fail "the AppImage has the update information '$embedded'"
+header() {
+  LC_ALL=C sed -n -e '/^$/q' -e "s/^$1: //p" "$appimage.zsync"
+}
+[ "$(header Filename)" = "$(basename -- "$appimage")" ] || fail "the .zsync names the file $(header Filename)"
+[ "$(header URL)" = "$(basename -- "$appimage")" ] || fail "the .zsync points to $(header URL)"
+[ "$(header Length)" = "$(stat --format=%s "$appimage")" ] || fail "the .zsync has another size than the AppImage"
+[ "$(header SHA-1)" = "$(sha1sum "$appimage" | cut -d' ' -f1)" ] || fail "the .zsync has another checksum than the AppImage"
+echo "appimage: updates itself from $embedded"
+
+(cd "$release" && sha256sum --check --strict --quiet SHA256SUMS)
+for file in "$release"/BloodEtcher-* "$release"/bloodetcher*; do
+  grep -qF "  $(basename -- "$file")" "$release/SHA256SUMS" || fail "SHA256SUMS lacks $(basename -- "$file")"
+done

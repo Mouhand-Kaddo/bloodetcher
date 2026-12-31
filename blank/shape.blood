@@ -6,7 +6,6 @@ priv const SHORT_LABEL: u64 = 11
 priv const NOT_IN_NAMES: str = "\"*/:<>?\\|"
 priv const ALSO_NOT_IN_FAT32: str = "+,.;=[]"
 priv const ONLY_WINDOWS: str = if std.os.windows() { "Windows cannot make ReFS drives here. Pick NTFS or exFAT instead." } else { "Only Windows can make ReFS drives. Pick NTFS or exFAT instead." }
-priv const ONLY_LINUX: str = "Windows cannot make ext4 drives. Pick NTFS or exFAT instead."
 priv const TOO_LARGE_FOR_MBR: str = "An MBR drive can use 2 TB at most, and this one is larger. Set the partition table to GPT or automatic."
 priv const HIDDEN_SIGNS: str = "The drive name has hidden characters in it. Type the name again."
 
@@ -32,7 +31,6 @@ pub struct Shape {
 /// Refuses what no drive can have, before any drive is looked at.
 pub fn check_wishes(layout: etch.Layout) fails { Unfit } {
     if layout.file_system is .ReFs { fail Unfit { message: ONLY_WINDOWS } }
-    if layout.file_system is .Ext4 && std.os.target() is .Windows { fail Unfit { message: ONLY_LINUX } }
     if !(layout.file_system is .Automatic) { let _label = check_label(layout, layout.file_system)? }
 }
 
@@ -47,13 +45,16 @@ pub fn shape_for(layout: etch.Layout, capacity: u64, sector: u64) -> Shape fails
     if layout.table is .Mbr && !can_be_mbr { fail Unfit { message: TOO_LARGE_FOR_MBR } }
     Shape {
         capacity, sector, file_system
-        is_gpt: layout.table is .Gpt || !can_be_mbr
+        is_gpt: layout.table is .Gpt || (layout.table is .Automatic && prefers_gpt(file_system)) || !can_be_mbr
         cluster: if layout.cluster_bytes != 0 { layout.cluster_bytes } else { automatic_cluster(file_system, capacity, sector) }
         label: check_label(layout, file_system)?
         shown_name: layout.label.trim().clone()
         is_branded: layout.branded && !(file_system is .Udf | .Ext4)
     }
 }
+
+/// Whether automatic means GPT however small the drive is. On MBR drives Windows offers to format a partition of Linux.
+pub fn prefers_gpt(file_system: etch.FileSystem) -> bool { file_system is .Ext4 }
 
 /// Where the partition starts and how long it is, in bytes.
 pub fn Shape.partition(shape: Shape) -> (u64, u64) { (PARTITION_AT, partition_len(shape.capacity)) }

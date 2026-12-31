@@ -45,8 +45,10 @@ pub fn Stick.audit(stick: Stick, capacity: u64, read: (u64, u64) -> Option<Vec<u
         expect(finding.is_folder == item.is_folder() && finding.size == item.size && finding.first == extent.first)?
         expect(chain_len(links, finding.first)? == extent.count)?
         expect(extent.count == 0 || cluster_at(volume, extent.first) == stick.layout.place_of(extent.first))?
-        if item.body is .Extra(bytes) && extent.count > 0 { expect(fetch(read, cluster_at(volume, extent.first), item.size)? == bytes)? }
+        if item.body is .Extra(bytes) && extent.count > 0 && !(stick.recipe.is_active && item.name == STICK_ID) { expect(fetch(read, cluster_at(volume, extent.first), item.size)? == bytes)? }
     }
+    let ids = [fetch(read, at, STICK_ID_LEN)? for at in stick.id_places()]
+    if ids.len() == 2 { expect(ids[0] == ids[1] && ids[0][0] != 0)? }
     for s in 0..stick.contents.splits.len() { audit_split(stick, s, volume, read)? }
 }
 
@@ -89,7 +91,7 @@ priv fn check_start(stick: Stick, start: u64, read: (u64, u64) -> Option<Vec<u8>
     let sector = fetch(read, start, SECTOR)?
     expect(std.bytes.starts_with(sector[71..], std.bytes.of_str(padded(stick.recipe.label))))?
     if !stick.recipe.starts_bios { return }
-    let .Some(loader) = find_loader(stick.contents, stick.layout) else { fail failed_audit() }
+    let .Some(loader) = find_loader(stick.contents, stick.layout, stick.recipe) else { fail failed_audit() }
     expect(std.bytes.starts_with(sector[PARTITION_CODE_AT..], PARTITION_CODE))?
     expect(u32_at(sector, LOADER_PLACE_AT) == loader.first && u16_at(sector, LOADER_PLACE_AT + 4) == loader.count)?
 }

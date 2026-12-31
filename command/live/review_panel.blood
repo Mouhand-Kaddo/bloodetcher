@@ -265,9 +265,9 @@ priv fn add_loss(mut lines: Vec<Line>, plan: Plan, i: u64, columns: u64, each: u
 /// What will happen, as short pairs. A pair without a name is a warning.
 pub fn Plan.facts(plan: Plan, has_details: bool) -> Vec<Pair> {
     let facts: Vec<Pair> = []
-    if plan.image is .Some(image) { facts.push(Pair { what: "Write", keys: describe_image(image) }) }
+    if plan.image is .Some(image) { facts.push(Pair { what: "Write", keys: describe_image(image, plan.wishes.layout) }) }
     if plan.task is .Save { facts.push(Pair { what: "Into", keys: plan.file.clone() }) }
-    for setting in plan.wishes.changed() { facts.push(Pair { what: "Option", keys: setting.words() }) }
+    for setting in plan.wishes.changed() { facts.push(Pair { what: "Option", keys: setting.words(plan.image) }) }
     let after: str = match (plan.verify, plan.eject) {
         (true, true) => "check every byte, then eject"
         (true, false) => "check every byte"

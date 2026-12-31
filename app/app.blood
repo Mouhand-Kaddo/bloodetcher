@@ -1,6 +1,6 @@
 namespace app
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 
 priv const HELP: str = """
 BloodEtcher writes operating system images to USB sticks and SD cards. It also empties them and saves them to files.
@@ -13,7 +13,8 @@ Usage:
 Options:
   --help                                     Show this text
   --version                                  Show the version
-  --headless-render STATE OUT.png [WxH]      Save a picture of the window in a sample state
+  --headless-render STATE OUT.png [WxH] [light]
+                                             Save a picture of the window in a sample state
 
 An image named like a command can be opened as ./write
 """
@@ -25,8 +26,8 @@ pub enum Ask {
     Help
     Version
     Writer
-    Render { scene: str, out: str, w: u64, h: u64 }
-    DrawScene { scene: str, out: str, w: u64, h: u64 }
+    Render { scene: str, out: str, w: u64, h: u64, theme: Theme }
+    DrawScene { scene: str, out: str, w: u64, h: u64, theme: Theme }
     Wrong(str)
 }
 
@@ -39,15 +40,17 @@ priv fn parse_size(text: str) -> Option<(u64, u64)> {
 }
 
 priv fn parse_render(args: [str]) -> Ask {
-    if args.len() < 3 || args.len() > 4 { return .Wrong("--headless-render needs a state and a file to save to.") }
-    let (w, h) = if args.len() == 4 {
+    let theme: Theme = if args.len() > 3 && args[args.len() - 1] == "light" { .Light } else { .Dark }
+    let sized = args.len() - (if theme is .Light { 1 } else { 0 })
+    if sized < 3 || sized > 4 { return .Wrong("--headless-render needs a state and a file to save to.") }
+    let (w, h) = if sized == 4 {
         let .Some(size) = parse_size(args[3]) else { return .Wrong("The size must look like 960x620.") }
         size
     } else {
         (WINDOW_W.to_u64(), WINDOW_H.to_u64())
     }
     if !SCENES.to_vec().contains(args[1]) { return .Wrong("There is no state called ${args[1]}. Choose one of: ${std.text.join(SCENES.to_vec(), ", ")}.") }
-    if args[0] == "--draw-scene" { .DrawScene { scene: args[1].clone(), out: args[2].clone(), w, h } } else { .Render { scene: args[1].clone(), out: args[2].clone(), w, h } }
+    if args[0] == "--draw-scene" { .DrawScene { scene: args[1].clone(), out: args[2].clone(), w, h, theme } } else { .Render { scene: args[1].clone(), out: args[2].clone(), w, h, theme } }
 }
 
 /// Reads the command line, without the program name.
@@ -94,9 +97,10 @@ priv fn absolute(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
 
 /// The picture is drawn by a second copy of this program, because the window host decides from its
 /// own command line whether to stay off the screen.
-priv fn render(scene: str, out: str, w: u64, h: u64) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+priv fn render(scene: str, out: str, w: u64, h: u64, theme: Theme) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     let cmd = std.sys.command(own_path())
     cmd.args = ["--draw-scene", scene.clone(), out.clone(), "${w}x${h}", "--headless-daemon"]
+    if theme is .Light { cmd.args.push("light") }
     let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     if ran.is_some() { return 0 }
     std.sys.Stdio.eprintln("The picture could not be saved to $out. Check the folder and the ${if std.os.target() is .Windows { "graphics" } else { "Vulkan" }} driver.")
@@ -114,9 +118,9 @@ pub fn main() -> u8 {
             .Version => say("bloodetcher $VERSION\n")
             .Writer => if std.os.target() is .Windows { if !win.ignore_keys() { 1 } else { provide { win.Disks } { engine.worker() } } } else { engine.worker() }
             .Wrong(why) => { std.sys.Stdio.eprintln("$why\n$HELP"); 2 }
-            .Render { scene, out, w, h } => render(scene, out, w, h)
-            .DrawScene { scene: name, out, w, h } => {
-                if move scene(name) is .Some(state) && draw_to_file(move state, out, w.to_f32(), h.to_f32()) { 0 } else { 1 }
+            .Render { scene, out, w, h, theme } => render(scene, out, w, h, theme)
+            .DrawScene { scene: name, out, w, h, theme } => {
+                if move scene(name) is .Some(state) && draw_to_file(State { theme, ..state }, out, w.to_f32(), h.to_f32()) { 0 } else { 1 }
             }
             .Window { practice_dir, image } => {
                 let state = State { practice_dir: absolute(practice_dir) }

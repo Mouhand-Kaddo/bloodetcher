@@ -117,6 +117,11 @@ uint32_t bloodetcher_downloads_folder(uint8_t *into, size_t room, uint32_t *len)
     return status;
 }
 
+uint32_t bloodetcher_apps_use_light(uint32_t *value) {
+    DWORD room = sizeof *value;
+    return (uint32_t)RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, value, &room);
+}
+
 static BOOL is_key_queued(HANDLE keyboard) {
     INPUT_RECORD events[64];
     DWORD count = 0;

@@ -3,6 +3,10 @@ here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 prefix="$here/.."
 [ -d "$prefix/include/webgpu" ] || prefix="$here/../.toolchain/wgpu"
 prefix=$(CDPATH='' cd -- "$prefix" && pwd)
+for argument in "$@"; do
+  shift
+  [ "$argument" = '-Wl,-rpath,/usr/local/lib' ] || set -- "$@" "$argument"
+done
 case "$(clang -dumpversion)" in
   23.1.[0-7]) set -- -fno-vectorize "$@" ;;
 esac

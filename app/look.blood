@@ -1,40 +1,93 @@
 namespace app
 
+@derive(Copy)
 pub struct Palette {
     pub ground: ui.Color
     pub panel: ui.Color
     pub row: ui.Color
     pub row_hover: ui.Color
     pub line: ui.Color
+    /// The outline of a control, stronger than `line` where a pale surface needs it.
+    pub edge: ui.Color
+    /// The groove that a `raised` choice sits in.
+    pub track: ui.Color
+    pub raised: ui.Color
+    pub raised_edge: ui.Color
     pub text: ui.Color
     pub quiet: ui.Color
     pub red: ui.Color
     pub red_hover: ui.Color
+    pub red_pressed: ui.Color
+    pub on_red: ui.Color
+    /// How far a write has come. Words in `text` lie over it, as over `proof` and `settled`.
     pub vein: ui.Color
     pub vein_edge: ui.Color
     pub proof: ui.Color
     pub settled: ui.Color
     pub caution: ui.Color
     pub veil: ui.Color
+    /// How dark the shadow under a card is.
+    pub shadow: f32
 }
 
-pub fn palette() -> Palette {
+pub fn palette(theme: Theme) -> Palette {
+    match theme {
+        .Dark => dark_palette()
+        .Light => light_palette()
+    }
+}
+
+priv fn dark_palette() -> Palette {
     Palette {
         ground: ui.Color.from_rgb(0x120e0c, 1.0)
         panel: ui.Color.from_rgb(0x1a1512, 1.0)
         row: ui.Color.from_rgb(0x211b17, 1.0)
         row_hover: ui.Color.from_rgb(0x2a231e, 1.0)
         line: ui.Color.from_rgb(0x3a3029, 1.0)
+        edge: ui.Color.from_rgb(0x3a3029, 1.0)
+        track: ui.Color.from_rgb(0x120e0c, 1.0)
+        raised: ui.Color.from_rgb(0x3a3029, 1.0)
+        raised_edge: ui.Color.from_rgb(0x3a3029, 1.0)
         text: ui.Color.from_rgb(0xf0e8dc, 1.0)
         quiet: ui.Color.from_rgb(0xb0a394, 1.0)
         red: ui.Color.from_rgb(0xbf2026, 1.0)
         red_hover: ui.Color.from_rgb(0xcf2a30, 1.0)
+        red_pressed: ui.Color.from_rgb(0x8a1a1f, 1.0)
+        on_red: ui.Color.from_rgb(0xf0e8dc, 1.0)
         vein: ui.Color.from_rgb(0x8a1a1f, 1.0)
         vein_edge: ui.Color.from_rgb(0xe5484d, 1.0)
         proof: ui.Color.from_rgb(0xb23a3c, 1.0)
         settled: ui.Color.from_rgb(0x3a1a19, 1.0)
         caution: ui.Color.from_rgb(0xe0ac62, 1.0)
         veil: ui.Color.from_rgb(0x080504, 0.78)
+        shadow: 0.5
+    }
+}
+
+priv fn light_palette() -> Palette {
+    Palette {
+        ground: ui.Color.from_rgb(0xf8f3ec, 1.0)
+        panel: ui.Color.from_rgb(0xefe7dc, 1.0)
+        row: ui.Color.from_rgb(0xfffdfa, 1.0)
+        row_hover: ui.Color.from_rgb(0xe9dfd2, 1.0)
+        line: ui.Color.from_rgb(0xd8cbbb, 1.0)
+        edge: ui.Color.from_rgb(0x8c7967, 1.0)
+        track: ui.Color.from_rgb(0xe3d8ca, 1.0)
+        raised: ui.Color.from_rgb(0xfffdfa, 1.0)
+        raised_edge: ui.Color.from_rgb(0x8c7967, 1.0)
+        text: ui.Color.from_rgb(0x2a1d17, 1.0)
+        quiet: ui.Color.from_rgb(0x63554a, 1.0)
+        red: ui.Color.from_rgb(0xb91f26, 1.0)
+        red_hover: ui.Color.from_rgb(0xa3181f, 1.0)
+        red_pressed: ui.Color.from_rgb(0x85121a, 1.0)
+        on_red: ui.Color.from_rgb(0xfffaf5, 1.0)
+        vein: ui.Color.from_rgb(0xf0aea6, 1.0)
+        vein_edge: ui.Color.from_rgb(0xb91f26, 1.0)
+        proof: ui.Color.from_rgb(0xe58a82, 1.0)
+        settled: ui.Color.from_rgb(0xf6dfd8, 1.0)
+        caution: ui.Color.from_rgb(0x7d4800, 1.0)
+        veil: ui.Color.from_rgb(0x2a1d17, 0.5)
+        shadow: 0.22
     }
 }
 
@@ -172,13 +225,12 @@ pub struct ButtonSpec {
     pub h: f32 = 34.0
 }
 
-pub fn button(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonSpec, move msg: Msg) {
-    let p = palette()
+pub fn button(mut v: ui.View<Msg>, p: Palette, key: str, label: str, spec: ButtonSpec, move msg: Msg) {
     let base = ui.Style { focus_for: v.scope_id().child(key), radius: RADIUS, pad: ui.Insets.xy(16.0, 0.0) }
-    let raised = ui.Style { bg: .Some(p.row), border_w: 1.0, border: .Some(p.line), ..base }
+    let raised = ui.Style { bg: .Some(p.row), border_w: 1.0, border: .Some(if spec.enabled { p.edge } else { p.line }), ..base }
     let dressed = if !spec.enabled { raised } else {
         match spec.push {
-            .Action => ui.Style { bg: .Some(p.red), hover_bg: .Some(p.red_hover), pressed_bg: .Some(p.vein), ..base }
+            .Action => ui.Style { bg: .Some(p.red), hover_bg: .Some(p.red_hover), pressed_bg: .Some(p.red_pressed), ..base }
             .Calm => ui.Style { bg: .Some(p.text), hover_bg: .Some(p.text.with_alpha(0.9)), pressed_bg: .Some(p.quiet), ..base }
             .Plain => ui.Style { hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.line), ..raised }
             .Quiet => ui.Style { hover_bg: .Some(p.row_hover), pressed_bg: .Some(p.line), ..base }
@@ -189,7 +241,7 @@ pub fn button(mut v: ui.View<Msg>, key: str, label: str, spec: ButtonSpec, move 
     v.row(key, ui.Box { w: spec.w, h: .Fixed { pt: spec.h }, align: .Center, justify: .Center, style }) { mut v =>
         if spec.enabled { v.on_click(move msg) }
         v.describe_label(label)
-        words(mut v, "label", label, font, if !spec.enabled { p.quiet } else if spec.push is .Calm { p.ground } else { p.text })
+        words(mut v, "label", label, font, if !spec.enabled { p.quiet } else if spec.push is .Calm { p.ground } else if spec.push is .Action { p.on_red } else { p.text })
     }
 }
 
@@ -209,8 +261,7 @@ pub fn cross_mark(mut v: ui.View<Msg>, key: str, side: f32, ink: ui.Color) {
     }
 }
 
-pub fn tick_box(mut v: ui.View<Msg>, key: str, on: bool) {
-    let p = palette()
+pub fn tick_box(mut v: ui.View<Msg>, p: Palette, key: str, on: bool) {
     let style = v.style(ui.Style {
         radius: 5.0, border_w: 1.5, border: .Some(if on { p.text } else { p.quiet })
         bg: .Some(if on { p.text } else { ui.Color.clear() })
@@ -221,16 +272,15 @@ pub fn tick_box(mut v: ui.View<Msg>, key: str, on: bool) {
 }
 
 /// A tick box with its words, clickable as one control.
-pub fn tick_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) { tick_row_in(mut v, key, label, on, .Fill, move msg) }
+pub fn tick_row(mut v: ui.View<Msg>, p: Palette, key: str, label: str, on: bool, move msg: Msg) { tick_row_in(mut v, p, key, label, on, .Fill, move msg) }
 
-pub fn tick_row_in(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, move msg: Msg) {
-    let p = palette()
+pub fn tick_row_in(mut v: ui.View<Msg>, p: Palette, key: str, label: str, on: bool, w: ui.Sizing, move msg: Msg) {
     let style = v.style(ui.Style { focus_for: v.scope_id().child(key), radius: 6.0, hover_bg: .Some(p.row_hover), pad: ui.Insets.xy(6.0, 5.0) })
     v.row(key, ui.Box { w, align: .Center, gap: 10.0, style }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
         v.describe_switch(on)
-        tick_box(mut v, "box", on)
+        tick_box(mut v, p, "box", on)
         words(mut v, "label", label, BODY, p.text)
     }
 }
@@ -253,7 +303,7 @@ pub fn chips_width(mut v: ui.View<Msg>, choices: [Chip]) -> f32 {
 }
 
 /// Choices side by side, on as many lines as `width` needs. `shown` is the key of the open explanation.
-pub fn chips(mut v: ui.View<Msg>, key: str, group: str, choices: [Chip], width: f32, shown: str) {
+pub fn chips(mut v: ui.View<Msg>, p: Palette, key: str, group: str, choices: [Chip], width: f32, shown: str) {
     let lines: Vec<Vec<u64>> = [[]]
     let used: f32 = 0.0
     for i in 0..choices.len() {
@@ -269,17 +319,16 @@ pub fn chips(mut v: ui.View<Msg>, key: str, group: str, choices: [Chip], width: 
     v.col(key, ui.Box { w: .Hug, gap: CHIP_GAP }) { mut v =>
         for l in 0..lines.len() {
             v.row_at("line", l, ui.Box { w: .Hug, gap: CHIP_GAP }) { mut v =>
-                for i in lines[l] { chip(mut v, group, choices[i], i, shown) }
+                for i in lines[l] { chip(mut v, p, group, choices[i], i, shown) }
             }
         }
     }
 }
 
-priv fn chip(mut v: ui.View<Msg>, group: str, choice: Chip, ix: u64, shown: str) {
-    let p = palette()
+priv fn chip(mut v: ui.View<Msg>, p: Palette, group: str, choice: Chip, ix: u64, shown: str) {
     let open = choice.why_not.is_empty()
     let style = v.style(ui.Style {
-        focus_for: v.id_at("chip", ix), radius: RADIUS, border_w: 1.0, border: .Some(if choice.on { p.text } else if open { p.line } else { p.row_hover })
+        focus_for: v.id_at("chip", ix), radius: RADIUS, border_w: 1.0, border: .Some(if choice.on { p.text } else if open { p.edge } else { p.row_hover })
         bg: .Some(if choice.on { p.text } else if open { p.row_hover } else { ui.Color.clear() })
         hover_bg: if choice.on || !open { .None } else { .Some(p.line) }, pressed_bg: if choice.on || !open { .None } else { .Some(p.line) }
         pad: ui.Insets.xy(CHIP_PAD, 0.0)
@@ -308,8 +357,7 @@ priv fn explained(mut v: ui.View<Msg>, key: str, text: str, shown: str) {
 }
 
 /// A small "i" that explains the label before it.
-pub fn info_icon(mut v: ui.View<Msg>, about: str, text: str, shown: str) {
-    let p = palette()
+pub fn info_icon(mut v: ui.View<Msg>, p: Palette, about: str, text: str, shown: str) {
     let is_open = shown == about
     let style = v.style(ui.Style { focus_for: v.scope_id().child("info"), corners: .Capsule, border_w: 1.0, border: .Some(if is_open { p.text } else { p.quiet.with_alpha(0.6) }) })
     v.row("info", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: .Center, style }) { mut v =>
@@ -328,8 +376,7 @@ priv const TIP_PAD: f32 = 12.0
 priv const TIP_GAP: f32 = 6.0
 
 /// The open explanation, under its control or above it when there is no room, always inside the window.
-pub fn tip_layer(mut v: ui.View<Msg>, tip: Tip, w: f32, h: f32) {
-    let p = palette()
+pub fn tip_layer(mut v: ui.View<Msg>, p: Palette, tip: Tip, w: f32, h: f32) {
     let room = std.num.min(TIP_W, w - 24.0) - TIP_PAD * 2.0
     let said = wrapped(mut v, tip.text, BODY, room, 5, .Middle)
     let wide: f32 = 0.0
@@ -341,8 +388,8 @@ pub fn tip_layer(mut v: ui.View<Msg>, tip: Tip, w: f32, h: f32) {
     let top = std.num.max(if below + box_h > h - 8.0 { tip.y - TIP_GAP - box_h } else { below }, 8.0)
     let layer = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left, top } })
     let card = v.style(ui.Style {
-        bg: .Some(p.line), radius: RADIUS, border_w: 1.0, border: .Some(p.quiet.with_alpha(0.35)), pad: ui.Insets.xy(TIP_PAD, 8.0)
-        shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: 0.45
+        bg: .Some(p.raised), radius: RADIUS, border_w: 1.0, border: .Some(p.quiet.with_alpha(0.35)), pad: ui.Insets.xy(TIP_PAD, 8.0)
+        shadow_blur: 18.0, shadow_dy: 5.0, shadow_alpha: p.shadow * 0.9
     })
     v.col("tip", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: layer }) { mut v =>
         v.col("card", ui.Box { w: .Fixed { pt: box_w }, h: .Fixed { pt: box_h }, style: card }) { mut v =>
@@ -352,11 +399,10 @@ pub fn tip_layer(mut v: ui.View<Msg>, tip: Tip, w: f32, h: f32) {
 }
 
 /// A one-line text field in the look of the app. `wrong` marks it.
-pub fn line_field(mut v: ui.View<Msg>, key: str, label: str, value: str, placeholder: str, wrong: bool, send: |move str| -> Msg) {
-    let p = palette()
+pub fn line_field(mut v: ui.View<Msg>, p: Palette, key: str, label: str, value: str, placeholder: str, wrong: bool, send: |move str| -> Msg) {
     let style = v.style(ui.Style {
         focus_for: v.scope_id().child(key), font: font_for(value, BODY), bg: .Some(p.ground), radius: RADIUS
-        border_w: 1.0, border: .Some(if wrong { p.caution } else { p.line }), pad: ui.Insets.xy(10.0, 0.0)
+        border_w: 1.0, border: .Some(if wrong { p.caution } else { p.edge }), pad: ui.Insets.xy(10.0, 0.0)
     })
     v.field(key, placeholder, value, ui.FieldSpec { style, h: .Fixed { pt: 32.0 } }, send)
     v.describe_label(label)

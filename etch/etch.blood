@@ -50,8 +50,26 @@ pub struct Image {
     /// A Windows install image. Drives get an install stick built from it, and
     /// `unpacked_size` is the smallest drive that holds one. A packed one has to go through `source.unpack` first.
     pub windows: bool = false
+    /// A live Linux image that can keep files on the stick it starts from.
+    pub keeps_files: bool = false
+    /// The byte of a drive up to which this image can have room for kept files.
+    pub room_reach: u64 = std.u64.MAX
     /// Which computers an install stick from this Windows image can start, or `.Automatic` while that is not known.
     pub starts_on: Firmware = .Automatic
+    /// The editions of Windows inside, when that is known.
+    pub editions: Vec<str> = []
+    /// The smallest drive that Windows can run from, or 0 while that is not known.
+    pub portable_size: u64 = 0
+    /// Why Windows cannot run from a stick made from this image, or empty when it can or that is not known.
+    pub portable_refusal: str = ""
+    /// Whether the edition has to be chosen before writing, because the first start cannot show their names.
+    pub needs_edition: bool = false
+}
+
+/// The same image with `unpacked_size` as `layout` needs it.
+pub fn Image.used_for(image: Image, layout: Layout) -> Image {
+    if !(layout.windows_use is .Portable) || image.portable_size == 0 { return image.clone() }
+    Image { unpacked_size: .Some(image.portable_size), ..image.clone() }
 }
 
 pub const UEFI_ONLY: str = "Starts computers with UEFI, not old BIOS-only ones."
@@ -62,8 +80,11 @@ pub const BIOS_ONLY: str = "Starts old BIOS computers, not ones with UEFI only."
 pub const MBR_REACH: u64 = 2_199_023_255_552
 
 /// Whether a Windows stick with `layout` fills more of a drive of `capacity` bytes than an MBR reaches.
-/// One with FAT32 never does, because its partition stays small.
-pub fn Layout.outgrows_mbr(layout: Layout, capacity: u64) -> bool { layout.file_system is .Ntfs && capacity > MBR_REACH }
+/// One with FAT32 never does, because its partition stays small, and neither does one that Windows runs from, because
+/// that always has an MBR and leaves the rest of a larger drive unused.
+pub fn Layout.outgrows_mbr(layout: Layout, capacity: u64) -> bool {
+    layout.file_system is .Ntfs && !(layout.windows_use is .Portable) && capacity > MBR_REACH
+}
 
 /// Which computers an install stick made from `image` with `layout` starts, or `.Automatic` while the image is
 /// packed and that is not known. `capacity` is the size of the drive, or 0 before one is picked.

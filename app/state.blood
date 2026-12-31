@@ -50,6 +50,7 @@ pub enum Msg {
     ImageUnreadable { path: str, message: str }
     DrivesListed(Vec<etch.Drive>)
     DrivesUnavailable(str)
+    ThemeChanged(Theme)
     ToggleDrive(etch.Target)
     ToggleSystemDrives
     ToggleVerify
@@ -136,6 +137,7 @@ pub struct Tip { pub key: str, pub text: str, pub id: ui.Id = ui.Id.none(), pub 
 
 @derive(Eq, Show)
 pub struct State {
+    pub theme: Theme = .Dark
     pub practice_dir: str = ""
     pub task: etch.Task = .Write
     pub side: Side = .Drives
@@ -215,9 +217,13 @@ pub fn State.is_practice(s: State) -> bool { !s.practice_dir.is_empty() }
 
 pub fn State.is_picked(s: State, t: etch.Target) -> bool { s.picked.contains(t) }
 
+priv fn State.sized_image(s: State) -> Option<etch.Image> {
+    if s.image is .Some(image) { .Some(image.used_for(s.wishes().layout)) } else { .None }
+}
+
 /// What is worth knowing about `d` for the task at hand.
 pub fn State.concerns(s: State, d: etch.Drive) -> Vec<etch.Concern> {
-    command.concerns_for(s.task, d, if s.task is .Write { s.image.clone() } else { .None }, s.place)
+    command.concerns_for(s.task, d, if s.task is .Write { s.sized_image() } else { .None }, s.place)
 }
 
 pub fn State.subject(s: State) -> command.Subject { command.Subject.about(s.task, s.image, s.picked_drives()) }
@@ -679,12 +685,13 @@ priv fn show_side(mut s: State, side: Side) {
     s.tip = .None
 }
 
-/// Sets one option, unless it cannot go with the others. Typed names are kept as they are, and explained when wrong.
+/// Sets one option, unless it cannot go with the others. Drives that no longer fit are unpicked. Typed names are kept as they are, and explained when wrong.
 priv fn set_option(mut s: State, setting: command.Setting) {
     if !(s.phase == .Choosing) { return }
     let is_typed = setting is .Name(_) | .Account(_)
     if !is_typed && !command.why_not(setting, s.wishes(), s.subject()).is_empty() { return }
     if s.task is .Format { s.format_wishes.set(setting) } else { s.write_wishes.set(setting) }
+    if s.task is .Write { drop_unusable_picks(mut s) }
 }
 
 priv fn ask_to_write(mut s: State) {
@@ -761,6 +768,7 @@ pub fn update(mut s: State, move msg: Msg) {
             s.path_text = ""
             forget_checksums(mut s)
             if !(s.comparison() is .NotAsked) { work_out(mut s, image) }
+            if s.image is .Some(before) { s.write_wishes = s.write_wishes.moved_to(before, image) }
             s.image = .Some(move image)
             if s.side is .Checksums { s.side = .Drives }
             drop_unusable_picks(mut s)
@@ -773,6 +781,7 @@ pub fn update(mut s: State, move msg: Msg) {
                 return
             }
             s.image = .None
+            s.write_wishes.set(.Edition(0))
             s.side = .Drives
             forget_checksums(mut s)
             s.image_error = plain(message)
@@ -789,6 +798,7 @@ pub fn update(mut s: State, move msg: Msg) {
             s.drives = []
             if s.phase is .Choosing | .Confirming { drop_unusable_picks(mut s) }
         }
+        .ThemeChanged(theme) => s.theme = theme
         .ToggleDrive(t) => toggle_drive(mut s, t)
         .ToggleSystemDrives => s.show_system = !s.show_system
         .ToggleVerify => if s.phase == .Choosing { s.verify = !s.verify }
@@ -822,6 +832,7 @@ pub fn update(mut s: State, move msg: Msg) {
         .NewImage => if s.phase == .Finished && !s.writer_live {
             start_over(mut s)
             s.image = .None
+            s.write_wishes.set(.Edition(0))
             s.path_text = ""
             forget_checksums(mut s)
             s.picked = []

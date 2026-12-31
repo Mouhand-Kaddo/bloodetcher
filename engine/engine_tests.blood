@@ -87,6 +87,23 @@ priv fn make_drives(dir: str, sizes: [u64]) needs { std.sys.Fs } fails { std.sys
     }
 }
 
+/// `make_drives` for drives of many gigabytes, which take up no room before they are written. Linux keeps every file that way.
+priv fn make_large_drives(dir: str, sizes: [u64]) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { return make_drives(dir, sizes)? }
+    make_drives(dir, [0 for _ in sizes])?
+    for i in 0..sizes.len() {
+        let ask = std.sys.command("fsutil")
+        ask.args = ["sparse", "setflag", native("$dir/stick$i.drive")]
+        let _ = std.sys.Process.run(ask) catch {
+            std.sys.Nonzero { .. } => fail std.sys.io(.Invalid, dir)
+            _ => ?
+        }
+        let fd = std.sys.Fs.open("$dir/stick$i.drive", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, sizes[i])?
+    }
+}
+
 priv fn job_for(dir: str, count: u64) -> etch.Job needs { std.sys.Fs } fails { std.sys.IoError } {
     let targets: Vec<etch.Target> = []
     for i in 0..count {
@@ -147,8 +164,10 @@ priv fn pour_through(job: etch.Job, image: [u8], total: u64, cancel_at: Option<e
         fail e
     } }
     let stick = Shared.new(Option<winstick.Stick>.None)
-    let pipeline = Pipeline.start(move opened, job, total, stick, desk)
+    let keeping = Shared.new(Option<Keeping>.None)
+    let pipeline = Pipeline.start(move opened, job, total, stick, keeping, desk)
     Shared.release(move stick)
+    Shared.release(move keeping)
     let at: u64 = 0
     while at < image.len() {
         let end = std.num.min(at + 700_001, image.len())
@@ -323,8 +342,10 @@ test "a drive that nothing was written to stays as it was" {
         let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
         let desk = Desk.new(events.sink(), Flag.new())
         let stick = Shared.new(Option<winstick.Stick>.None)
-        let _ = Pipeline.start(move opened, job, MEBIBYTE, stick, desk).finish(false)
+        let keeping = Shared.new(Option<Keeping>.None)
+        let _ = Pipeline.start(move opened, job, MEBIBYTE, stick, keeping, desk).finish(false)
         Shared.release(move stick)
+        Shared.release(move keeping)
         let failed = desk.count().count(.Failed)
         desk.release()
         std.sync.Channel.release(move events)

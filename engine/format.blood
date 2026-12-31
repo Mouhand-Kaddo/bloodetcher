@@ -4,6 +4,8 @@ priv const NO_TEMPORARY_FILE: str = "There is no room to prepare the empty file 
 priv const TOOL_FAILED: str = "The empty file system could not be prepared. Free some space on this computer or pick another file system."
 priv const IMAGE_FOLDERS: [str; 3] = ["/var/tmp", "/tmp", "/dev/shm"]
 priv const TOOL_NS: u64 = 300 * NS_PER_SECOND
+/// The number that nearly every Linux gives to its first user.
+priv const FIRST_USER: u32 = 1000
 priv const NEXT_DATA: i32 = 3
 priv const NEXT_HOLE: i32 = 4
 
@@ -11,16 +13,19 @@ priv const NEXT_HOLE: i32 = 4
 priv struct Span { at: u64, len: u64 }
 
 /// Everything a formatted drive has to hold, and which parts of the drive are written for it.
-priv linear struct Canvas {
+pub linear struct Canvas {
     stretches: Vec<blank.Stretch>
     /// The file a tool made in place of the partition, when a tool was needed.
     image: Vec<std.os.Fd>
+    /// What goes in place of the partition when BloodEtcher makes it as it writes.
+    volume: Option<ext4.Volume>
     image_at: u64
     image_len: u64
     spans: Vec<Span>
 }
 
-priv fn Canvas.release(move canvas: Canvas) needs { std.sys.Fs } {
+/// Closes the file that stands in for the partition.
+pub fn Canvas.release(move canvas: Canvas) needs { std.sys.Fs } {
     let Canvas { image, .. } = move canvas
     Vec.drain_with(move image) { move fd => std.sys.Fs.close_quiet(move fd) }
 }
@@ -129,16 +134,27 @@ priv fn prepare(lane: Lane, shape: blank.Shape, is_full: bool, owner: Option<Acc
     let stretches = shape.erasure()
     stretches.append_move(shape.file_system_stretches(std.bytes.of_str(seed_of(lane))))
     let spans = [Span { at: stretch.at, len: stretch.len } for stretch in stretches]
+    let volume: Option<ext4.Volume> = if shape.file_system is .Ext4 { .Some(empty_volume(lane, ext4.Recipe { size: image_len, block: shape.cluster, label: shape.label.clone(), owner: linux_owner(owner) })?) } else { .None }
     let image = image_for(shape, image_len, owner)?
-    for fd in image.view_linear() {
-        let at: u64 = 0
-        while next_data(fd, at, image_len) is .Some(found) {
-            spans.push(Span { at: image_at + found.at, len: found.len })
-            at = found.at + found.len
-        }
-    }
+    for fd in image.view_linear() { spans.append_move(data_spans(fd, image_at, image_len)) }
+    if volume is .Some(known) { spans.append_move(volume_spans(known, image_at)) }
     if is_full { spans = [Span { at: 0, len: shape.capacity }] }
-    Canvas { stretches: move stretches, image: move image, image_at, image_len, spans: join_spans(move spans) }
+    Canvas { stretches: move stretches, image: move image, volume: move volume, image_at, image_len, spans: join_spans(move spans) }
+}
+
+/// Plans an ext4 file system that is unlike the one on any other drive.
+priv fn empty_volume(lane: Lane, recipe: ext4.Recipe) -> ext4.Volume needs { std.sys.Clock } fails { Setback } {
+    let now = std.num.max(std.sys.Clock.wall().ns / NS_PER_SECOND.to_i64(), 0).to_u64()
+    ext4.Volume.plan(ext4.Recipe { seed: std.bytes.of_str(seed_of(lane)), time: now, ..recipe.clone() }) catch { ext4.Unfit { .. } => fail Setback.Broken { message: TOOL_FAILED } }
+}
+
+priv fn volume_spans(volume: ext4.Volume, image_at: u64) -> Vec<Span> { [Span { at: image_at + part.at, len: part.len } for part in volume.parts()] }
+
+/// Who may use a new ext4 drive. Windows knows no such numbers, so there it is the first user of any Linux.
+priv fn linux_owner(owner: Option<Account>) -> ext4.Owner {
+    if std.os.target() is .Windows { return ext4.Owner { user: FIRST_USER, group: FIRST_USER } }
+    let .Some(account) = owner else { return ext4.Owner {} }
+    ext4.Owner { user: (std.num.parse_u64(account.user) ?? 0).to_u32(), group: (std.num.parse_u64(account.group) ?? 0).to_u32() }
 }
 
 /// Sorted, and with everything that overlaps or touches joined.
@@ -154,6 +170,17 @@ priv fn join_spans(move spans: Vec<Span>) -> Vec<Span> {
         }
     }
     joined
+}
+
+/// The parts of a file made by a tool that hold something.
+priv fn data_spans(fd: std.os.Fd, image_at: u64, len: u64) -> Vec<Span> needs { std.os.Libc } {
+    let spans: Vec<Span> = []
+    let at: u64 = 0
+    while next_data(fd, at, len) is .Some(found) {
+        spans.push(Span { at: image_at + found.at, len: found.len })
+        at = found.at + found.len
+    }
+    spans
 }
 
 priv fn next_data(fd: std.os.Fd, from: u64, len: u64) -> Option<Span> needs { std.os.Libc } {
@@ -211,11 +238,11 @@ priv fn nameless_flag() -> i32 {
     }
 }
 
-/// The tools get nothing from the caller's surroundings. ext4 is told to write zeros instead of leaving holes, which would let old data through.
+/// The tools get nothing from the caller's surroundings.
 priv fn runs_quietly(program: str, move arguments: Vec<str>) -> bool needs { std.sys.Process } {
     let command = std.sys.command(program)
     command.args = move arguments
-    command.env = .Some(["LC_ALL=C.UTF-8", "UNIX_IO_NOZEROOUT=1"])
+    command.env = .Some(["LC_ALL=C.UTF-8"])
     command.timeout_ns = TOOL_NS
     let output: Option<std.sys.Output> = try std.sys.Process.run(command)
     output.is_some()
@@ -233,7 +260,12 @@ priv fn Canvas.compose(canvas: Canvas, at: u64, len: u64, mut buffer: Buffer) ->
             buffer.fill(from - at, bytes)
         }
     }
-    let has_image = !canvas.image.is_empty_linear()
+    if canvas.volume is .Some(volume) {
+        let from = std.num.max(at, canvas.image_at)
+        let to = std.num.min(end, canvas.image_at + canvas.image_len)
+        if from < to { volume.fill(from - canvas.image_at, mut buffer.slabs[0].bytes[from - at..to - at]) }
+    }
+    let has_image = canvas.volume.is_some() || !canvas.image.is_empty_linear()
     for stretch in canvas.stretches {
         let from = std.num.max(at, stretch.at)
         let to = std.num.min(end, stretch.at + stretch.len)

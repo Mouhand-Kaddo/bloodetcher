@@ -77,11 +77,15 @@ pub fn open_window(move state: State) -> u8 needs { ui.WindowHost, win.Win32, st
     state.home = command.home_folder()
     state.downloads = command.downloads_folder(state.home)
     state.host = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/sys/kernel/hostname") catch { std.sys.IoError { .. } => Vec.zeroed_u8(0) }).trim().clone()
+    let desktop = desktop_name()
+    if read_theme(desktop, true) is .Some(theme) { state.theme = theme }
+    let theme = state.theme
     let home = state.home.clone()
     let _ = questions.try_send(.Recent)
     let status: u8 = 0
     scope {
         let watching = fork { watch_drives(practice_dir, ticks, news) }
+        let dressing = fork { watch_theme(theme, desktop, ticks, news) }
         let reading = fork { look_up(home, questions, news) }
         let checksumming = fork { work_out_checksums(images, news) }
         let picking = fork { pick_files(asks, news) }
@@ -94,6 +98,7 @@ pub fn open_window(move state: State) -> u8 needs { ui.WindowHost, win.Win32, st
         jobs.close()
         stops.close()
         std.tasks.Task.join_ok(move watching)
+        std.tasks.Task.join_ok(move dressing)
         std.tasks.Task.join_ok(move reading)
         std.tasks.Task.join_ok(move checksumming)
         std.tasks.Task.join_ok(move picking)
@@ -179,7 +184,7 @@ priv fn keep_window(
     let focus_seen = ui.Id.none()
     while r.next(
         mut s,
-        { _, mut sh => sh.window_with(ui.app.MAIN, title, spec); sh.on_close(.WindowClosing) },
+        { s, mut sh => sh.window_with(ui.app.MAIN, title, in_theme(spec, s.theme)); sh.on_close(.WindowClosing) },
         { _, s, mut v => draw(s, mut v) },
         on,
     ) {

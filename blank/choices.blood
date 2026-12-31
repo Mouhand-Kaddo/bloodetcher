@@ -63,7 +63,7 @@ pub fn choices_for(capacity: u64, sector: u64) -> Vec<Choice> {
 }
 
 priv fn fits(file_system: etch.FileSystem, capacity: u64, sector: u64) -> bool {
-    if capacity < 16 * MEBIBYTE || (std.os.target() is .Windows && file_system is .Ext4) { return false }
+    if capacity < 16 * MEBIBYTE { return false }
     match file_system {
         .Udf => partition_len(capacity) / sector <= MOST_SECTOR_NUMBERS
         .Automatic => true

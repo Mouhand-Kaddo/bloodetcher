@@ -4,7 +4,7 @@ priv fn windows_iso() -> etch.Image {
     etch.Image { path: "/w.iso", name: "w.iso", packing: .Raw, packed_size: 7 * GB, unpacked_size: .Some(7 * GB), bootable: true, windows: true }
 }
 
-priv fn linux_iso() -> etch.Image { etch.Image { name: "ubuntu.iso", windows: false, ..windows_iso() } }
+priv fn linux_iso() -> etch.Image { etch.Image { name: "ubuntu.iso", windows: false, keeps_files: true, ..windows_iso() } }
 
 test "Automatic says which computers and which table it means for this very image" {
     for (starts_on, computers, table) in [
@@ -39,7 +39,7 @@ test "nothing is changed until something is" {
     assert Wishes {}.changed().is_empty()
     let own = Region { locale: "en-GB", time_zone: "GMT Standard Time" }
     let all: Vec<Setting> = [
-        .Use(.Portable), .Computers(.Uefi), .Table(.Mbr), .FileSystem(.Ntfs), .Cluster(4096), .Name("A"), .LongName(false), .FullFormat(true), .KeepFiles(GB)
+        .Use(.Portable), .Edition(2), .Computers(.Uefi), .Table(.Mbr), .FileSystem(.Ntfs), .Cluster(4096), .Name("A"), .LongName(false), .FullFormat(true), .KeepFiles(GB)
         .Test(2), .Requirements(true), .OnlineAccount(true), .Account("sam"), .ThisRegion(own), .Data(true), .Encryption(true), .Extras(true)
     ]
     let wishes = wishing(all)
@@ -50,7 +50,7 @@ test "nothing is changed until something is" {
 test "options that cannot go together refuse each other, whichever came first" {
     let subject = windows_stick()
     let pairs: Vec<(Setting, Setting)> = [
-        (.Computers(.Bios), .Table(.Gpt)), (.Computers(.UefiAndBios), .Table(.Gpt)), (.Use(.Portable), .FileSystem(.Fat32))
+        (.Computers(.Bios), .Table(.Gpt)), (.Computers(.UefiAndBios), .Table(.Gpt)), (.Use(.Portable), .FileSystem(.Fat32)), (.Use(.Portable), .Table(.Gpt))
     ]
     for pair in pairs {
         assert !why_not(pair.1, wishing([pair.0.clone()]), subject).is_empty()
@@ -59,7 +59,28 @@ test "options that cannot go together refuse each other, whichever came first" {
         assert why_not(pair.0, Wishes {}, subject).is_empty() && why_not(pair.1, Wishes {}, subject).is_empty()
     }
     assert !why_not(.FileSystem(.Ext4), Wishes {}, subject).is_empty()
-    assert why_not(.FileSystem(.Ext4), Wishes {}, Subject { task: .Format }).is_empty() == !(std.os.target() is .Windows)
+    assert why_not(.FileSystem(.Ext4), Wishes {}, Subject { task: .Format }).is_empty()
+}
+
+test "an edition can be picked only for a stick that runs Windows, and only when there are several" {
+    let editions: Vec<str> = ["Windows 11 Home", "Windows 11 Pro"]
+    let subject = Subject { image: .Some(etch.Image { editions, portable_size: 40 * GB, ..windows_iso() }), ..windows_stick() }
+    let portable = wishing([.Use(.Portable)])
+    assert subject.topics(portable).contains(.Edition) && !subject.topics(Wishes {}).contains(.Edition) && !windows_stick().topics(portable).contains(.Edition)
+    assert [setting.choice(portable, subject) for setting in Topic.Edition.values(portable, subject)] == ["Ask at first start", "Home", "Pro"]
+    assert why_not(.Edition(2), portable, subject).is_empty() && !why_not(.Edition(3), portable, subject).is_empty() && !why_not(.Edition(1), Wishes {}, subject).is_empty()
+    assert Setting.Edition(2).words(subject.image) == "Edition: Pro" && Setting.Edition(2).words() == "Edition number 2" && Setting.Edition(3).words(subject.image) == "Edition number 3"
+    assert portable_notice(.Some(etch.Image { portable_size: 32_046_595_899, ..windows_iso() }), portable).contains("at least 32.1 GB")
+    assert portable_notice(subject.image, portable).contains("only in virtual machines")
+    assert portable_notice(subject.image, portable).contains("at least 40 GB") && portable_notice(.None, portable).contains("64 GB or more") && portable_notice(subject.image, Wishes {}).is_empty()
+}
+
+test "an image that cannot run from a stick says why, and one with names that look alike needs an edition" {
+    let portable = wishing([.Use(.Portable)])
+    let old = Subject { image: .Some(etch.Image { portable_refusal: "Too old.", ..windows_iso() }), ..windows_stick() }
+    assert why_not(.Use(.Portable), Wishes {}, old) == "Too old." && why_not(.Use(.Install), Wishes {}, old).is_empty()
+    let alike = Subject { image: .Some(etch.Image { editions: ["Windows 家", "Windows 专"], portable_size: 40 * GB, needs_edition: true, ..windows_iso() }), ..windows_stick() }
+    assert !portable.problem(alike).is_empty() && wishing([.Use(.Portable), .Edition(2)]).problem(alike).is_empty() && Wishes {}.problem(alike).is_empty()
 }
 
 test "each image and task shows only what applies" {
@@ -67,21 +88,57 @@ test "each image and task shows only what applies" {
     assert windows.contains(.Account) && windows.contains(.Test) && !windows.contains(.KeepFiles)
     assert !windows_stick().topics(wishing([.Use(.Portable)])).contains(.Requirements)
     let linux = Subject { task: .Write, image: .Some(linux_iso()) }
-    assert fitting_topics(linux, Wishes {}) == [Topic.KeepFiles, .Test]
-    assert Subject { task: .Write, image: .Some(etch.Image { name: "pi.img.xz", ..linux_iso() }) }.topics(Wishes {}) == [Topic.Test]
+    assert linux.topics(Wishes {}) == [Topic.KeepFiles, .Test]
+    assert Subject { task: .Write, image: .Some(etch.Image { name: "pi.img.xz", keeps_files: false, ..linux_iso() }) }.topics(Wishes {}) == [Topic.Test]
     assert Subject { task: .Save }.topics(Wishes {}).is_empty()
     let left = wishing([.Account("sam"), .Test(1)]).only_for(linux)
     assert left.changed() == [Setting.Test(1)]
 }
 
-test "what the writer cannot do yet is offered nowhere" {
-    let subjects = [windows_stick(), Subject { image: .Some(linux_iso()), ..windows_stick() }]
-    for subject in subjects { for topic in subject.topics(Wishes {}) { assert topic.is_offered() } }
-    for verb in [Verb.Plan, .Write] {
-        for known in FLAGS { assert help_for(verb).contains("  ${known.0} ") == known.1.is_offered() }
+test "room for files is taken for images that can use it, and refused in plain words for all others" {
+    let room = wishing([.KeepFiles(8 * GB)])
+    let linux = Subject { task: .Write, image: .Some(linux_iso()), smallest_drive: 32 * GB, largest_drive: 32 * GB }
+    check_wishes(room, linux)?
+    let refusals: Vec<Failure> = []
+    for subject in [Subject { image: .Some(windows_iso()), ..linux.clone() }, Subject { image: .Some(etch.Image { keeps_files: false, ..linux_iso() }), ..linux.clone() }] {
+        if (try check_wishes(room, subject)) is .Err(refusal) { refusals.push(refusal) }
     }
-    for known in FLAGS {
-        if !known.1.is_offered() { assert refusal_of(["plan", "a", "--to", "b", known.0.clone(), "8GB"]).contains(known.0) }
+    assert refusals.len() == 2 && refusals.all { refusal => refusal.message == CANNOT_KEEP_FILES }
+    assert (try check_wishes(room, Subject { smallest_drive: 8 * GB, ..linux })).is_err()
+}
+
+test "more room than the partition table of an image can describe is refused in the plan" {
+    let old = Subject { task: .Write, image: .Some(etch.Image { room_reach: 1 << 41, ..linux_iso() }), smallest_drive: 4000 * GB, largest_drive: 4000 * GB }
+    assert (try check_wishes(wishing([.KeepFiles(2000 * GB)]), old)).is_ok()
+    let assert .Err(refusal) = try check_wishes(wishing([.KeepFiles(3000 * GB)]), old)
+    assert refusal.message.contains("at most 2.1 TB")
+    assert (try check_wishes(wishing([.KeepFiles(3000 * GB)]), Subject { image: .Some(linux_iso()), ..old })).is_ok()
+}
+
+test "the least room is the same for the option as for the drive" {
+    let words: Vec<str> = ["plan", "u.iso", "--to", "/dev/sdb", "--keep-files"]
+    let small = words.clone()
+    small.push("255MB")
+    assert refusal_of(small).contains("256MB or more")
+    words.push("256MB")
+    let request = parse(words)?
+    assert request.wishes.layout.persistence_bytes == livestick.LEAST_ROOM
+    assert livestick.room_for(0, livestick.LEAST_ROOM, 8 * GB).is_some()
+}
+
+test "a size can be typed the way it is shown" {
+    for (word, bytes) in [("1.5gb", 1_500_000_000u64), ("5.9 gb", 5_900_000_000), ("0.5g", 500_000_000), ("300mb", 300_000_000)] { assert size_named(word, 1000) == .Some(bytes) }
+    for word in ["1.55gb", "1.gb", ".5gb", "1.2.3gb", "0.0gb", "-1gb", "1,5gb", "gb"] { assert size_named(word, 1000) is .None }
+}
+
+test "a drive with next to nothing left is called too small" {
+    let subject = Subject { task: .Write, image: .Some(linux_iso()), smallest_drive: linux_iso().packed_size + 200_000_000 }
+    assert why_not(.KeepFiles(GB), Wishes {}, subject) == "The drive is too small to keep files beside this image."
+}
+
+test "every option is explained in the help" {
+    for verb in [Verb.Plan, .Write] {
+        for known in FLAGS { assert help_for(verb).contains("  ${known.0} ") }
     }
 }
 
@@ -120,6 +177,9 @@ test "an automatic choice says what it picks when that is certain" {
     assert Setting.FileSystem(.Automatic).choice(Wishes {}, format) == "Automatic (FAT32)"
     assert Setting.FileSystem(.Automatic).choice(Wishes {}, Subject { largest_drive: 64 * GB, ..format }) == "Automatic"
     assert Setting.FileSystem(.Automatic).choice(wishing([.Use(.Portable)]), windows_stick()) == "Automatic (NTFS)"
+    let new_only = wishing([.Use(.Portable), .Computers(.Uefi)])
+    assert Setting.Table(.Automatic).choice(new_only, windows_stick()) == "Automatic (MBR)"
+    assert why_not(.Table(.Mbr), new_only, Subject { largest_drive: 4_000 * GB, ..windows_stick() }).is_empty()
     assert Setting.Table(.Automatic).choice(wishing([.Computers(.Bios)]), windows_stick()) == "Automatic (MBR)"
 }
 
@@ -139,17 +199,15 @@ test "this computer's language and time zone get their Windows names" {
 }
 
 test "every flag changes its own option, and only for the right verbs" {
-    let words: Vec<str> = ["plan", "w.iso", "--to", "/dev/sdb", "--computers", "both", "--table=mbr", "--file-system", "NTFS", "--cluster-size", "64K", "--name", "A b", "--short-name-only", "--full-format", "--test", "4", "--skip-checks", "--no-online-account", "--account", "sam", "--language", "en-GB", "--time-zone", "europe/london", "--less-data", "--no-encryption", "--no-extras"]
-    if Topic.Use.is_offered() { words.push("--run-from-stick") }
-    if Topic.KeepFiles.is_offered() { words.append_move(["--keep-files", "8GB"]) }
+    let words: Vec<str> = ["plan", "w.iso", "--to", "/dev/sdb", "--computers", "both", "--table=mbr", "--file-system", "NTFS", "--cluster-size", "64K", "--name", "A b", "--short-name-only", "--full-format", "--test", "4", "--skip-checks", "--no-online-account", "--account", "sam", "--language", "en-GB", "--time-zone", "europe/london", "--less-data", "--no-encryption", "--no-extras", "--run-from-stick", "--edition", "2", "--keep-files", "8GB"]
     assert refusal_of(words).contains("--time-zone")
     let request = parse([if word == "europe/london" { "Europe/London" } else { word.clone() } for word in words])?
-    assert request.wishes.changed().len() == [topic for topic in ALL_TOPICS if topic.is_offered()].len()
+    assert request.wishes.changed().len() == ALL_TOPICS.len()
     assert request.wishes.layout.cluster_bytes == 65_536
     assert request.wishes.setup.time_zone == "GMT Standard Time"
     assert refusal_of(["save", "a.img", "--from", "/dev/sdb", "--test", "1"]).contains("--test")
     assert refusal_of(["inspect", "a.iso", "--name", "x"]).contains("--name")
-    for bad in [["--table", "x"], ["--test", "5"], ["--test", "0"], ["--cluster-size", "3K"], ["--keep-files", "1"], ["--keep-files", "99999999999999999999GB"], ["--language", "xx_yy"], ["--language", "en-DK"], ["--computers", "\u{202e}"]] {
+    for bad in [["--table", "x"], ["--test", "5"], ["--test", "0"], ["--cluster-size", "3K"], ["--keep-files", "1"], ["--keep-files", "99999999999999999999GB"], ["--language", "xx_yy"], ["--language", "en-DK"], ["--computers", "\u{202e}"], ["--edition", "0"], ["--edition", "Pro"]] {
         assert refusal_of(["plan", "a", "--to", "b", bad[0].clone(), bad[1].clone()]).contains(bad[0])
     }
     assert refusal_of(["plan", "a", "--to", "b", "--test", "1", "--test", "2"]).contains("twice")
@@ -238,4 +296,37 @@ test "a person can change an option before the final yes, and save a drive" {
         assert walk(["format"], [" ", "\r", "", "", "y"])?.exit == EXIT_OK
         assert walk(["format"], [" ", "\r", "", "", "n"])?.exit == EXIT_CANCELLED
     }
+}
+
+priv fn complaint(settings: [Setting], image: etch.Image) -> str {
+    match try check_wishes(wishing(settings), Subject { image: .Some(image.clone()), ..windows_stick() }) {
+        .Ok(_) => ""
+        .Err(why) => why.message.clone()
+    }
+}
+
+test "the number of an edition is taken while the editions are unknown, and the option that is in the way is named" {
+    let packed = etch.Image { name: "w.iso.xz", packing: .Xz, ..windows_iso() }
+    let known = etch.Image { editions: ["Home", "Pro"], ..windows_iso() }
+    assert complaint([.Use(.Portable), .Edition(2)], packed).is_empty() && complaint([.Use(.Portable), .Edition(2)], known).is_empty()
+    assert complaint([.Use(.Portable), .Edition(3)], known).contains("only 2 editions")
+    let subject = Subject { image: .Some(packed.clone()), ..windows_stick() }
+    assert Topic.Edition.values(wishing([.Use(.Portable), .Edition(2)]), subject) == [Setting.Edition(0), .Edition(2)] && !subject.topics(wishing([.Use(.Portable)])).contains(.Edition)
+    for image in [packed, known] { assert complaint([.Edition(2)], image) == "--edition goes only with --run-from-stick." }
+    for (setting, flag) in [(Setting.Encryption(true), "--no-encryption"), (.Requirements(true), "--skip-checks"), (.LongName(false), "--short-name-only")] {
+        assert complaint([.Use(.Portable), setting.clone()], windows_iso()) == "$flag does not go with --run-from-stick. Leave one of them out."
+    }
+    assert complaint([.Encryption(true)], linux_iso()).contains("no meaning for this image")
+}
+
+test "an edition stays only for the same file, or where one other edition has its name" {
+    let before = etch.Image { editions: ["Windows 11 Home", "Windows 11 Pro"], ..windows_iso() }
+    let second = wishing([.Use(.Portable), .Edition(2), .Account("sam")])
+    let none: Vec<str> = []
+    for (names, edition) in [(["Windows 11 Pro", "X"].to_vec(), 1u64), (["Windows 11 Home", "Windows 11 Enterprise N"].to_vec(), 0), (["Windows 11 Pro", "Windows 11 Pro"].to_vec(), 0), (none, 0)] {
+        let after = second.moved_to(before, etch.Image { path: "/other.iso", editions: names.clone(), ..windows_iso() })
+        assert after == wishing([.Use(.Portable), .Edition(edition), .Account("sam")])
+    }
+    let packed = etch.Image { path: "/a.xz", ..windows_iso() }
+    assert second.moved_to(packed, packed) == second && second.moved_to(packed, etch.Image { path: "/b.xz", ..packed.clone() }).layout.edition == 0
 }

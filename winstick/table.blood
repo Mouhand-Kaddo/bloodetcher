@@ -58,7 +58,7 @@ priv fn old_partition_table(stick: Stick, capacity: u64, seed: [u8]) -> Vec<Patc
 /// The four places of an MBR: the FAT32 partition, or the NTFS one before it.
 priv fn old_partition_list(stick: Stick) -> Vec<u8> {
     let list = std.bytes.Bytes.zeroed(64)
-    let starters = old_partition_entry(PARTITION_AT / SECTOR, stick.layout.sectors, FAT32_KIND, stick.recipe.starts_bios)
+    let starters = old_partition_entry(PARTITION_AT / SECTOR, stick.layout.sectors, FAT32_KIND, stick.recipe.starts_bios || stick.recipe.is_active)
     if stick.annex is .Some(annex) {
         put(mut list, 0, old_partition_entry(annex.first_sector, annex.sectors, NTFS_KIND, false))
         put(mut list, 16, starters)

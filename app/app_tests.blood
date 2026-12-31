@@ -41,6 +41,16 @@ test "nothing is ever picked by itself" {
     assert !ready().can_ask()
 }
 
+test "a stick too small to run Windows from is unpicked as soon as that is chosen" {
+    let s = ready()
+    update(mut s, .ImageChosen("/tmp/w.iso"))
+    update(mut s, .ImageRead { path: "/tmp/w.iso", image: etch.Image { windows: true, portable_size: 12 * GIGABYTE, ..an_image(5 * GIGABYTE) } })
+    pick_all(mut s)
+    assert s.picked.len() == 2
+    update(mut s, .SetOption(.Use(.Portable)))
+    assert s.picked == [target_of(two_sticks()[1])] && s.notice.contains("too small")
+}
+
 test "picking toggles, and a refreshed list keeps the pick" {
     let s = ready()
     pick_all(mut s)
@@ -431,7 +441,7 @@ test "the command line is read strictly" {
     assert parse_args(["--bogus"]) is .Wrong(_)
     assert parse_args(["--practice"]) is .Wrong(_)
     assert parse_args(["a", "b"]) is .Wrong(_)
-    assert parse_args(["--headless-render", "writing", "o.png", "720x480"]) == Ask.Render { scene: "writing", out: "o.png", w: 720, h: 480 }
+    assert parse_args(["--headless-render", "writing", "o.png", "720x480"]) == Ask.Render { scene: "writing", out: "o.png", w: 720, h: 480, theme: .Dark }
     assert parse_args(["--headless-render", "nope", "o.png"]) is .Wrong(_)
 }
 
@@ -818,7 +828,7 @@ test "an explanation opens beside its control by keyboard, closes with Escape, a
                 assert tip.y >= 0.0 && tip.y + tip.h <= size.1
             }
         }
-        assert seen.contains("Use the stick to") == command.Topic.Use.is_offered()
+        assert seen.contains("Use the stick to")
         let others = [key.clone() for key in seen if key != "Use the stick to"]
         assert others == ["Works on", "Test drive first", "Local account", "No Microsoft account", "This computer's region and time zone", "File system:FAT32", "Partition table", "Partition table:GPT", "Cluster size"]
         update(mut s, .Unexplain("x"))
@@ -995,4 +1005,34 @@ test "a drive letter is said once, and a name that only looks like one is kept" 
     let one = etch.Drive { path: r#"\\.\PhysicalDrive2"#, volumes: ["BACKUP (E:)", "NOTES (Z:)"], mounts: [r#"E:\"#], ..stick("/dev/sdb", "A", 8 * GIGABYTE) }
     assert place_text(one) == "E:"
     assert contents_text(one) == "BACKUP, NOTES (Z:)"
+}
+
+priv fn read(mut s: State, image: etch.Image) {
+    update(mut s, .ImageChosen(image.path.clone()))
+    update(mut s, .ImageRead { path: image.path.clone(), image: image.clone() })
+}
+
+test "an edition chosen for one image never turns into another edition of the next one" {
+    let first = etch.Image { path: "/tmp/w.iso", windows: true, editions: ["Windows 11 Home", "Windows 11 Pro"], ..an_image(5 * GIGABYTE) }
+    let next = etch.Image { path: "/tmp/v.iso", editions: ["Windows 11 Enterprise", "Windows 11 Enterprise N"], ..first.clone() }
+    let s = ready()
+    read(mut s, first.clone())
+    for setting in [command.Setting.Use(.Portable), .Edition(2), .Account("sam")] { update(mut s, .SetOption(setting.clone())) }
+    read(mut s, etch.Image { path: "/tmp/u.iso", editions: ["Windows 11 Pro", "Windows 11 Home"], ..first.clone() })
+    assert s.wishes().layout.edition == 1
+    read(mut s, next.clone())
+    assert s.wishes().layout.edition == 0 && s.wishes().layout.windows_use is .Portable && s.wishes().setup.account_name == "sam"
+    read(mut s, first.clone())
+    update(mut s, .SetOption(.Edition(2)))
+    update(mut s, .ImageChosen("/tmp/bad.iso"))
+    update(mut s, .ImageUnreadable { path: "/tmp/bad.iso", message: "No." })
+    read(mut s, next.clone())
+    assert s.wishes().layout.edition == 0
+    read(mut s, first)
+    update(mut s, .SetOption(.Edition(2)))
+    s.phase = .Finished
+    s.writer_live = false
+    update(mut s, .NewImage)
+    read(mut s, next)
+    assert s.wishes().layout.edition == 0 && s.wishes().layout.windows_use is .Portable
 }

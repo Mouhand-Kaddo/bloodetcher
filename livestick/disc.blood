@@ -1,0 +1,134 @@
+namespace livestick
+
+pub const DISC_SECTOR: u64 = 2048
+priv const FIRST_DESCRIPTOR: u64 = 16
+priv const MOST_DESCRIPTORS: u64 = 32
+/// How far into a disc its first partition may start and still be looked at as a disc of its own.
+priv const LATEST_PARTITION: u64 = 512
+priv const LONGEST_FOLDER: u64 = 1_048_576
+priv const FOLDER_FLAG: u8 = 2
+
+/// A file on an ISO 9660 disc, and every directory record that says how long it is.
+@derive(Eq, Show)
+pub struct Found { pub at: u64, pub len: u64, pub records: Vec<u64> }
+
+/// The top folder of one of the directory trees a disc has for different systems. Everything in it counts from `base`,
+/// because a disc made for USB sticks has the trees once more for whoever opens its first partition instead of the whole drive.
+@derive(Copy, Eq, Show)
+priv struct Tree { base: u64, at: u64, len: u64, is_joliet: bool }
+
+priv struct Record { name: str, at: u64, len: u64, is_folder: bool, record_at: u64 }
+
+/// Finds the file in every tree of the disc. Nothing when a tree lacks it or the trees disagree.
+priv fn find_file(fd: std.os.Fd, size: u64, path: str) -> Option<Found> needs { std.sys.Fs } {
+    let found: Option<Found> = .None
+    for tree in trees_of(fd, size) {
+        let record = follow(fd, size, tree, path)?
+        if record.is_folder || record.at < FRONT || record.record_at < FRONT { return .None }
+        match found {
+            .None => found = .Some(Found { at: record.at, len: record.len, records: [record.record_at] })
+            .Some(known) => {
+                if known.at != record.at || known.len != record.len { return .None }
+                let records = known.records.clone()
+                records.push(record.record_at)
+                found = .Some(Found { records: move records, ..known.clone() })
+            }
+        }
+    }
+    found
+}
+
+priv fn read_whole(fd: std.os.Fd, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } { (try std.sys.Fs.read_exact_at(fd, at, len)).ok() }
+
+/// Every tree of the disc, or none when one of the lists of trees is damaged.
+priv fn trees_of(fd: std.os.Fd, size: u64) -> Vec<Tree> needs { std.sys.Fs } {
+    let trees = trees_from(fd, size, 0)
+    if trees.is_empty() { return [] }
+    for block in 1..LATEST_PARTITION {
+        let base = block * DISC_SECTOR
+        if !is_first_descriptor(fd, size, base + FIRST_DESCRIPTOR * DISC_SECTOR) { continue }
+        let more = trees_from(fd, size, base)
+        if more.is_empty() { return [] }
+        trees.append_move(move more)
+    }
+    trees
+}
+
+priv fn is_first_descriptor(fd: std.os.Fd, size: u64, at: u64) -> bool needs { std.sys.Fs } {
+    at + DISC_SECTOR <= size && read_whole(fd, at, 6) == .Some(b"\x01CD001".to_vec())
+}
+
+priv fn trees_from(fd: std.os.Fd, size: u64, base: u64) -> Vec<Tree> needs { std.sys.Fs } {
+    let trees: Vec<Tree> = []
+    for number in FIRST_DESCRIPTOR..FIRST_DESCRIPTOR + MOST_DESCRIPTORS {
+        let at = base + number * DISC_SECTOR
+        if at + DISC_SECTOR > size { return [] }
+        let .Some(sector) = read_whole(fd, at, DISC_SECTOR) else { return [] }
+        if sector[1..6] != b"CD001" { return [] }
+        if sector[0] == 255 { break }
+        let is_joliet = sector[0] == 2 && sector[88] == '%' && sector[89] == '/'
+        if sector[0] != 1 && !is_joliet { continue }
+        if trees.any({ tree => tree.is_joliet == is_joliet }) { return [] }
+        trees.push(Tree { base, at: base + std.bytes.load_u32_le(sector, 158).to_u64() * DISC_SECTOR, len: std.bytes.load_u32_le(sector, 166).to_u64(), is_joliet })
+    }
+    trees
+}
+
+priv fn follow(fd: std.os.Fd, size: u64, tree: Tree, path: str) -> Option<Record> needs { std.sys.Fs } {
+    let here = Record { name: "", at: tree.at, len: tree.len, is_folder: true, record_at: 0 }
+    for step in std.text.split(path, "/") {
+        if !here.is_folder { return .None }
+        let next: Option<Record> = .None
+        for record in list_folder(fd, size, here, tree)? {
+            if std.text.ascii_lower_str(record.name) == step { next = .Some(record.clone()) }
+        }
+        here = next?
+    }
+    .Some(here)
+}
+
+priv fn list_folder(fd: std.os.Fd, size: u64, folder: Record, tree: Tree) -> Option<Vec<Record>> needs { std.sys.Fs } {
+    if folder.len > LONGEST_FOLDER || folder.at > size || folder.len > size - folder.at { return .None }
+    let bytes = read_whole(fd, folder.at, folder.len)?
+    let records: Vec<Record> = []
+    let at: u64 = 0
+    while at + 34 <= bytes.len() {
+        let len = bytes[at].to_u64()
+        if len == 0 {
+            at = (at / DISC_SECTOR + 1) * DISC_SECTOR
+            continue
+        }
+        let name_len = bytes[at + 32].to_u64()
+        if len < 33 + name_len || at + len > bytes.len() { return .None }
+        let entry = bytes.view_of()[at..at + len]
+        records.push(Record {
+            name: if tree.is_joliet { wide_name(entry[33..33 + name_len]) } else { plain_name(entry, name_len) }
+            at: tree.base + std.bytes.load_u32_le(entry, 2).to_u64() * DISC_SECTOR
+            len: std.bytes.load_u32_le(entry, 10).to_u64()
+            is_folder: (entry[25] & FOLDER_FLAG) != 0
+            record_at: folder.at + at
+        })
+        at += len
+    }
+    .Some(records)
+}
+
+/// The name a Joliet tree keeps in big-endian UTF-16. Only plain letters matter here.
+priv fn wide_name(bytes: [u8]) -> str {
+    let name = [if bytes[i * 2] == 0 { bytes[i * 2 + 1] } else { 0xff } for i in 0..bytes.len() / 2]
+    without_version(std.text.from_utf8_lossy(name))
+}
+
+/// The name from the Rock Ridge extension, or else the short one.
+priv fn plain_name(entry: [u8], name_len: u64) -> str {
+    let at = 33 + name_len + (name_len + 1) % 2
+    while at + 5 <= entry.len() {
+        let len = entry[at + 2].to_u64()
+        if len < 5 || at + len > entry.len() { break }
+        if entry[at] == 'N' && entry[at + 1] == 'M' { return std.text.from_utf8_lossy(entry[at + 5..at + len]) }
+        at += len
+    }
+    without_version(std.text.from_utf8_lossy(entry[33..33 + name_len]))
+}
+
+priv fn without_version(name: str) -> str { std.text.split(name, ";")[0].clone() }

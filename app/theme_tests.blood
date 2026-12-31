@@ -1,0 +1,64 @@
+namespace app
+
+test "the portal's answer picks the theme, however it is wrapped" {
+    for said in ["v v u 2", "v u 2", "u 2", "v v u 2\n"] { assert theme_from_portal(said, "") == Option<Theme>.Some(.Light) }
+    for said in ["v v u 1", "v u 1"] { assert theme_from_portal(said, "GNOME") == Option<Theme>.Some(.Dark) }
+}
+
+test "no preference means light only on GNOME, whose switch has no other word for it" {
+    for desktop in ["GNOME", "ubuntu:GNOME", "GNOME-Classic:GNOME"] { assert theme_from_portal("v v u 0", desktop) == Option<Theme>.Some(.Light) }
+    for desktop in ["", "KDE", "Hyprland", "NOTGNOME", "gnome\u{202e}"] { assert theme_from_portal("v v u 0", desktop).is_none() }
+}
+
+test "an odd answer from the portal picks no theme" {
+    let odd: [str; 17] = [
+        "", " ", "v", "v v", "v v u", "u", "2", "v v u 3", "v v u 4294967295", "v v u -1", "v v u 02", "v v u 2 2", "v v s \"2\"", "v v i 2", "v v d 2"
+        "Call failed: No such interface", "v v u \u{202e}2"
+    ]
+    for said in odd { assert theme_from_portal(said, "GNOME").is_none() }
+    assert theme_from_portal(std.text.join(["v u 2" for _ in 0..5000], " "), "GNOME").is_none()
+}
+
+test "the Windows setting picks the theme only when it is one that Windows writes" {
+    assert theme_from_registry(.Some(0)) == Option<Theme>.Some(.Dark)
+    assert theme_from_registry(.Some(1)) == Option<Theme>.Some(.Light)
+    for odd in [Option<u32>.None, .Some(2), .Some(4294967295)] { assert theme_from_registry(odd).is_none() }
+}
+
+test "the window is dark until the computer says otherwise" {
+    let s = scene("picked") ?? State {}
+    assert s.theme == .Dark
+    let picked = s.picked.clone()
+    update(mut s, .ThemeChanged(.Light))
+    assert s.theme == .Light && s.picked == picked && s.orders.is_empty()
+    update(mut s, .ThemeChanged(.Dark))
+    assert s.theme == .Dark
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (luminance(a) + 0.05, luminance(b) + 0.05)
+    if x > y { x / y } else { y / x }
+}
+
+test "every word is readable on every surface it can lie on" {
+    for theme in [Theme.Dark, .Light] {
+        let p = palette(theme)
+        for surface in [p.ground, p.panel, p.row, p.row_hover, p.track, p.raised, p.vein, p.proof, p.settled] {
+            assert contrast(p.text, surface) >= 4.5
+        }
+        for surface in [p.ground, p.panel, p.row, p.row_hover, p.track] { assert contrast(p.quiet, surface) >= 4.5 }
+        for surface in [p.ground, p.panel, p.row, p.settled] { assert contrast(p.caution, surface) >= 4.5 }
+        for face in [p.red, p.red_pressed] { assert contrast(p.on_red, face) >= 4.5 }
+    }
+}
+
+test "the softer words and the controls stand out from pale surfaces" {
+    let p = palette(.Light)
+    for surface in [p.row, p.vein, p.proof, p.settled] { assert contrast(ui.Color.over_srgb(surface, p.text, 0.86), surface) >= 4.5 }
+    assert contrast(p.on_red, p.red_hover) >= 4.5
+    for surface in [p.ground, p.panel, p.row] {
+        for mark in [p.edge, p.quiet, p.red, p.vein_edge] { assert contrast(mark, surface) >= 3.0 }
+    }
+}

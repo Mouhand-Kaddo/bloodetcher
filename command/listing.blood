@@ -32,8 +32,11 @@ priv struct ImageView {
     packing: str
     packed_size: u64
     unpacked_size: Option<u64>
+    editions: Vec<str>
+    run_from_stick_size: u64
     bootable: bool
     windows_install_stick: bool
+    can_keep_files: bool
     starts: Option<str>
 }
 
@@ -140,14 +143,14 @@ priv fn packing_name(packing: etch.Packing) -> str {
 priv fn view_image(image: etch.Image, starts: str) -> ImageView {
     ImageView {
         path: image.path.clone(), name: image.name.clone(), packing: packing_name(image.packing)
-        packed_size: image.packed_size, unpacked_size: image.unpacked_size, bootable: image.bootable
-        windows_install_stick: image.windows, starts: if starts.is_empty() { .None } else { .Some(starts.clone()) }
+        packed_size: image.packed_size, unpacked_size: image.unpacked_size, editions: [drives.readable(edition) for edition in image.editions], run_from_stick_size: image.portable_size, bootable: image.bootable
+        windows_install_stick: image.windows, can_keep_files: image.keeps_files, starts: if starts.is_empty() { .None } else { .Some(starts.clone()) }
     }
 }
 
-priv fn describe_image(image: etch.Image) -> str {
+priv fn describe_image(image: etch.Image, layout: etch.Layout = etch.Layout {}) -> str {
     let size = size_text(image.packed_size)
-    if image.windows { return "${shown(image.name)}, $size, makes a Windows install stick${if image.packing is .Raw { "" } else { ", unpacked first" }}" }
+    if image.windows { return "${shown(image.name)}, $size, makes a ${if layout.windows_use is .Portable { "stick that Windows runs from" } else { "Windows install stick" }}${if image.packing is .Raw { "" } else { ", unpacked first" }}" }
     if image.packing is .Raw { return "${shown(image.name)}, $size" }
     let unpacked = if image.unpacked_size is .Some(bytes) { "unpacks to ${size_text(bytes)}" } else { "unpacked size unknown" }
     "${shown(image.name)}, $size ${packing_name(image.packing)}, $unpacked"

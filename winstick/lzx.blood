@@ -1,0 +1,193 @@
+/// Unpacks what a Windows image stores in LZX, chunk by chunk. Written from Microsoft's description of the format.
+namespace winstick
+
+priv const CHUNK: u64 = 32_768
+priv const LITERALS: u64 = 256
+priv const MAIN_CODES: u64 = 496
+priv const LENGTH_CODES: u64 = 249
+priv const LENGTH_CODE_CODES: u64 = 20
+priv const ALIGNED_CODES: u64 = 8
+priv const MOST_CODE_BITS: u64 = 16
+priv const SHORTEST_COPY: u64 = 2
+priv const RECENT_PLACES: u64 = 3
+priv const CALL_REACH: u64 = 12_000_000
+priv const CALL_MARK: u8 = 0xe8
+priv const CALLS_END: u64 = 10
+
+/// Reads bits from pairs of bytes, the highest bit first. Past the end there are only zeros, and `is_past_end` tells.
+priv struct Bits { bytes: Vec<u8>, at: u64, held: u64, count: u64, is_past_end: bool }
+
+priv fn Bits.take(mut bits: Bits, wanted: u64) -> u64 {
+    while bits.count < wanted {
+        let pair: u64 = 0
+        if bits.at + 2 <= bits.bytes.len() { pair = u16_at(bits.bytes, bits.at) } else { bits.is_past_end = true }
+        bits.at += 2
+        bits.held = ((bits.held & 0xffff_ffff) << 16) | pair
+        bits.count += 16
+    }
+    bits.count -= wanted
+    (bits.held >> bits.count) & ((1u64 << wanted) - 1)
+}
+
+/// A set of codes in which shorter ones stand for what is more frequent.
+priv struct Codes { counts: Vec<u64>, symbols: Vec<u64> }
+
+priv fn Codes.from(lengths: [u64]) -> Codes {
+    let counts: Vec<u64> = Vec.filled(MOST_CODE_BITS + 1, 0u64)
+    let symbols: Vec<u64> = []
+    for len in lengths { if len > 0 { counts[len] += 1 } }
+    for len in 1..MOST_CODE_BITS + 1 {
+        if counts[len] == 0 { continue }
+        for i in 0..lengths.len() { if lengths[i] == len { symbols.push(i) } }
+    }
+    Codes { counts: move counts, symbols: move symbols }
+}
+
+/// The next symbol, or nothing when no code fits.
+priv fn Bits.symbol(mut bits: Bits, codes: Codes) -> Option<u64> {
+    let code: u64 = 0
+    let first: u64 = 0
+    let passed: u64 = 0
+    for len in 1..MOST_CODE_BITS + 1 {
+        code = code | bits.take(1)
+        let count = codes.counts[len]
+        if code >= first && code < first + count { return .Some(codes.symbols[passed + code - first]) }
+        passed += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    .None
+}
+
+/// Reads the lengths of some codes, told as differences from those of the block before.
+priv fn Bits.renew_lengths(mut bits: Bits, mut lengths: Vec<u64>, from: u64, to: u64) -> bool {
+    let codes = Codes.from([bits.take(4) for _ in 0..LENGTH_CODE_CODES])
+    let i = from
+    while i < to {
+        let .Some(sign) = bits.symbol(codes) else { return false }
+        let value: u64 = 0
+        let count: u64 = 1
+        if sign < 17 {
+            value = (lengths[i] + 17 - sign) % 17
+        } else if sign == 17 {
+            count = 4 + bits.take(4)
+        } else if sign == 18 {
+            count = 20 + bits.take(5)
+        } else {
+            count = 4 + bits.take(1)
+            let .Some(change) = bits.symbol(codes) else { return false }
+            if change > 16 { return false }
+            value = (lengths[i] + 17 - change) % 17
+        }
+        for _ in 0..count {
+            if i == to { break }
+            lengths[i] = value
+            i += 1
+        }
+    }
+    !bits.is_past_end
+}
+
+/// What carries over from one block of a chunk to the next.
+priv struct Unpacker { out: Vec<u8>, main: Vec<u64>, length: Vec<u64>, recent: Vec<u64> }
+
+/// Unpacks one chunk into `size` bytes, or answers nothing when it is damaged.
+priv fn unpack_chunk(packed: [u8], size: u64) -> Option<Vec<u8>> {
+    let bits = Bits { bytes: packed.to_vec(), at: 0, held: 0, count: 0, is_past_end: false }
+    let state = Unpacker { out: Vec.with_capacity(size), main: Vec.filled(MAIN_CODES, 0u64), length: Vec.filled(LENGTH_CODES, 0u64), recent: [1, 1, 1] }
+    while state.out.len() < size {
+        let kind = bits.take(3)
+        let len = if bits.take(1) == 1 { CHUNK } else { bits.take(16) }
+        if len == 0 || len > size - state.out.len() || bits.is_past_end { return .None }
+        let is_whole = match kind {
+            1 | 2 => state.unpack_block(mut bits, len, kind == 2)
+            3 => state.copy_block(mut bits, len)
+            _ => false
+        }
+        if !is_whole { return .None }
+    }
+    let out = std.mem.take(mut state.out)
+    restore_calls(mut out)
+    .Some(move out)
+}
+
+/// A block that is stored as it is, behind the three places it leaves for later copies.
+priv fn Unpacker.copy_block(mut state: Unpacker, mut bits: Bits, len: u64) -> bool {
+    let _ = bits.take(1)
+    bits.count = 0
+    let from = bits.at + RECENT_PLACES * 4
+    if from + len > bits.bytes.len() { return false }
+    for i in 0..RECENT_PLACES { state.recent[i] = u32_at(bits.bytes, bits.at + i * 4) }
+    state.out.push_bytes(bits.bytes[from..from + len])
+    bits.at = from + len + len % 2
+    true
+}
+
+priv fn Unpacker.unpack_block(mut state: Unpacker, mut bits: Bits, len: u64, is_aligned: bool) -> bool {
+    let aligned_lengths: Vec<u64> = if is_aligned { [bits.take(3) for _ in 0..ALIGNED_CODES] } else { [] }
+    let aligned = Codes.from(aligned_lengths)
+    let is_read = bits.renew_lengths(mut state.main, 0, LITERALS) && bits.renew_lengths(mut state.main, LITERALS, MAIN_CODES)
+        && bits.renew_lengths(mut state.length, 0, LENGTH_CODES)
+    if !is_read { return false }
+    let main = Codes.from(state.main)
+    let length = Codes.from(state.length)
+    let end = state.out.len() + len
+    while state.out.len() < end {
+        let .Some(symbol) = bits.symbol(main) else { return false }
+        if symbol < LITERALS {
+            state.out.push(symbol.to_u8())
+            continue
+        }
+        let count = ((symbol - LITERALS) & 7) + SHORTEST_COPY
+        if count == 7 + SHORTEST_COPY {
+            let .Some(more) = bits.symbol(length) else { return false }
+            count += more
+        }
+        let .Some(back) = state.distance(mut bits, (symbol - LITERALS) >> 3, aligned, is_aligned) else { return false }
+        if back == 0 || back > state.out.len() || count > end - state.out.len() || bits.is_past_end { return false }
+        let from = state.out.len() - back
+        for i in 0..count { state.out.push(state.out[from + i]) }
+    }
+    true
+}
+
+/// How far back a copy starts, by its slot: one of the last three places, or a new one.
+priv fn Unpacker.distance(mut state: Unpacker, mut bits: Bits, slot: u64, aligned: Codes, is_aligned: bool) -> Option<u64> {
+    if slot < RECENT_PLACES {
+        let back = state.recent[slot]
+        state.recent[slot] = state.recent[0]
+        state.recent[0] = back
+        return .Some(back)
+    }
+    let extra = if slot < 4 { 0 } else { slot / 2 - 1 }
+    let back = if slot < 4 { slot } else { (2 + slot % 2) << extra }
+    if is_aligned && extra >= 3 {
+        back += bits.take(extra - 3) << 3
+        let .Some(last) = bits.symbol(aligned) else { return .None }
+        back += last
+    } else {
+        back += bits.take(extra)
+    }
+    back -= RECENT_PLACES - 1
+    state.recent[2] = state.recent[1]
+    state.recent[1] = state.recent[0]
+    state.recent[0] = back
+    .Some(back)
+}
+
+/// Turns the targets of calls in programs back into distances, which LZX changes because they pack better so.
+priv fn restore_calls(mut out: Vec<u8>) {
+    let len = out.len()
+    let i: u64 = 0
+    while i + CALLS_END < len {
+        if out[i] != CALL_MARK {
+            i += 1
+            continue
+        }
+        let target = u32_at(out, i + 1)
+        let is_negative = target >= 0x8000_0000
+        let restored = if !is_negative && target < CALL_REACH { target + 0x1_0000_0000 - i } else if is_negative && 0x1_0000_0000 - target <= i { target + CALL_REACH } else { target }
+        for b in 0..4 { out[i + 1 + b] = ((restored >> (b * 8)) & 0xff).to_u8() }
+        i += 5
+    }
+}

@@ -10,30 +10,62 @@ priv const CLUSTERS: [u64; 8] = [512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65
 priv const NO_FINISH: str = "The drive stopped working just before the end. Plug it in again and retry, or use another drive."
 priv const NOT_WINDOWS: str = "The Windows Setup options only work with a Windows image. Set them back, or pick a Windows ISO."
 priv const HAS_OWN_ANSWERS: str = "This Windows image already comes with its own answers for Windows Setup. Set the Windows Setup options back, or pick an ISO from Microsoft."
+priv const NEEDS_NTFS: str = "Windows runs only from NTFS. Set the file system to automatic."
+priv const RUNS_FROM_MBR: str = "Windows runs only from a drive with an MBR partition table. Set the partition table to automatic."
+priv const SETUP_ASKS: str = "Windows Setup asks for the edition itself. Set the edition back to automatic."
+priv const CHOOSE_EDITION: str = "The first start cannot show the names of these editions. Choose the edition of Windows before you write. If the ISO is packed, unpack it first to see them."
+priv const UNKNOWN_EDITION: str = "This Windows image does not have the chosen edition. Pick another one."
 
 /// Plans the stick for a Windows image, sized for the smallest drive. Nothing for images that are copied as they are.
-priv fn plan_stick(held: HeldImage, layout: etch.Layout, setup: etch.SetupAnswers, opened: [Opened]) -> Option<winstick.Stick> needs { std.sys.Fs } fails { Refused } {
+priv fn plan_stick(held: HeldImage, layout: etch.Layout, setup: etch.SetupAnswers, opened: [Opened]) -> Option<winstick.Stick> needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
     if !held.described.windows {
         if !setup.is_untouched() { fail Refused { message: NOT_WINDOWS } }
-        if !(layout == (etch.Layout {})) { fail Refused { message: NOT_YET } }
+        if !(layout == (etch.Layout { persistence_bytes: layout.persistence_bytes })) { fail Refused { message: NOT_YET } }
         return .None
     }
-    let found = winstick.recognise(held.fd, held.described.packed_size, !(layout.file_system is .Ntfs)) catch { winstick.Unusable { message } => fail Refused { message } }
+    let found = winstick.recognise(held.fd, held.described.packed_size, layout.windows_use is .Install && !(layout.file_system is .Ntfs)) catch { winstick.Unusable { message } => fail Refused { message } }
     let .Some(contents) = found else { fail Refused { message: IMAGE_CHANGED } }
     let smallest: u64 = 0
     for i in 0..opened.len() { smallest = if i == 0 { opened[i].drive.size } else { std.num.min(smallest, opened[i].drive.size) } }
     let recipe = recipe_for(layout, contents, smallest)?
+    if layout.windows_use is .Portable { return .Some(plan_portable(held, layout, setup, contents, recipe, opened)?) }
     brand_stick(mut contents, layout) catch { winstick.Unusable { message } => fail Refused { message } }
     add_answers(mut contents, setup)?
     let capacity = if opened.is_empty() { contents.needed_bytes() } else { smallest }
     .Some(winstick.Stick.plan(move contents, capacity, recipe) catch { winstick.Unusable { message } => fail Refused { message } })
 }
 
+/// Plans a stick that unpacks Windows onto itself at its first start.
+priv fn plan_portable(held: HeldImage, layout: etch.Layout, setup: etch.SetupAnswers, contents: winstick.Contents, recipe: winstick.Recipe, opened: [Opened]) -> winstick.Stick needs { std.sys.Fs } fails { Refused } {
+    let editions = contents.editions(held.fd) catch { winstick.Unusable { message } => fail Refused { message } }
+    let is_known = layout.edition == 0 || editions.any { edition => edition.number == layout.edition }
+    if !is_known { fail Refused { message: UNKNOWN_EDITION } }
+    if layout.edition == 0 && editions.len() > 1 && !winstick.can_ask(editions) { fail Refused { message: CHOOSE_EDITION } }
+    let needed = contents.portable_bytes(editions)
+    let capacity = needed
+    for i in 0..opened.len() { capacity = if i == 0 { opened[i].drive.size } else { std.num.min(capacity, opened[i].drive.size) } }
+    if capacity < needed { fail Refused { message: "Windows needs a drive of at least ${needed / 1_000_000_000 + 1} GB to run from. Pick a larger one, best an SSD." } }
+    let plan = firststart.Plan {
+        install_file: contents.install_file() catch { winstick.Unusable { message } => fail Refused { message } }
+        editions: [firststart.Edition { number: edition.number, name: edition.label() } for edition in editions]
+        edition: if editions.len() == 1 { editions[0].number } else { layout.edition }
+        starts_bios: recipe.starts_bios, setup: setup.clone()
+    }
+    let files = firststart.files(plan) catch { setupanswers.Refused { message } => fail Refused { message } }
+    let inside = [winstick.ExtraFile { name: file.name.clone(), bytes: file.bytes.clone() } for file in files.inside]
+    let windows = [winstick.ExtraFile { name: file.name.clone(), bytes: file.bytes.clone() } for file in files.windows]
+    winstick.Stick.plan_portable(contents, held.fd, capacity, recipe, inside, move windows) catch { winstick.Unusable { message } => fail Refused { message } }
+}
+
 /// Turns the user's choices into a layout that works, or says why it cannot. What was left automatic starts every
 /// computer that the image can start.
 priv fn recipe_for(layout: etch.Layout, contents: winstick.Contents, capacity: u64) -> winstick.Recipe fails { Refused } {
-    let is_carried_out = layout.windows_use is .Install && layout.file_system is .Automatic | .Fat32 | .Ntfs && layout.persistence_bytes == 0
+    let is_carried_out = layout.file_system is .Automatic | .Fat32 | .Ntfs && layout.persistence_bytes == 0
     if !is_carried_out { fail Refused { message: NOT_YET } }
+    let is_portable = layout.windows_use is .Portable
+    if !is_portable && layout.edition != 0 { fail Refused { message: SETUP_ASKS } }
+    if is_portable && layout.file_system is .Fat32 { fail Refused { message: NEEDS_NTFS } }
+    if is_portable && layout.table is .Gpt { fail Refused { message: RUNS_FROM_MBR } }
     let starts_bios = match layout.firmware {
         .Automatic => contents.can_start_bios() && !(layout.table is .Gpt) && !(layout.table is .Automatic && layout.outgrows_mbr(capacity))
         .Uefi => false
@@ -43,10 +75,10 @@ priv fn recipe_for(layout: etch.Layout, contents: winstick.Contents, capacity: u
     if starts_bios && !contents.can_start_bios() { fail Refused { message: ONLY_NEW } }
     if !starts_bios && !contents.can_start_uefi() { fail Refused { message: ONLY_OLD } }
     if layout.cluster_bytes != 0 && !(CLUSTERS.any { bytes => bytes == layout.cluster_bytes }) { fail Refused { message: ODD_CLUSTER } }
-    let name = if layout.label.is_empty() { contents.name.clone() } else { layout.label.clone() }
+    let name = if layout.label.is_empty() && is_portable { "Windows" } else if layout.label.is_empty() { contents.name.clone() } else { layout.label.clone() }
     winstick.Recipe {
-        is_mbr: starts_bios || layout.table is .Mbr, starts_bios, cluster_bytes: layout.cluster_bytes
-        label: winstick.short_label(name), long_label: long_label(name), is_ntfs: layout.file_system is .Ntfs
+        is_mbr: starts_bios || is_portable || layout.table is .Mbr, starts_bios, cluster_bytes: layout.cluster_bytes
+        label: winstick.short_label(name), long_label: long_label(name), is_ntfs: is_portable || layout.file_system is .Ntfs
     }
 }
 

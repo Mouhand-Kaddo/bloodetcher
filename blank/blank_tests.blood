@@ -33,6 +33,11 @@ test "wishes that a drive cannot have are refused with what it can" {
     assert problem(etch.Layout { file_system: .Fat32, cluster_bytes: 64 * KIBIBYTE }, 2 * GB).contains("takes clusters of")
 }
 
+test "a Linux file system gets a GPT unless an MBR is asked for" {
+    assert shape(etch.Layout { file_system: .Ext4 }, 8 * GB)?.is_gpt && !shape(etch.Layout { file_system: .Ext4, table: .Mbr }, 8 * GB)?.is_gpt
+    assert !shape(etch.Layout {}, 8 * GB)?.is_gpt
+}
+
 test "names are held against what the file system keeps" {
     let plain = etch.Layout { file_system: .Fat32, branded: false }
     assert shape(etch.Layout { label: "My Stick", ..plain.clone() }, 8 * GB)?.label == "MY STICK"
@@ -41,7 +46,7 @@ test "names are held against what the file system keeps" {
     assert long.label == "HOLIDAY PIC" && long.shown_name == "Holiday pictures 2026"
     assert problem(etch.Layout { label: "x".repeat(33) }, 64 * GB).contains("up to 32 characters")
     assert shape(etch.Layout { label: "\u{1f480}".repeat(6) }, 64 * GB)?.label == "\u{1f480}".repeat(5)
-    assert problem(etch.Layout { file_system: .Ext4, label: "\u{e9}".repeat(9) }, 64 * GB).contains(if std.os.target() is .Windows { "cannot make ext4" } else { "up to 16" })
+    assert problem(etch.Layout { file_system: .Ext4, label: "\u{e9}".repeat(9) }, 64 * GB).contains("up to 16")
     assert problem(etch.Layout { file_system: .Udf, label: "x".repeat(31) }, 64 * GB).contains("up to 30")
     for hidden in ["a\nlabel=b", "a\u{202e}b", "a\u{0}b"] { assert problem(etch.Layout { label: hidden.clone() }, 64 * GB) == HIDDEN_SIGNS }
 }
@@ -107,8 +112,8 @@ test "tools get plain arguments and never a shell" {
     let ntfs = shape(etch.Layout { file_system: .Ntfs, label: "-x; reboot" }, 64 * GB)?
     let words = ntfs.tool_arguments("/proc/self/fd/9", .None)
     assert words[words.len() - 2] == "-x; reboot" && words[words.len() - 1] == "/proc/self/fd/9"
-    let ext4 = shape(etch.Layout { file_system: .Ext4 }, 64 * GB)?
-    assert ext4.tool_arguments("f", .Some(("1000", "100"))).contains("nodiscard,lazy_itable_init=1,root_owner=1000:100")
+    let udf = shape(etch.Layout { file_system: .Udf }, 64 * GB)?
+    assert udf.tool_arguments("f", .Some(("1000", "100"))).contains("--uid=1000")
     assert missing_tool(.Udf).contains("udftools")
 }
 
