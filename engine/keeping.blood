@@ -1,0 +1,118 @@
+namespace engine
+
+priv const KEEPS_NOTHING: str = "This image cannot keep files on the stick. Only live images of Ubuntu 22.04 or newer and Debian 12 or newer can, as .iso files that are not packed. Set the room to keep files to none, or pick another image."
+priv const LITTLE_ROOM: str = "The room to keep files has to be at least ${livestick.LEAST_ROOM / 1_000_000} MB. Pick a larger size."
+priv const KEEPING_SECTORS: str = "This drive stores data in a way that live Linux sticks cannot use. Pick another drive."
+priv const LEAST_GAP: u64 = MEBIBYTE
+
+/// What turns a written live image into one that keeps files: the changed parts of the image, and the room after it.
+priv struct Keeping { live: livestick.Live, changes: Vec<blank.Stretch>, wished: u64 }
+
+/// Plans the room to keep files, or nothing when none is wanted. Images that cannot use it are refused.
+priv fn plan_keeping(held: HeldImage, wished: u64) -> Option<Keeping> needs { std.sys.Fs } fails { Refused } {
+    if wished == 0 { return .None }
+    if wished < livestick.LEAST_ROOM { fail Refused { message: LITTLE_ROOM } }
+    if !held.described.keeps_files { fail Refused { message: KEEPS_NOTHING } }
+    let .Some(live) = livestick.recognise(held.fd, held.described.packed_size) else { fail Refused { message: IMAGE_CHANGED } }
+    let .Some(changes) = live.changes(held.fd, { bytes => md5_of(bytes) }) else { fail Refused { message: IMAGE_CHANGED } }
+    .Some(Keeping { live: move live, changes: move changes, wished })
+}
+
+priv fn md5_of(bytes: [u8]) -> str {
+    let hash = Md5.new()
+    hash.update(bytes)
+    std.enc.hex_str(hash.finish())
+}
+
+/// Leaves out the drives that have no room for the image and the kept files, before any of them is changed.
+priv fn turn_away_small(move opened: Vec<Opened>, keeping: Shared<Option<Keeping>>, desk: Desk) -> Vec<Opened> needs { std.sys.Fs } {
+    let fitting: Vec<Opened> = Vec.new_linear()
+    Vec.drain_with(move opened) { move one =>
+        let problem: str = keeping.with { planned => if planned is .Some(known) { room_problem(one.drive, known) } else { "" } }
+        if problem.is_empty() {
+            fitting.push_linear(move one)
+        } else {
+            desk.turn_away(one.index, problem)
+            one.dismiss()
+        }
+    }
+    fitting
+}
+
+priv fn room_problem(drive: etch.Drive, keeping: Keeping) -> str needs { std.sys.Fs } {
+    if blank.sector_of(drive) != 512 { return KEEPING_SECTORS }
+    let live = keeping.live
+    let .Some(room) = livestick.room_for(live.size, keeping.wished, drive.size) else {
+        return "This drive has room to keep at most ${rounded_down(livestick.most_room(live.size, drive.size))} beside the image. Pick a smaller size or a larger drive."
+    }
+    let is_possible = live.table(room, drive.size, b"").is_some() && (try ext4.Volume.plan(room_recipe(live.family, room.len))).is_ok()
+    if is_possible { "" } else { "With this image the room to keep files can be at most ${rounded_down(livestick.most_room(live.size, std.num.min(drive.size, live.reach())))}. Pick a smaller size." }
+}
+
+/// A size that still fits when it is asked for as printed.
+priv fn rounded_down(bytes: u64) -> str {
+    let step: u64 = if bytes < 1_000_000_000 { 1_000_000 } else { 100_000_000 }
+    in_large_units(bytes / step * step)
+}
+
+/// Plans the file system for the kept files before the drive is touched. Empty when none is wanted.
+priv fn prepare_room(lane: Lane) -> Vec<Canvas> needs { std.sys.Clock } fails { Setback } {
+    let made: Result<Vec<Canvas>, Setback> = lane.keeping.with { planned => match planned {
+        .Some(keeping) => try room_canvas(lane, keeping)
+        .None => .Ok(Vec.new_linear())
+    } }
+    made?
+}
+
+priv fn room_canvas(lane: Lane, keeping: Keeping) -> Vec<Canvas> needs { std.sys.Clock } fails { Setback } {
+    let .Some(room) = livestick.room_for(keeping.live.size, keeping.wished, lane.drive.size) else { fail Setback.Broken { message: TOO_BIG } }
+    let volume = empty_volume(lane, room_recipe(keeping.live.family, room.len))?
+    let stretches = keeping.changes.clone()
+    let end = lane.drive.size / 512 * 512
+    stretches.push(blank.Stretch { at: end - LEAST_GAP, len: LEAST_GAP, bytes: [] })
+    let spans = volume_spans(volume, room.at)
+    let canvases: Vec<Canvas> = Vec.new_linear()
+    canvases.push_linear(Canvas { stretches: move stretches, image: Vec.new_linear(), volume: .Some(move volume), image_at: room.at, image_len: room.len, spans: move spans })
+    canvases
+}
+
+priv fn room_recipe(family: livestick.Family, size: u64) -> ext4.Recipe {
+    let file: Option<ext4.RootFile> = if family.instructions() is .Some(note) { .Some(ext4.RootFile { name: note.0.clone(), bytes: std.bytes.of_str(note.1) }) } else { .None }
+    ext4.Recipe { size, label: family.label(), file: move file }
+}
+
+priv fn release_rooms(move rooms: Vec<Canvas>) needs { std.sys.Fs } { Vec.drain_with(move rooms) { move canvas => canvas.release() } }
+
+/// Changes the start menus on the written image and adds the room for files. The partition table comes last.
+priv fn finish_room(lane: Lane, canvas: Canvas) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let room = livestick.Room { at: canvas.image_at, len: canvas.image_len }
+    let seed = seed_of(lane)
+    let table = lane.keeping.with { planned => if planned is .Some(keeping) { keeping.live.table(room, lane.drive.size, std.bytes.of_str(seed)) } else { Option<Vec<blank.Stretch>>.None } }
+    let .Some(ends) = table else { fail Setback.Broken { message: NO_FINISH } }
+    let total: u64 = 0
+    let changed = join_spans([Span { at: stretch.at, len: stretch.len } for stretch in canvas.stretches])
+    for span in canvas.spans { total += span.len }
+    for span in changed { total += span.len }
+    let gauge = Gauge { target: lane.index, total, rate: lane.plan.rate }
+    gauge.enter(.Writing, 0, lane.desk)
+    paint(lane, canvas, canvas.spans, mut gauge)?
+    paint(lane, canvas, changed, mut gauge)?
+    gauge.enter(.Flushing, total, lane.desk)
+    flush(lane.fd, .Stable, room.at)?
+    let whole = Canvas { stretches: canvas.stretches.clone(), image: Vec.new_linear(), volume: .None, image_at: 0, image_len: 0, spans: [] }
+    defer whole.release()
+    whole.stretches.append_move(move ends)
+    if lane.desk.is_stopped() { fail Setback.Stopped }
+    let unpaced = Gauge { target: lane.index, total, rate: 0, stage: .Flushing, bytes: total }
+    for i in canvas.stretches.len()..whole.stretches.len() {
+        paint(lane, whole, [Span { at: whole.stretches[i].at, len: whole.stretches[i].len }], mut unpaced)?
+        flush(lane.fd, .Stable, room.at)?
+    }
+    lane.fd.with { fd => forget_cached(fd, 0, 0) }
+    if !lane.plan.verify { return }
+    gauge.enter(.Verifying, 0, lane.desk)
+    let edits = [Span { at: stretch.at, len: stretch.len } for stretch in whole.stretches]
+    whole.spans = join_spans(move edits)
+    compare(lane, whole, mut gauge)?
+    compare(lane, canvas, mut gauge)?
+}

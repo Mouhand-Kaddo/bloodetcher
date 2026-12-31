@@ -201,7 +201,7 @@ priv fn option_scene(name: str, picked: State) -> Option<State> {
     portable.write_wishes.set(.Use(.Portable))
     portable.write_wishes.set(.Edition(2))
     let linux_name = "ubuntu-26.04-desktop-amd64.iso"
-    let linux = etch.Image { name: linux_name.clone(), path: "/home/sam/Downloads/$linux_name", packing: .Raw, packed_size: 6442450944, ..sample_image() }
+    let linux = etch.Image { name: linux_name.clone(), path: "/home/sam/Downloads/$linux_name", packing: .Raw, keeps_files: true, packed_size: 6442450944, ..sample_image() }
     let checked = State { side: .Checksums, checksums: .Some(sample_checksums()), ..windows.clone() }
     let other_checksum = "0000${sample_checksums().sha256[4..64]}"
     let format = State { task: .Format, ..picked.clone() }

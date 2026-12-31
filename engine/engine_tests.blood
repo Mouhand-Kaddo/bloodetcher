@@ -164,8 +164,10 @@ priv fn pour_through(job: etch.Job, image: [u8], total: u64, cancel_at: Option<e
         fail e
     } }
     let stick = Shared.new(Option<winstick.Stick>.None)
-    let pipeline = Pipeline.start(move opened, job, total, stick, desk)
+    let keeping = Shared.new(Option<Keeping>.None)
+    let pipeline = Pipeline.start(move opened, job, total, stick, keeping, desk)
     Shared.release(move stick)
+    Shared.release(move keeping)
     let at: u64 = 0
     while at < image.len() {
         let end = std.num.min(at + 700_001, image.len())
@@ -340,8 +342,10 @@ test "a drive that nothing was written to stays as it was" {
         let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
         let desk = Desk.new(events.sink(), Flag.new())
         let stick = Shared.new(Option<winstick.Stick>.None)
-        let _ = Pipeline.start(move opened, job, MEBIBYTE, stick, desk).finish(false)
+        let keeping = Shared.new(Option<Keeping>.None)
+        let _ = Pipeline.start(move opened, job, MEBIBYTE, stick, keeping, desk).finish(false)
         Shared.release(move stick)
+        Shared.release(move keeping)
         let failed = desk.count().count(.Failed)
         desk.release()
         std.sync.Channel.release(move events)

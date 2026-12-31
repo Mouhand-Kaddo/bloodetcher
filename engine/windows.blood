@@ -20,7 +20,7 @@ priv const UNKNOWN_EDITION: str = "This Windows image does not have the chosen e
 priv fn plan_stick(held: HeldImage, layout: etch.Layout, setup: etch.SetupAnswers, opened: [Opened]) -> Option<winstick.Stick> needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
     if !held.described.windows {
         if !setup.is_untouched() { fail Refused { message: NOT_WINDOWS } }
-        if !(layout == (etch.Layout {})) { fail Refused { message: NOT_YET } }
+        if !(layout == (etch.Layout { persistence_bytes: layout.persistence_bytes })) { fail Refused { message: NOT_YET } }
         return .None
     }
     let found = winstick.recognise(held.fd, held.described.packed_size, layout.windows_use is .Install && !(layout.file_system is .Ntfs)) catch { winstick.Unusable { message } => fail Refused { message } }

@@ -24,6 +24,7 @@ description: Write an OS image (.iso, .img, or one packed as gz, xz, zst, bz2 or
 Leave options out: BloodEtcher picks what works. Add one only when the user asks for what it does, to `plan` and `write` alike. `bloodetcher plan --help` lists them.
 
 - Windows install image: starts UEFI and old BIOS computers by default (`--computers` changes that), `--file-system ntfs` keeps `install.wim` in one piece, `--skip-checks` (no TPM), `--no-online-account`, `--account NAME`, `--language here`, `--time-zone here`, `--less-data`, `--no-encryption`, `--no-extras`.
+- Live Linux that should keep files and settings after a restart: `--keep-files 8GB`, only when `inspect` says `can_keep_files` (Ubuntu 22.04 or Debian 12, or newer).
 - Windows that runs from the stick instead of being installed: `--run-from-stick`, for Windows 11 24H2, Windows Server 2025 or newer. `--edition NUMBER` picks from the image's `editions`; otherwise the first start asks. `run_from_stick_size` is the smallest drive.
 - Any image: `--test 1` to `4` tests the drives first and finds fake sticks. It can take hours.
 
@@ -57,7 +58,7 @@ On Windows, `write`, `format` and `save` ask for administrator rights on the des
 
 ## Windows
 
-Drives are called `\\.\PhysicalDriveN`, and a letter such as `E:` works for `--to` too. `--elevate` takes only `auto` or `none`. `format` makes FAT32, exFAT, NTFS or UDF, not ext4 or ReFS. A saved file belongs to the user, not to the administrator. Everything else is the same.
+Drives are called `\\.\PhysicalDriveN`, and a letter such as `E:` works for `--to` too. `--elevate` takes only `auto` or `none`. `format` cannot make ReFS. An ext4 drive belongs to user 1000 on Linux. A saved file belongs to the user, not to the administrator. Everything else is the same.
 
 ## Rules
 

@@ -49,6 +49,40 @@ test "a full format leaves nothing of what was there" {
     }
 }
 
+test "an ext4 drive gets its name, its owner and its place in either partition table" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [64 * MEBIBYTE])?
+        let path = "${dir.path()}/stick0.drive"
+        for (table, is_full) in [(etch.PartitionTable.Mbr, false), (.Gpt, true)] {
+            std.sys.Fs.write(path, Vec.filled(64 * MEBIBYTE, 0xaau8))?
+            let (is_success, _) = run_job(format_of(dir.path(), 1, etch.Layout { file_system: .Ext4, table, label: "Größe", cluster_bytes: 1024, full_format: is_full })?, .None)?
+            assert is_success
+            let head = bytes_at(path, MEBIBYTE + 1024, 1024)?
+            assert head.view_of()[56..58] == b"\x53\xef" && head.view_of()[120..127] == std.bytes.of_str("Größe") && head[127] == 0
+            assert bytes_at(path, MEBIBYTE + 8193 * 1024 + 56, 2)? == b"\x53\xef"
+            if table is .Mbr { assert bytes_at(path, 450, 1)? == b"\x83" } else { assert bytes_at(path, 1024, 4)? == b"\xaf\x3d\xc6\x0f" }
+            assert bytes_at(path, 60 * MEBIBYTE, 1)? == (if is_full { b"\x00" } else { b"\xaa" })
+        }
+    }
+}
+
+test "every cluster size on offer for ext4 can be made" {
+    for capacity in [16 * MEBIBYTE, 17 * MEBIBYTE, 100 * MEBIBYTE, 514 * MEBIBYTE, 8_000_000_000, 64_023_257_088, 2_000_398_934_016, 4_398_048_608_256, 17_592_186_044_416] {
+        for sector in [512u64, 4096] {
+            let sizes = blank.cluster_sizes(.Ext4, capacity, sector)
+            assert !sizes.is_empty()
+            for block in sizes { assert (try ext4.Volume.plan(ext4.Recipe { size: capacity / MEBIBYTE * MEBIBYTE - 2 * MEBIBYTE, block })).is_ok() }
+        }
+    }
+}
+
+test "a new ext4 drive belongs to whoever asked, or on Windows to the first user of any Linux" {
+    let asked = linux_owner(.Some(Account { user: "4242", group: "100" }))
+    assert asked == (if std.os.target() is .Windows { ext4.Owner { user: 1000, group: 1000 } } else { ext4.Owner { user: 4242, group: 100 } })
+}
+
 test "damage to a formatted drive is found" {
     provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
         let dir = std.test.TempDir.with_prefix("etch")?

@@ -19,7 +19,7 @@ pub fn Shape.erasure(shape: Shape) -> Vec<Stretch> {
     [Stretch { at: 0, len: ERASED_EDGE, bytes: [] }, Stretch { at: end - ERASED_EDGE, len: ERASED_EDGE, bytes: [] }]
 }
 
-/// The empty file system, for the two that need no tool. `seed` must differ from drive to drive.
+/// The empty file system, for FAT32 and exFAT. `seed` must differ from drive to drive.
 pub fn Shape.file_system_stretches(shape: Shape, seed: [u8]) -> Vec<Stretch> {
     let serial = std.bytes.load_u32_le(winstick.unique_id(seed, "volume"), 0)
     match shape.file_system {

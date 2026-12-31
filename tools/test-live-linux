@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+[ $# = 1 ] || { echo "usage: tools/test-live-linux URL_OF_A_LIVE_ISO (it is downloaded inside the sandbox)" >&2; exit 2; }
+# shellcheck disable=SC2016
+exec boat run --no-env --push . --timeout 3600 --env "ISO_URL=$1" -- bash -lc \
+  'tools/setup-ubuntu && sudo -n apt-get install -y -qq gdisk xorriso qemu-system-x86 ovmf >/dev/null && tools/setup && tools/build && sudo -n chmod 666 /dev/kvm && mkdir -p /var/tmp/iso && curl -fsSL -o "/var/tmp/iso/$(basename "$ISO_URL")" "$ISO_URL" && python3 tools/live_linux.py dist/bin/bloodetcher "/var/tmp/iso/$(basename "$ISO_URL")"'

@@ -5,6 +5,7 @@ Package {
         Dep { name: "etch" }
         Dep { name: "drives" }
         Dep { name: "blank" }
+        Dep { name: "livestick" }
         Dep { name: "setupanswers" }
         Dep { name: "source" }
         Dep { name: "engine", allow_ffi: true }

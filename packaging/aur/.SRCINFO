@@ -22,7 +22,6 @@ pkgbase = bloodetcher-bin
 	optdepends = zenity: file picker
 	optdepends = kdialog: file picker on KDE
 	optdepends = xz: a few unusual xz images
-	optdepends = e2fsprogs: format as ext4
 	optdepends = ntfs-3g: format as NTFS
 	provides = bloodetcher
 	conflicts = bloodetcher

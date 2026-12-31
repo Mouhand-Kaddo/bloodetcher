@@ -36,6 +36,7 @@ priv struct ImageView {
     run_from_stick_size: u64
     bootable: bool
     windows_install_stick: bool
+    can_keep_files: bool
     starts: Option<str>
 }
 
@@ -143,7 +144,7 @@ priv fn view_image(image: etch.Image, starts: str) -> ImageView {
     ImageView {
         path: image.path.clone(), name: image.name.clone(), packing: packing_name(image.packing)
         packed_size: image.packed_size, unpacked_size: image.unpacked_size, editions: [drives.readable(edition) for edition in image.editions], run_from_stick_size: image.portable_size, bootable: image.bootable
-        windows_install_stick: image.windows, starts: if starts.is_empty() { .None } else { .Some(starts.clone()) }
+        windows_install_stick: image.windows, can_keep_files: image.keeps_files, starts: if starts.is_empty() { .None } else { .Some(starts.clone()) }
     }
 }
 

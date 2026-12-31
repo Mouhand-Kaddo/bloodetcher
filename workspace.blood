@@ -1,4 +1,4 @@
 Workspace {
-    members: ["etch", "drives", "win", "windisc", "ntfs", "winstick", "blank", "setupanswers", "firststart", "source", "engine", "command", "app"]
+    members: ["etch", "drives", "win", "windisc", "ntfs", "winstick", "blank", "livestick", "ext4", "setupanswers", "firststart", "source", "engine", "command", "app"]
     toolchain: "0.0.28"
 }

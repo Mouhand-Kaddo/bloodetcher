@@ -1,7 +1,6 @@
 namespace blank
 
 priv const TOOL_FOLDERS: [str; 6] = ["/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/run/current-system/sw/bin"]
-priv const LARGEST_AUTOMATIC_JOURNAL: u64 = 16 * GIBIBYTE
 
 /// A program that makes one file system, and the package it comes in.
 @derive(Eq, Show)
@@ -13,8 +12,7 @@ pub fn tool_for(file_system: etch.FileSystem) -> Option<Tool> {
     match file_system {
         .Ntfs => .Some(Tool { program: "mkfs.ntfs", package: "ntfs-3g" })
         .Udf => .Some(Tool { program: "mkudffs", package: "udftools" })
-        .Ext4 => .Some(Tool { program: "mkfs.ext4", package: "e2fsprogs" })
-        .Automatic | .Fat32 | .ExFat | .ReFs => .None
+        .Automatic | .Fat32 | .ExFat | .Ext4 | .ReFs => .None
     }
 }
 
@@ -48,7 +46,7 @@ pub fn missing_tool(file_system: etch.FileSystem) -> str {
     "${name_of(file_system)} needs the $package package. Install it and try again, or pick another file system."
 }
 
-/// What the program is asked to do to `file`, which stands in for the partition. Files on ext4 and UDF belong to `owner`, a user and a group number.
+/// What the program is asked to do to `file`, which stands in for the partition. Files on UDF belong to `owner`, a user and a group number.
 pub fn Shape.tool_arguments(shape: Shape, file: str, owner: Option<(str, str)>) -> Vec<str> {
     let (start, _) = shape.partition()
     match shape.file_system {
@@ -65,17 +63,6 @@ pub fn Shape.tool_arguments(shape: Shape, file: str, owner: Option<(str, str)>) 
             words.push(file.clone())
             words
         }
-        .Ext4 => {
-            let words: Vec<str> = ["-q", "-F", "-b", "${shape.cluster}", "-m", "0", "-L", shape.label.clone()]
-            if shape.capacity >= LARGEST_AUTOMATIC_JOURNAL { words.push("-J")
-                words.push("size=64")
-            }
-            let root = if owner is .Some(who) { ",root_owner=${who.0}:${who.1}" } else { "" }
-            words.push("-E")
-            words.push("nodiscard,lazy_itable_init=1$root")
-            words.push(file.clone())
-            words
-        }
-        .Automatic | .Fat32 | .ExFat | .ReFs => []
+        .Automatic | .Fat32 | .ExFat | .Ext4 | .ReFs => []
     }
 }

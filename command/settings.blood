@@ -14,9 +14,6 @@ priv const FAT_FORBIDS: str = "\"*+,./:;<=>?[\\]|"
 priv const CLUSTERS: [u64; 10] = [0, 512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536, 131_072]
 priv const ROOMS: [u64; 7] = [0, 2 * GB, 4 * GB, 8 * GB, 16 * GB, 32 * GB, 64 * GB]
 
-/// What the writer still refuses, so the window, the terminal and the help leave it out. Take a topic off this list once the writer does it.
-priv const NOT_YET_OFFERED: Vec<Topic> = [.KeepFiles]
-
 /// All options as chosen. The default leaves everything automatic.
 @derive(std.Json, Eq, Show)
 pub struct Wishes {
@@ -104,18 +101,14 @@ pub fn Setting.topic(setting: Setting) -> Topic {
     }
 }
 
-pub fn Topic.is_offered(topic: Topic) -> bool { !NOT_YET_OFFERED.contains(topic) }
-
-/// The options on offer that mean something for this image and task, the ones people ask for first.
-pub fn Subject.topics(subject: Subject, wishes: Wishes) -> Vec<Topic> { [topic for topic in fitting_topics(subject, wishes) if topic.is_offered()] }
-
-priv fn fitting_topics(subject: Subject, wishes: Wishes) -> Vec<Topic> {
+/// The options that mean something for this image and task, the ones people ask for first.
+pub fn Subject.topics(subject: Subject, wishes: Wishes) -> Vec<Topic> {
     match subject.task {
         .Save => []
         .Format => [.Name, .FileSystem, .Test, .Table, .Cluster, .LongName, .FullFormat]
         .Write => {
             let .Some(image) = subject.image else { return [] }
-            if !image.windows { return if may_keep_files(image) { [.KeepFiles, .Test] } else { [.Test] } }
+            if !image.windows { return if image.keeps_files { [.KeepFiles, .Test] } else { [.Test] } }
             let topics: Vec<Topic> = [.Use, .Edition, .Computers, .Name, .Account, .OnlineAccount, .Requirements, .ThisRegion, .Data, .Encryption, .Extras, .Test, .FileSystem, .Table, .Cluster, .LongName, .FullFormat]
             let is_portable = wishes.layout.windows_use is .Portable
             [topic for topic in topics if match topic {
@@ -126,9 +119,6 @@ priv fn fitting_topics(subject: Subject, wishes: Wishes) -> Vec<Topic> {
         }
     }
 }
-
-/// Whether a live Linux system could keep files beside this image. Only the writer knows for sure.
-priv fn may_keep_files(image: etch.Image) -> bool { image.bootable && std.text.ascii_lower_str(image.name).contains(".iso") }
 
 pub fn Wishes.get(wishes: Wishes, topic: Topic) -> Setting {
     match topic {
@@ -394,9 +384,11 @@ priv fn why_not_account(name: str) -> str {
 
 priv fn why_not_room(bytes: u64, subject: Subject) -> str {
     let .Some(image) = subject.image else { return "" }
-    let needed = image.unpacked_size ?? image.packed_size
-    if bytes == 0 || subject.smallest_drive == 0 || subject.smallest_drive >= needed + bytes { return "" }
-    "The drive has only ${size_text(subject.smallest_drive.saturating_sub(needed))} left beside the image."
+    if bytes == 0 { return "" }
+    let most = livestick.most_room(image.packed_size, image.room_reach)
+    if livestick.room_for(image.packed_size, bytes, image.room_reach).is_none() { return "With this image the room can be at most ${size_text(most)}. Pick a smaller size." }
+    if subject.smallest_drive == 0 || livestick.room_for(image.packed_size, bytes, subject.smallest_drive).is_some() { return "" }
+    "The drive has only ${size_text(livestick.most_room(image.packed_size, subject.smallest_drive))} left beside the image."
 }
 
 /// The values to choose from, the automatic one first. Empty for text and for plain yes or no.
@@ -416,7 +408,7 @@ pub fn Topic.values(topic: Topic, wishes: Wishes, subject: Subject) -> Vec<Setti
         }
         .Table => [.Table(.Automatic), .Table(.Gpt), .Table(.Mbr)]
         .FileSystem => {
-            let kinds: Vec<etch.FileSystem> = if subject.task is .Write { [.Automatic, .Fat32, .Ntfs] } else if std.os.target() is .Windows { [.Automatic, .Fat32, .ExFat, .Ntfs, .Udf] } else { [.Automatic, .Fat32, .ExFat, .Ntfs, .Udf, .Ext4, .ReFs] }
+            let kinds: Vec<etch.FileSystem> = if subject.task is .Write { [.Automatic, .Fat32, .Ntfs] } else if std.os.target() is .Windows { [.Automatic, .Fat32, .ExFat, .Ntfs, .Udf, .Ext4] } else { [.Automatic, .Fat32, .ExFat, .Ntfs, .Udf, .Ext4, .ReFs] }
             [Setting.FileSystem(kind) for kind in kinds]
         }
         .Cluster => {
@@ -567,7 +559,7 @@ pub fn Setting.choice(setting: Setting, wishes: Wishes, subject: Subject) -> str
             .Bios => "old BIOS"
             .UefiAndBios => "both"
         }
-        .Table(.Automatic) => if subject.task is .Write { automatic_table(wishes, subject) } else { "MBR" }
+        .Table(.Automatic) => if subject.task is .Write { automatic_table(wishes, subject) } else if blank.prefers_gpt(wishes.layout.file_system) || subject.largest_drive > etch.MBR_REACH { "GPT" } else { "MBR" }
         .FileSystem(.Automatic) => {
             let is_mixed = subject.task is .Format && (subject.largest_drive == 0 || blank.automatic_file_system(subject.smallest_drive, PLAIN_SECTOR) != blank.automatic_file_system(subject.largest_drive, PLAIN_SECTOR))
             if is_mixed { "" } else { file_system_name(file_system_for(automatic, subject)) }

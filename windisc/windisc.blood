@@ -1,4 +1,4 @@
-/// Builds small Windows install images for tests, so that no real one is ever needed in the repository.
+/// Builds small Windows install images and live Linux images for tests, so that no real one is ever needed in the repository.
 namespace windisc
 
 priv const BLOCK: u64 = 2048

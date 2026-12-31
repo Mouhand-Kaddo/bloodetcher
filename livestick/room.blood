@@ -1,0 +1,118 @@
+namespace livestick
+
+priv const SECTOR: u64 = 512
+priv const MEBIBYTE: u64 = 1_048_576
+priv const SPARE_TABLE_ROOM: u64 = MEBIBYTE
+priv const ROUNDING: u64 = 8 * MEBIBYTE
+priv const ENTRY_LEN: u64 = 128
+priv const MOST_ENTRIES: u64 = 512
+priv const LINUX_DATA: [u8; 16] = b"\xaf\x3d\xc6\x0f\x83\x84\x72\x47\x8e\x79\x3d\x69\xd8\x47\x7d\xe4"
+priv const MOST_MBR_SECTORS: u64 = 0xffff_ffff
+priv const MBR_REACH: u64 = 1 << 41
+/// The smallest room for files that a live system can do something useful with.
+pub const LEAST_ROOM: u64 = 256_000_000
+
+/// Where the kept files go on a drive.
+@derive(Copy, Eq, Show)
+pub struct Room { pub at: u64, pub len: u64 }
+
+/// The bytes left for files after an image of `size` bytes.
+pub fn most_room(size: u64, capacity: u64) -> u64 { (capacity / MEBIBYTE * MEBIBYTE).saturating_sub(first_free(size) + SPARE_TABLE_ROOM) }
+
+/// Puts `wished` bytes after the image, or a few megabytes fewer when that makes them fit.
+pub fn room_for(size: u64, wished: u64, capacity: u64) -> Option<Room> {
+    let len = std.num.min(wished / MEBIBYTE * MEBIBYTE, most_room(size, capacity))
+    if wished < LEAST_ROOM || len + ROUNDING < wished { .None } else { .Some(Room { at: first_free(size), len }) }
+}
+
+priv fn first_free(size: u64) -> u64 { (size + MEBIBYTE - 1) / MEBIBYTE * MEBIBYTE }
+
+/// The byte of a drive up to which this image's partition table can describe partitions.
+pub fn Live.reach(live: Live) -> u64 { if has_gpt(live.front) { std.u64.MAX } else { MBR_REACH } }
+
+priv fn has_gpt(first: [u8]) -> bool { [450u64, 466, 482, 498].any { at => first[at] == 0xee } }
+
+/// The image's own partition table with one more partition, as whole sectors in the order to write them.
+/// Nothing when the table is not one that can take it.
+pub fn Live.table(live: Live, room: Room, capacity: u64, seed: [u8]) -> Option<Vec<blank.Stretch>> {
+    add_partition(live.front, room, capacity, seed)
+}
+
+priv fn add_partition(front: [u8], room: Room, capacity: u64, seed: [u8]) -> Option<Vec<blank.Stretch>> {
+    let first = std.bytes.Bytes.from_vec(part_of(front, 0, SECTOR)?)
+    if first.view_range(510, 512) != b"\x55\xaa" { return .None }
+    if has_gpt(first.view_of()) { return add_to_gpt(front, room, capacity, seed) }
+    if (room.at + room.len) / SECTOR > MOST_MBR_SECTORS { return .None }
+    for at in [446u64, 462, 478, 494] {
+        let entry = first.view_range(at, at + 16)
+        if std.bytes.load_u32_le(entry, 8).to_u64() + std.bytes.load_u32_le(entry, 12).to_u64() > room.at / SECTOR { return .None }
+    }
+    for at in [446u64, 462, 478, 494] {
+        if first.view_range(at, at + 16).any({ byte => byte != 0 }) { continue }
+        let entry = std.bytes.Bytes.from_vec(b"\x00\xfe\xff\xff\x83\xfe\xff\xff")
+        entry.push_u32_le((room.at / SECTOR).to_u32())
+        entry.push_u32_le((room.len / SECTOR).to_u32())
+        let _ = std.slice.copy_bytes(mut first.slice_mut(at, at + 16), entry.view_of())
+        return .Some([stretch(0, first.into_vec())])
+    }
+    .None
+}
+
+priv fn stretch(at: u64, move bytes: Vec<u8>) -> blank.Stretch {
+    let len = bytes.len()
+    blank.Stretch { at, len, bytes: move bytes }
+}
+
+priv fn add_to_gpt(front: [u8], room: Room, capacity: u64, seed: [u8]) -> Option<Vec<blank.Stretch>> {
+    let header = std.bytes.Bytes.from_vec(part_of(front, SECTOR, SECTOR)?)
+    let head_len = std.bytes.load_u32_le(header.view_of(), 12).to_u64()
+    let entries_at = std.bytes.load_u64_le(header.view_of(), 72)
+    let count = std.bytes.load_u32_le(header.view_of(), 80).to_u64()
+    let is_known = header.view_range(0, 8) == b"EFI PART" && head_len == 92 && std.bytes.load_u32_le(header.view_of(), 84).to_u64() == ENTRY_LEN
+    if !is_known || count == 0 || count > MOST_ENTRIES || entries_at < 2 || entries_at > 2048 { return .None }
+    let entries = std.bytes.Bytes.from_vec(part_of(front, entries_at * SECTOR, count * ENTRY_LEN)?)
+    if std.hash.crc32(entries.view_of()) != std.bytes.load_u32_le(header.view_of(), 88) { return .None }
+    let free: Option<u64> = .None
+    for i in 0..count {
+        let entry = entries.view_range(i * ENTRY_LEN, (i + 1) * ENTRY_LEN)
+        if !entry[..16].all({ byte => byte == 0 }) {
+            if std.bytes.load_u64_le(entry, 40) >= std.num.max(room.at / SECTOR, 1) { return .None }
+        } else if free.is_none() {
+            free = .Some(i * ENTRY_LEN)
+        }
+    }
+    let at = free?
+    let own = std.bytes.Bytes.from_vec(LINUX_DATA.to_vec())
+    let id = std.hash.blake3(seed)[..16].to_vec()
+    id[7] = (id[7] & 0x0f) | 0x40
+    id[8] = (id[8] & 0x3f) | 0x80
+    own.push_bytes(id)
+    own.push_u64_le(room.at / SECTOR)
+    own.push_u64_le((room.at + room.len) / SECTOR - std.num.min(room.len, 1))
+    own.resize(ENTRY_LEN, 0)
+    let _ = std.slice.copy_bytes(mut entries.slice_mut(at, at + ENTRY_LEN), own.view_of())
+    let span = (entries.len() + SECTOR - 1) / SECTOR
+    let table = entries.view_of().to_vec()
+    table.resize_u8(span * SECTOR, 0)
+    let last = capacity / SECTOR - 1
+    header.put_u64_le(48, last - span - 1)
+    header.put_u32_le(88, std.hash.crc32(entries.view_of()))
+    let spare = table.clone()
+    spare.push_bytes(sealed(header, last, 1, last - span))
+    .Some([
+        stretch((last - span) * SECTOR, move spare), stretch(entries_at * SECTOR, move table)
+        stretch(SECTOR, sealed(header, 1, last, entries_at))
+    ])
+}
+
+priv fn sealed(header: std.bytes.Bytes, own: u64, other: u64, entries_at: u64) -> Vec<u8> {
+    let copy = header.clone()
+    copy.put_u64_le(24, own)
+    copy.put_u64_le(32, other)
+    copy.put_u64_le(72, entries_at)
+    copy.put_u32_le(16, 0)
+    copy.put_u32_le(16, std.hash.crc32(copy.view_range(0, 92)))
+    copy.into_vec()
+}
+
+priv fn part_of(front: [u8], at: u64, len: u64) -> Option<Vec<u8>> { if at > front.len() || len > front.len() - at { .None } else { .Some(front[at..at + len].to_vec()) } }

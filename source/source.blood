@@ -32,6 +32,7 @@ pub fn inspect(path: str) -> etch.Image needs { std.sys.Fs, std.sys.Process } fa
         .Zip => .Some(zip_find_image(fd, size, name)?.unpacked)
         .Gzip | .Bzip2 => .None
     }
+    let live: Option<livestick.Live> = if packing is .Raw && install.is_none() { livestick.recognise(fd, size) } else { .None }
     let image = etch.Image {
         path: real_path
         name
@@ -41,6 +42,8 @@ pub fn inspect(path: str) -> etch.Image needs { std.sys.Fs, std.sys.Process } fa
         bootable: !(packing is .Raw) || install.is_some() || has_boot_signature(head.view_of())
         modified_ns: std.num.max(modified.ns, 0).to_u64()
         windows: install.is_some()
+        keeps_files: live.is_some()
+        room_reach: if live is .Some(known) { known.reach() } else { std.u64.MAX }
         starts_on: if install is .Some(found) { found.starts_on } else { etch.Firmware.Automatic }
         editions: if install is .Some(found) { found.editions.clone() } else { [] }
         portable_size: if install is .Some(found) { found.portable_size } else { 0 }

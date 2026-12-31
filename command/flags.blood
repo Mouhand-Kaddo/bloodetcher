@@ -2,6 +2,7 @@
 namespace command
 
 priv const FROM_HERE: str = "here"
+priv const CANNOT_KEEP_FILES: str = "This image cannot keep files on the stick. Only live images of Ubuntu 22.04 or newer and Debian 12 or newer can, as .iso files that are not packed. Leave --keep-files out, or pick another image."
 
 priv const FLAGS: [(str, Topic); 19] = [
     ("--run-from-stick", .Use), ("--edition", .Edition), ("--computers", .Computers), ("--table", .Table), ("--file-system", .FileSystem), ("--cluster-size", .Cluster)
@@ -11,7 +12,7 @@ priv const FLAGS: [(str, Topic); 19] = [
 ]
 
 priv fn is_setting_flag(name: str) -> bool {
-    for known in FLAGS { if known.0 == name { return known.1.is_offered() } }
+    for known in FLAGS { if known.0 == name { return true } }
     false
 }
 
@@ -74,7 +75,7 @@ priv fn set_setting(mut wishes: Wishes, name: str, value: str) fails { Failure }
         }
         "--keep-files" => {
             let bytes = size_named(word, 1000) ?? 0
-            if bytes < GB { fail unknown(name, value, "a size of 1GB or more, such as 8GB") }
+            if bytes < livestick.LEAST_ROOM { fail unknown(name, value, "a size of ${livestick.LEAST_ROOM / 1_000_000}MB or more, such as 8GB") }
             .KeepFiles(bytes)
         }
         "--test" => {
@@ -147,6 +148,7 @@ priv fn check_wishes(wishes: Wishes, subject: Subject) fails { Failure } {
     for setting in wishes.changed() {
         if topics.contains(setting.topic()) { continue }
         let flag = flag_for(setting.topic())
+        if setting is .KeepFiles(_) && subject.image.is_some() { fail usage(CANNOT_KEEP_FILES) }
         let is_portable = wishes.layout.windows_use is .Portable
         let turned = wishes.clone()
         turned.set(.Use(if is_portable { .Install } else { .Portable }))

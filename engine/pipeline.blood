@@ -69,8 +69,8 @@ priv linear struct Crew { lanes: Vec<std.sys.Thread<()>>, hasher: Vec<std.sys.Th
 pub linear struct Pipeline { priv ring: Ring, priv crew: Crew }
 
 /// Starts one writer thread per opened drive and one thread that digests the whole image.
-pub fn Pipeline.start(move opened: Vec<Opened>, job: etch.Job, total: u64, stick: Shared<Option<winstick.Stick>>, desk: Desk) -> Pipeline
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, Media }
+pub fn Pipeline.start(move opened: Vec<Opened>, job: etch.Job, total: u64, stick: Shared<Option<winstick.Stick>>, keeping: Shared<Option<Keeping>>, desk: Desk) -> Pipeline
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc, Media }
 {
     let empties = fresh_buffers()
     let plan = Plan { total, verify: job.verify, eject: job.eject, rate: job.max_bytes_per_second, readers: readers_per_drive(job, opened.len_linear()), is_full: job.layout.full_format }
@@ -80,7 +80,7 @@ pub fn Pipeline.start(move opened: Vec<Opened>, job: etch.Job, total: u64, stick
         let inbox: std.sync.Channel<Parcel> = std.sync.Channel.new(0)
         sinks.push_linear(inbox.sink())
         let Opened { index, drive: described, fd, is_direct, sector } = move drive
-        let lane = Lane { index, drive: move described, fd: Shared.new(move fd), is_direct, sector, plan, stick: stick.share(), inbox: move inbox, empties: empties.sink(), desk: desk.share() }
+        let lane = Lane { index, drive: move described, fd: Shared.new(move fd), is_direct, sector, plan, stick: stick.share(), keeping: keeping.share(), inbox: move inbox, empties: empties.sink(), desk: desk.share() }
         match std.sys.Thread.spawn(move lane, { move own => tend(move own) }) {
             .Ok(thread) => lanes.push_linear(move thread)
             .Err(refusal) => {

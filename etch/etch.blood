@@ -50,6 +50,10 @@ pub struct Image {
     /// A Windows install image. Drives get an install stick built from it, and
     /// `unpacked_size` is the smallest drive that holds one. A packed one has to go through `source.unpack` first.
     pub windows: bool = false
+    /// A live Linux image that can keep files on the stick it starts from.
+    pub keeps_files: bool = false
+    /// The byte of a drive up to which this image can have room for kept files.
+    pub room_reach: u64 = std.u64.MAX
     /// Which computers an install stick from this Windows image can start, or `.Automatic` while that is not known.
     pub starts_on: Firmware = .Automatic
     /// The editions of Windows inside, when that is known.

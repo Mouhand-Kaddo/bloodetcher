@@ -1,0 +1,291 @@
+/// Makes empty ext4 file systems, from the on-disk layout that kernel.org describes.
+namespace ext4
+
+priv const KIBIBYTE: u64 = 1024
+priv const MEBIBYTE: u64 = 1024 * KIBIBYTE
+priv const BLOCK_SIZES: [u64; 3] = [1024, 2048, 4096]
+priv const DESCRIPTOR: u64 = 64
+priv const INODE: u64 = 256
+/// This many inodes fill whole blocks of any size.
+priv const EVEN_INODES: u64 = 16
+priv const FLEX: u64 = 16
+priv const FEW_INODES_FROM: u64 = 512 * MEBIBYTE
+priv const LEAST_JOURNAL_BLOCKS: u64 = 1024
+priv const LARGEST_JOURNAL: u64 = 64 * MEBIBYTE
+priv const LOST_BYTES: u64 = 16 * KIBIBYTE
+priv const LEAST_LAST_GROUP: u64 = 64
+priv const MOST_INODES: u64 = 0xffff_ffff
+priv const LONGEST_LABEL: u64 = 16
+priv const LONGEST_NAME: u64 = 255
+/// Signs of other file systems sit this close to either end of a partition.
+priv const EDGE: u64 = MEBIBYTE
+/// Writing this many zeros is quicker than one more trip to the drive.
+priv const SMALL_GAP: u64 = 64 * KIBIBYTE
+priv const WHOLE_PAGE: u64 = 4 * KIBIBYTE
+
+/// The file system cannot be made as asked, mostly because there is too little room.
+@derive(Copy, Eq, Show)
+pub struct Unfit { pub size: u64, pub block: u64 }
+
+/// One small file in the top folder.
+@derive(Eq, Show)
+pub struct RootFile { pub name: str, pub bytes: Vec<u8> }
+
+/// Who a file or folder belongs to, as Linux numbers them.
+@derive(Copy, Eq, Show)
+pub struct Owner { pub user: u32 = 0, pub group: u32 = 0 }
+
+/// What to make. `seed` must differ from drive to drive, and `time` is in seconds since 1970.
+pub struct Recipe {
+    pub size: u64
+    pub block: u64 = 4096
+    pub label: str = ""
+    pub owner: Owner = Owner {}
+    pub seed: Vec<u8> = []
+    pub time: u64 = 0
+    pub file: Option<RootFile> = .None
+}
+
+/// Bytes of the file system that have to be written. Everything outside them may hold anything.
+@derive(Copy, Eq, Show)
+pub struct Part { pub at: u64, pub len: u64 }
+
+/// Neighbouring blocks.
+@derive(Copy, Eq, Show)
+priv struct Run { at: u64, len: u64 }
+
+/// An empty file system, planned to the last block. It holds no more than the plan and works out its contents when asked.
+pub struct Volume {
+    priv size: u64
+    priv block: u64
+    priv blocks: u64
+    /// The block with the first group, which comes after the boot block.
+    priv first: u64
+    priv per_group: u64
+    priv groups: u64
+    priv inodes: u64
+    priv table: u64
+    priv descriptors: u64
+    /// Whether the descriptors are spread over the drive because one group cannot hold them all.
+    priv is_spread: bool
+    priv free: u64
+    priv root: Run
+    priv lost: Run
+    priv note: Run
+    priv journal: Run
+    priv label: str
+    priv owner: Owner
+    priv uuid: Vec<u8>
+    priv hash_seed: Vec<u8>
+    priv time: u32
+    priv file: Option<RootFile>
+}
+
+/// Plans an empty file system.
+pub fn Volume.plan(recipe: Recipe) -> Volume fails { Unfit } {
+    let refusal = Unfit { size: recipe.size, block: recipe.block }
+    let has_good_name = if recipe.file is .Some(file) { !file.name.is_empty() && file.name.len() <= LONGEST_NAME } else { true }
+    if !BLOCK_SIZES.to_vec().contains(recipe.block) || recipe.label.len() > LONGEST_LABEL || !has_good_name { fail refusal }
+    let blocks = recipe.size / recipe.block
+    if blocks < 2 * LEAST_JOURNAL_BLOCKS { fail refusal }
+    let volume = Volume.measured(recipe, blocks)
+    if volume.inodes * volume.groups > MOST_INODES { fail refusal }
+    let last = volume.groups - 1
+    let rest = volume.group_len(last)
+    if last > 0 && rest < volume.front_len(last) + volume.lists_len(last) + LEAST_LAST_GROUP { volume = Volume.measured(recipe, blocks - rest) }
+    volume.place_contents() catch { std.NotFound {} => fail refusal }
+    for group in 0..volume.groups { volume.free += volume.group_len(group) - volume.used_in(group) }
+    volume
+}
+
+priv fn Volume.measured(recipe: Recipe, blocks: u64) -> Volume {
+    let block = recipe.block
+    let first: u64 = if block == KIBIBYTE { 1 } else { 0 }
+    let per_group = 8 * block
+    let groups = blocks_for(blocks - first, per_group)
+    let bytes_per_inode = if recipe.size < FEW_INODES_FROM { 8 * KIBIBYTE } else { 16 * KIBIBYTE }
+    let inodes = blocks_for(std.num.min(per_group, blocks) * block / bytes_per_inode, EVEN_INODES) * EVEN_INODES
+    let descriptors = blocks_for(groups * DESCRIPTOR, block)
+    let origin = recipe.seed.clone()
+    origin.push_bytes(b" ext4")
+    let random = std.hash.blake3(origin)
+    let uuid = random[..16].to_vec()
+    uuid[6] = (uuid[6] & 0x0f) | 0x40
+    uuid[8] = (uuid[8] & 0x3f) | 0x80
+    let nowhere = Run { at: 0, len: 0 }
+    Volume {
+        size: recipe.size, block, blocks, first, per_group, groups, inodes, descriptors
+        table: inodes * INODE / block
+        is_spread: descriptors > per_group / 2
+        free: 0, root: nowhere, lost: nowhere, note: nowhere, journal: nowhere
+        label: recipe.label.clone(), owner: recipe.owner, uuid: move uuid, hash_seed: random[16..32].to_vec()
+        time: std.num.min(recipe.time, 0x7fff_ffff).to_u32(), file: recipe.file.clone()
+    }
+}
+
+priv fn blocks_for(len: u64, block: u64) -> u64 { (len + block - 1) / block }
+
+/// Puts the folders and the file behind the lists of the first group, and the journal into the first gap that holds it in one piece.
+priv fn Volume.place_contents(mut volume: Volume) fails { std.NotFound } {
+    let at = volume.first + volume.front_len(0) + volume.lists_len(0)
+    volume.root = Run { at, len: 1 }
+    volume.lost = Run { at: at + 1, len: LOST_BYTES / volume.block }
+    let note_len = if volume.file is .Some(file) { blocks_for(file.bytes.len(), volume.block) } else { 0 }
+    volume.note = Run { at: volume.lost.at + volume.lost.len, len: note_len }
+    let start = volume.note.at + note_len
+    if start > volume.first + volume.group_len(0) { fail std.NotFound {} }
+    let wanted = std.num.clamp(volume.blocks / 128, LEAST_JOURNAL_BLOCKS, LARGEST_JOURNAL / volume.block)
+    for group in 1..=volume.groups {
+        let is_end = group == volume.groups
+        let border = if is_end { volume.blocks } else { volume.group_start(group) }
+        if border - start >= wanted {
+            volume.journal = Run { at: start, len: wanted }
+            return
+        }
+        if is_end { break }
+        let taken = volume.front_len(group) + volume.lists_len(group)
+        if taken > 0 { start = border + taken }
+    }
+    fail std.NotFound {}
+}
+
+fn Volume.group_start(volume: Volume, group: u64) -> u64 { volume.first + group * volume.per_group }
+
+fn Volume.group_len(volume: Volume, group: u64) -> u64 { std.num.min(volume.per_group, volume.blocks - volume.group_start(group)) }
+
+/// Whether a group has a copy of the superblock: the first two and the powers of 3, 5 and 7.
+priv fn has_copy(group: u64) -> bool {
+    if group <= 1 { return true }
+    for base in [3u64, 5, 7] {
+        let power = base
+        while power < group { power *= base }
+        if power == group { return true }
+    }
+    false
+}
+
+/// The descriptor blocks that a group has a copy of, counted from the first of all.
+priv fn Volume.descriptors_in(volume: Volume, group: u64) -> Run {
+    if !volume.is_spread { return Run { at: 0, len: if has_copy(group) { volume.descriptors } else { 0 } } }
+    let span = volume.block / DESCRIPTOR
+    let place = group % span
+    Run { at: group / span, len: if place <= 1 || place == span - 1 { 1 } else { 0 } }
+}
+
+/// Blocks at the start of a group for the superblock and the descriptors.
+fn Volume.front_len(volume: Volume, group: u64) -> u64 { (if has_copy(group) { 1 } else { 0 }) + volume.descriptors_in(group).len }
+
+/// The group whose first blocks hold the bitmaps and inode tables of `group` and its neighbours.
+priv fn home_of(group: u64) -> u64 { group / FLEX * FLEX }
+
+/// How many groups keep their bitmaps and inode tables together with `group`.
+priv fn Volume.family_of(volume: Volume, group: u64) -> u64 { std.num.min(FLEX, volume.groups - home_of(group)) }
+
+/// Blocks for bitmaps and inode tables in a group: those of the whole family, or none.
+fn Volume.lists_len(volume: Volume, group: u64) -> u64 { if home_of(group) == group { volume.family_of(group) * (2 + volume.table) } else { 0 } }
+
+priv fn Volume.lists_at(volume: Volume, group: u64) -> u64 {
+    let home = home_of(group)
+    volume.group_start(home) + volume.front_len(home)
+}
+
+fn Volume.block_map_at(volume: Volume, group: u64) -> u64 { volume.lists_at(group) + group % FLEX }
+
+fn Volume.inode_map_at(volume: Volume, group: u64) -> u64 { volume.block_map_at(group) + volume.family_of(group) }
+
+fn Volume.table_at(volume: Volume, group: u64) -> u64 { volume.lists_at(group) + 2 * volume.family_of(group) + group % FLEX * volume.table }
+
+fn Volume.contents(volume: Volume) -> [Run; 4] { [volume.root, volume.lost, volume.note, volume.journal] }
+
+/// The part of `run` that lies in a group, counted from the start of the group.
+fn Volume.share_of(volume: Volume, run: Run, group: u64) -> Run {
+    let start = volume.group_start(group)
+    let from = std.num.max(run.at, start)
+    let to = std.num.min(run.at + run.len, start + volume.per_group)
+    if from < to { Run { at: from - start, len: to - from } } else { Run { at: 0, len: 0 } }
+}
+
+priv fn Volume.contents_in(volume: Volume, group: u64) -> u64 {
+    let used: u64 = 0
+    for run in volume.contents() { used += volume.share_of(run, group).len }
+    used
+}
+
+fn Volume.used_in(volume: Volume, group: u64) -> u64 { volume.front_len(group) + volume.lists_len(group) + volume.contents_in(group) }
+
+/// Whether Linux can work out by itself which blocks of a group are free. The last group always spells it out.
+fn Volume.has_implied_map(volume: Volume, group: u64) -> bool {
+    group != home_of(group) && group != volume.groups - 1 && volume.contents_in(group) == 0
+}
+
+fn Volume.used_inodes(volume: Volume) -> u64 { if volume.file.is_some() { FILE_NUMBER } else { LOST_NUMBER } }
+
+/// Every part to write, in order and with some room between them.
+pub fn Volume.parts(volume: Volume) -> Vec<Part> {
+    let runs: Vec<Run> = [Run { at: volume.table_at(0), len: blocks_for(volume.used_inodes() * INODE, volume.block) }, Run { at: volume.inode_map_at(0), len: 1 }]
+    for run in volume.contents() { runs.push(run) }
+    for group in 0..volume.groups {
+        runs.push(Run { at: volume.group_start(group), len: volume.front_len(group) })
+        if !volume.has_implied_map(group) { runs.push(Run { at: volume.block_map_at(group), len: 1 }) }
+    }
+    let edge = std.num.min(EDGE, volume.size)
+    let parts: Vec<Part> = [Part { at: 0, len: edge }, Part { at: volume.size - edge, len: edge }]
+    for run in runs {
+        if run.len == 0 { continue }
+        let at = run.at * volume.block / WHOLE_PAGE * WHOLE_PAGE
+        parts.push(Part { at, len: std.num.min(blocks_for((run.at + run.len) * volume.block, WHOLE_PAGE) * WHOLE_PAGE, volume.size) - at })
+    }
+    parts.sort_by { (a: Part, b: Part) -> Ordering => a.at.cmp(b.at) }
+    let joined: Vec<Part> = []
+    for part in parts {
+        let last = joined.len()
+        if last > 0 && part.at <= joined[last - 1].at + joined[last - 1].len + SMALL_GAP {
+            joined[last - 1].len = std.num.max(joined[last - 1].len, part.at + part.len - joined[last - 1].at)
+        } else {
+            joined.push(part)
+        }
+    }
+    joined
+}
+
+/// Puts what the file system holds from `at` on into `into`, which has to be zeroed before.
+pub fn Volume.fill(volume: Volume, at: u64, mut into: [u8]) {
+    let end = at + into.len()
+    for number in at / volume.block..std.num.min(blocks_for(end, volume.block), volume.blocks) {
+        let .Some(bytes) = volume.block_at(number) else { continue }
+        let start = number * volume.block
+        let from = std.num.max(at, start)
+        let to = std.num.min(end, start + bytes.len())
+        if from < to { let _ = std.slice.copy_bytes(mut into[from - at..to - at], bytes.view_of()[from - start..to - start]) }
+    }
+}
+
+/// What one block holds, or nothing when it is all zeros or never read before it is written.
+priv fn Volume.block_at(volume: Volume, number: u64) -> Option<Vec<u8>> {
+    if number < volume.first { return .None }
+    let group = (number - volume.first) / volume.per_group
+    let place = (number - volume.first) % volume.per_group
+    if place < volume.front_len(group) {
+        let copies: u64 = if has_copy(group) { 1 } else { 0 }
+        if place < copies { return .Some(volume.superblock(group)) }
+        return .Some(volume.descriptor_block(volume.descriptors_in(group).at + place - copies))
+    }
+    if place < volume.front_len(group) + volume.lists_len(group) { return volume.list_block(group, place - volume.front_len(group)) }
+    if number == volume.root.at { return .Some(volume.root_folder()) }
+    if number >= volume.lost.at && number < volume.lost.at + volume.lost.len { return .Some(volume.lost_folder(number == volume.lost.at)) }
+    if number == volume.journal.at { return .Some(volume.journal_head()) }
+    if volume.file is .Some(file) && number >= volume.note.at && number < volume.note.at + volume.note.len {
+        let from = (number - volume.note.at) * volume.block
+        return .Some(file.bytes.view_of()[from..std.num.min(from + volume.block, file.bytes.len())].to_vec())
+    }
+    .None
+}
+
+priv fn Volume.list_block(volume: Volume, home: u64, place: u64) -> Option<Vec<u8>> {
+    let family = volume.family_of(home)
+    if place < family { return if volume.has_implied_map(home + place) { .None } else { .Some(volume.block_map(home + place)) } }
+    if home != 0 { return .None }
+    if place == family { return .Some(volume.inode_map()) }
+    let row = place.saturating_sub(2 * family)
+    if place >= 2 * family && row * volume.block < volume.used_inodes() * INODE { .Some(volume.inode_block(row)) } else { .None }
+}

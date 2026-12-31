@@ -65,8 +65,8 @@ Any image:
 """
 
 priv const KEEP_FILES_HELP: str = """
-A Linux .iso:
-  --keep-files SIZE   room where the live system keeps files, such as 8GB
+A live .iso of Ubuntu 22.04 or Debian 12, or newer:
+  --keep-files SIZE   room where the live system keeps your files and settings, such as 8GB
 """
 
 priv const RUN_WINDOWS_HELP: str = """
@@ -189,7 +189,7 @@ write, format, save
 DRIVE    path, name, model, vendor, serial, transport, size, removable, read_only, system,
          mounts, writable, needs_allow_unusual, concerns [{code, blocks, message}]
 IMAGE    path, name, packing, packed_size, unpacked_size (null if unknown), bootable,
-         windows_install_stick, editions (of Windows, in the order --edition counts them),
+         windows_install_stick, can_keep_files (whether --keep-files works), editions (of Windows, in the order --edition counts them),
          run_from_stick_size (the smallest drive for --run-from-stick, 0 if unknown),
          starts (which computers the stick starts, in one sentence; null when that is not
          known)
@@ -207,6 +207,8 @@ options say otherwise one FAT32 partition for computers with UEFI and, when the 
 the smallest drive that holds it, and blake3 is the hash of the stick up to its last file.
 With --run-from-stick the drives get a stick that Windows runs from instead: one FAT32 and one
 NTFS partition, and unpacked_size is run_from_stick_size. notice in PLAN says what to tell the user.
+With --keep-files the start menu on the drives differs from the image, by the word that turns it on;
+blake3 is still the hash of the image.
 Sizes are in bytes. total is 0 when the unpacked size is not known yet.
 stage    waiting, unpacking (only a packed Windows ISO), testing, writing, flushing, verifying, done, failed, cancelled
 concerns system, read_only, too_small, no_media, holds_image can never be overridden.
@@ -227,12 +229,7 @@ EXIT CODES
 """
 
 priv fn write_options_help() -> str {
-    let parts: Vec<str> = [WRITE_OPTIONS_HELP]
-    if Topic.KeepFiles.is_offered() { parts.push(KEEP_FILES_HELP.clone()) }
-    parts.push("A Windows install image:")
-    if Topic.Use.is_offered() { parts.push(RUN_WINDOWS_HELP.clone()) }
-    parts.push(WINDOWS_OPTIONS_HELP.clone())
-    std.text.join(parts, "\n")
+    std.text.join([WRITE_OPTIONS_HELP, KEEP_FILES_HELP, "A Windows install image:", RUN_WINDOWS_HELP, WINDOWS_OPTIONS_HELP], "\n")
 }
 
 priv fn help_for(verb: Verb) -> str {
@@ -254,7 +251,7 @@ priv fn for_this_system(text: str) -> str {
     if !(std.os.target() is .Windows) { return text.clone() }
     text.replace("\"/dev/sdb\"", r#""\\\\.\\PhysicalDrive2""#).replace("/dev/sdX", r#"\\.\PhysicalDriveN"#)
         .replace("auto, pkexec, sudo, doas or none; auto uses pkexec on a desktop, else sudo", "auto or none; auto lets Windows ask for administrator rights")
-        .replace("ntfs, udf, ext4 or refs", "ntfs or udf")
+        .replace("ntfs, udf, ext4 or refs", "ntfs, udf or ext4")
         .replace("The user may have to type a password. pkexec opens a window on their desktop. sudo\nand doas ask only in a terminal; without one they exit 5 instead of waiting.", "Windows asks the user for administrator rights on their desktop, once per run. A drive\nletter such as E: also names a drive.")
         .replace("To stop a write, send SIGINT or SIGTERM and wait", "To stop a write, send Ctrl+C or Ctrl+Break and wait")
 }

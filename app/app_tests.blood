@@ -42,7 +42,6 @@ test "nothing is ever picked by itself" {
 }
 
 test "a stick too small to run Windows from is unpicked as soon as that is chosen" {
-    if !command.Topic.Use.is_offered() { return }
     let s = ready()
     update(mut s, .ImageChosen("/tmp/w.iso"))
     update(mut s, .ImageRead { path: "/tmp/w.iso", image: etch.Image { windows: true, portable_size: 12 * GIGABYTE, ..an_image(5 * GIGABYTE) } })
@@ -829,7 +828,7 @@ test "an explanation opens beside its control by keyboard, closes with Escape, a
                 assert tip.y >= 0.0 && tip.y + tip.h <= size.1
             }
         }
-        assert seen.contains("Use the stick to") == command.Topic.Use.is_offered()
+        assert seen.contains("Use the stick to")
         let others = [key.clone() for key in seen if key != "Use the stick to"]
         assert others == ["Works on", "Test drive first", "Local account", "No Microsoft account", "This computer's region and time zone", "File system:FAT32", "Partition table", "Partition table:GPT", "Cluster size"]
         update(mut s, .Unexplain("x"))
@@ -1014,7 +1013,6 @@ priv fn read(mut s: State, image: etch.Image) {
 }
 
 test "an edition chosen for one image never turns into another edition of the next one" {
-    if !command.Topic.Use.is_offered() { return }
     let first = etch.Image { path: "/tmp/w.iso", windows: true, editions: ["Windows 11 Home", "Windows 11 Pro"], ..an_image(5 * GIGABYTE) }
     let next = etch.Image { path: "/tmp/v.iso", editions: ["Windows 11 Enterprise", "Windows 11 Enterprise N"], ..first.clone() }
     let s = ready()

@@ -1,0 +1,227 @@
+namespace livestick
+
+priv const UBUNTU_INFO: str = "Ubuntu 26.04.1 LTS \"Resolute Raccoon\" - Release amd64 (20260826)"
+priv const UBUNTU_MENU: str = "menuentry \"Try\" {\n\tlinux\t/casper/vmlinuz  --- quiet splash\n}\nmenuentry \"Safe\" {\n\tlinux\t/casper/vmlinuz nomodeset  --- quiet splash\n}\n"
+priv const DEBIAN_INFO: str = "Official Debian GNU/Linux Live 13.8.0 standard 2026-11-21T09:15:44Z"
+priv const DEBIAN_MENU: str = "linux /live/vmlinuz boot=live components quiet\n# linux /live/vmlinuz boot=live custom\n"
+
+priv fn seen(bytes: [u8]) -> Option<Live> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.test.TempDir.with_prefix("live")?
+    defer std.test.TempDir.close_quiet(move dir)
+    std.sys.Fs.write("${dir.path()}/a.iso", bytes.to_vec())?
+    let fd = std.sys.Fs.open("${dir.path()}/a.iso", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    recognise(fd, bytes.len())
+}
+
+test "only live images that are known to keep files are recognised" {
+    provide { std.sys.Host } {
+        assert seen(windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU))? is .Some(ubuntu) && ubuntu.family == .Ubuntu
+        assert seen(windisc.live_disc(DEBIAN_INFO, DEBIAN_MENU))? is .Some(debian) && debian.family == .Debian
+        for (info, menu) in [
+            ("Ubuntu 20.04.6 LTS", UBUNTU_MENU), ("Ubuntu-Server 24.04.5 LTS", UBUNTU_MENU), ("Fedora 43", UBUNTU_MENU), ("", UBUNTU_MENU), (UBUNTU_INFO, "linux /other")
+            ("Official Debian GNU/Linux Live 11.0", DEBIAN_MENU), ("Debian GNU/Linux 13.8.0 \"Trixie\"", DEBIAN_MENU), (UBUNTU_INFO, "")
+        ] { assert seen(windisc.live_disc(info, menu))? is .None }
+        let crowded = windisc.live_disc(UBUNTU_INFO, "$UBUNTU_MENU${"#".repeat(2048 - UBUNTU_MENU.len() - 5)}")
+        assert seen(crowded)? is .None
+        let shared = windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU)
+        shared[windisc.LIST_BLOCK * DISC_SECTOR - 1] = 1
+        assert seen(shared)? is .None
+    }
+}
+
+test "the version counts wherever the name of the system puts it" {
+    provide { std.sys.Host } {
+        let assert .Some(minimal) = seen(windisc.live_disc("Xubuntu Minimal 26.04.1 LTS \"Resolute Raccoon\" - Release amd64 (20260826)", UBUNTU_MENU))?
+        assert minimal.family == .Ubuntu
+        for info in ["Xubuntu Minimal 20.04.6 LTS", "Ubuntu", "Ubuntu Minimal"] { assert seen(windisc.live_disc(info, UBUNTU_MENU))? is .None }
+    }
+}
+
+test "damaged discs are never trusted" {
+    provide { std.sys.Host } {
+        let good = windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU)
+        for sector in [0u64, 16, 17, 18, 20, 21, 22, 23, 24, 27, 33, 34, 36, 37, 38, 39, 40, 41, 42, 43] {
+            let bad = good.clone()
+            for i in 0..DISC_SECTOR { bad[sector * DISC_SECTOR + i] = 0xff }
+            assert seen(bad)? is .None
+        }
+        assert seen(good[..40 * 1024])? is .None
+        assert seen([])? is .None
+    }
+}
+
+test "the option goes where each system reads it, and only once" {
+    let ubuntu = with_option(UBUNTU_MENU, .Ubuntu) ?? ""
+    assert ubuntu.contains("/casper/vmlinuz  persistent --- quiet splash") && ubuntu.contains("nomodeset  persistent ---")
+    assert with_option(ubuntu, .Ubuntu) is .None
+    assert with_option(DEBIAN_MENU, .Debian) == .Some("linux /live/vmlinuz boot=live persistence components quiet\n# linux /live/vmlinuz boot=live custom\n")
+}
+
+test "the menu, its length in every tree and its checksum change, and nothing else" {
+    provide { std.sys.Host } {
+        let bytes = windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU)
+        let dir = std.test.TempDir.with_prefix("live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/a.iso", bytes.clone())?
+        let fd = std.sys.Fs.open("${dir.path()}/a.iso", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let assert .Some(live) = recognise(fd, bytes.len())
+        let assert .Some(changes) = live.changes(fd, { text => if text == std.bytes.of_str(UBUNTU_MENU) { windisc.FAKE_MD5 } else { "f".repeat(32) } })
+        let touched = [change.at / DISC_SECTOR for change in changes]
+        touched.sort()
+        assert touched == [23, 27, 39, 43, windisc.MENU_BLOCK, windisc.LIST_BLOCK]
+        for change in changes { for i in 0..change.bytes.len() { bytes[change.at + i] = change.bytes[i] } }
+        for at in windisc.MENU_RECORDS {
+            assert std.bytes.load_u32_le(bytes, at + 10).to_u64() == UBUNTU_MENU.len() + 22
+            assert std.bytes.load_u32_be(bytes, at + 14).to_u64() == UBUNTU_MENU.len() + 22
+        }
+        assert bytes.view_of()[windisc.LIST_BLOCK * DISC_SECTOR..windisc.LIST_BLOCK * DISC_SECTOR + 32] == std.bytes.of_str("f".repeat(32))
+        let assert .Some(table) = live.table(Room { at: 2 * MEBIBYTE, len: LEAST_ROOM }, 1024 * MEBIBYTE, b"seed")
+        assert table.len() == 1 && table[0].bytes.view_of()[..446] == bytes.view_of()[..446]
+        assert table[0].bytes.view_of()[446..462] == bytes.view_of()[446..462] && table[0].bytes[462 + 4] == 0x83
+    }
+}
+
+test "room is measured against the drive" {
+    let gib = 1024 * MEBIBYTE
+    assert room_for(3 * gib + 5, 4 * gib, 8 * gib) == .Some(Room { at: 3 * gib + MEBIBYTE, len: 4 * gib })
+    assert room_for(4 * gib, 4 * gib, 8 * gib) == .Some(Room { at: 4 * gib, len: 4 * gib - MEBIBYTE })
+    assert room_for(5 * gib, 4 * gib, 8 * gib) is .None
+    assert room_for(gib, MEBIBYTE, 8 * gib) is .None
+    assert most_room(9 * gib, 8 * gib) == 0
+}
+
+/// Gives the disc a GPT with one partition from sector 64 up to and including `last`.
+priv fn with_gpt(disc: [u8], last: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.from_vec(disc.to_vec())
+    let _ = std.slice.copy_bytes(mut bytes.slice_mut(446, 462), b"\x00\x00\x02\x00\xee\xff\xff\xff\x01\x00\x00\x00\xff\x0f\x00\x00")
+    let _ = std.slice.copy_bytes(mut bytes.slice_mut(1024, 1040), LINUX_DATA)
+    bytes.put_u64_le(1056, 64)
+    bytes.put_u64_le(1064, last)
+    let _ = std.slice.copy_bytes(mut bytes.slice_mut(512, 520), b"EFI PART")
+    bytes.put_u32_le(524, 92)
+    bytes.put_u64_le(536, 1)
+    bytes.put_u64_le(584, 2)
+    bytes.put_u32_le(592, 128)
+    bytes.put_u32_le(596, 128)
+    bytes.put_u32_le(600, std.hash.crc32(bytes.view_range(1024, 1024 + 128 * 128)))
+    bytes.into_vec()
+}
+
+test "the image's own GPT gets one more partition and a spare at the end of the drive" {
+    provide { std.sys.Host } {
+        let bytes = with_gpt(windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU), 4095)
+        let assert .Some(live) = seen(bytes)?
+        let room = Room { at: 2 * MEBIBYTE, len: LEAST_ROOM }
+        let assert .Some(table) = live.table(room, 1024 * MEBIBYTE, b"seed")
+        assert [stretch.at for stretch in table] == [1024 * MEBIBYTE - 33 * 512, 1024, 512]
+        let entries = table[1].bytes.view_of()
+        assert entries[..128] == bytes.view_of()[1024..1152]
+        assert std.bytes.load_u64_le(entries, 128 + 32) == 4096 && std.bytes.load_u64_le(entries, 128 + 40) == 4096 + LEAST_ROOM / 512 - 1
+        for (at, other) in [(1024 * MEBIBYTE / 512 - 1, 1u64), (1u64, 1024 * MEBIBYTE / 512 - 1)] {
+            let header = std.bytes.Bytes.from_vec(if at == 1 { table[2].bytes.clone() } else { table[0].bytes.view_of()[32 * 512..].to_vec() })
+            assert std.bytes.load_u64_le(header.view_of(), 24) == at && std.bytes.load_u64_le(header.view_of(), 32) == other
+            let check = std.bytes.load_u32_le(header.view_of(), 16)
+            header.put_u32_le(16, 0)
+            assert std.hash.crc32(header.view_range(0, 92)) == check
+        }
+    }
+}
+
+test "a table that claims the room for files, or a menu that lies on top of the table, is refused" {
+    provide { std.sys.Host } {
+        let plain = windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU)
+        for last in [4096u64, 1 << 40, 0xffff_ffff_ffff_ffff] { assert seen(with_gpt(plain, last))? is .None }
+        let greedy = plain.clone()
+        for i in 458..462u64 { greedy[i] = 0xff }
+        assert seen(greedy)? is .None
+        let crowded = plain.clone()
+        for i in 446..510u64 { crowded[i] = 1 }
+        assert seen(crowded)? is .None
+        for record_at in windisc.MENU_RECORDS {
+            let misplaced = plain.clone()
+            misplaced[record_at + 2] = 0
+            assert seen(misplaced)? is .None
+        }
+        let inside_out = plain.clone()
+        for record_at in windisc.MENU_RECORDS { inside_out[record_at + 2] = 0 }
+        for i in 0..UBUNTU_MENU.len() { inside_out[i] = std.bytes.of_str(UBUNTU_MENU)[i] }
+        assert seen(inside_out)? is .None
+    }
+}
+
+test "odd discs never lead outside the image or grow a menu past its sectors" {
+    provide { std.sys.Host } {
+        let good = with_gpt(windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU), 4095)
+        let dir = std.test.TempDir.with_prefix("live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let state: u64 = 7
+        let accepted: u64 = 0
+        for _ in 0..400u64 {
+            let hurt = good.clone()
+            for _ in 0..3 {
+                state += 1
+                let roll = std.hash.mix64(state)
+                let sector = [0u64, 16, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 32, 33, 34, 36, 38, 39, 40, 43, 60, 61, 62][roll % 23]
+                hurt[sector * DISC_SECTOR + (roll >> 8) % 230] = [0u8, 1, 0x7f, 0x80, 0xff][(roll >> 24) % 5]
+            }
+            std.sys.Fs.write("${dir.path()}/a.iso", hurt.clone())?
+            let fd = std.sys.Fs.open("${dir.path()}/a.iso", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let .Some(live) = recognise(fd, hurt.len()) else { continue }
+            accepted += 1
+            for change in live.changes(fd, { _ => windisc.FAKE_MD5 }) ?? [] {
+                assert change.at >= FRONT && change.at + change.len <= hurt.len() && change.bytes.len() == DISC_SECTOR
+            }
+        }
+        assert accepted > 0 && accepted < 400
+    }
+}
+
+test "a checksum list with bytes that are not text is changed only in its own line" {
+    provide { std.sys.Host } {
+        let bytes = windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU)
+        let odd: Vec<u8> = Vec.filled(60, 0xff)
+        odd.push_bytes(b"\n")
+        let line_at = windisc.LIST_BLOCK * DISC_SECTOR + odd.len()
+        let line = std.bytes.of_str("${windisc.FAKE_MD5}  ./boot/grub/grub.cfg\n")
+        odd.push_bytes(line)
+        for i in 0..odd.len() { bytes[windisc.LIST_BLOCK * DISC_SECTOR + i] = odd[i] }
+        for folder in [20u64, 24, 36, 40] {
+            let name: [u8] = if folder == 20 || folder == 36 { b"md5sum.txt" } else { b"\x00m\x00d\x005\x00s\x00u\x00m" }
+            let record = std.bytes.find(bytes, folder * DISC_SECTOR, (folder + 1) * DISC_SECTOR, name) - 33
+            bytes[record + 10] = odd.len().to_u8()
+        }
+        let dir = std.test.TempDir.with_prefix("live")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/a.iso", bytes.clone())?
+        let fd = std.sys.Fs.open("${dir.path()}/a.iso", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let assert .Some(live) = recognise(fd, bytes.len())
+        let assert .Some(changes) = live.changes(fd, { text => if text == std.bytes.of_str(UBUNTU_MENU) { windisc.FAKE_MD5 } else { "f".repeat(32) } })
+        let is_seen = false
+        for change in changes {
+            if change.at != windisc.LIST_BLOCK * DISC_SECTOR { continue }
+            is_seen = true
+            for i in 0..DISC_SECTOR {
+                let is_sum = change.at + i >= line_at && change.at + i < line_at + 32
+                assert change.bytes[i] == (if is_sum { 'f' } else { bytes[change.at + i] })
+            }
+        }
+        assert is_seen
+    }
+}
+
+test "an MBR image reaches 2 TiB of a drive, and every room below that gets its partition" {
+    provide { std.sys.Host } {
+        let assert .Some(old) = seen(windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU))?
+        let assert .Some(new) = seen(with_gpt(windisc.live_disc(UBUNTU_INFO, UBUNTU_MENU), 4095))?
+        let capacity = 4_000_000 * MEBIBYTE
+        assert old.reach() == MBR_REACH && new.reach() == std.u64.MAX
+        let most = Room { at: 2 * MEBIBYTE, len: most_room(old.size, old.reach()) }
+        assert old.table(most, capacity, b"").is_some()
+        assert old.table(Room { len: most.len + MEBIBYTE, ..most }, capacity, b"").is_none()
+        assert new.table(Room { at: 2 * MEBIBYTE, len: most_room(new.size, capacity) }, capacity, b"").is_some()
+    }
+}

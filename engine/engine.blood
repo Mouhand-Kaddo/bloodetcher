@@ -113,14 +113,25 @@ priv fn write_job(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.F
             fail refusal
         }
     }
+    let keeping = match try plan_keeping(held, job.layout.persistence_bytes) {
+        .Ok(planned) => Shared.new(move planned)
+        .Err(refusal) => {
+            Vec.drain_with(move opened) { move one => one.dismiss() }
+            Shared.release(move stick)
+            held.release()
+            fail refusal
+        }
+    }
+    let roomy = turn_away_small(move opened, keeping, desk)
     let total = stick.with { planned => if planned is .Some(known) { known.len() } else { held.described.unpacked_size ?? 0 } }
-    let tested = test_surfaces(move opened, job, stick.with { planned => planned.is_some() }, desk)
-    let pipeline = Pipeline.start(move tested, job, total, stick, desk)
+    let tested = test_surfaces(move roomy, job, stick.with { planned => planned.is_some() }, desk)
+    let pipeline = Pipeline.start(move tested, job, total, stick, keeping, desk)
     let reading = stick.with { planned => match planned {
         .Some(known) => try stream_stick(known, held, { bytes => pipeline.pour(bytes) })
         .None => try source.stream_fast(held.as_open(), { bytes => pipeline.pour(bytes) })
     } }
     Shared.release(move stick)
+    Shared.release(move keeping)
     let confirmed: Result<(), Refused> = if reading.is_ok() && pipeline.ring.is_flowing { try held.confirm(desk) } else { .Ok(()) }
     held.release()
     let digest = pipeline.finish(reading.is_ok() && confirmed.is_ok())

@@ -229,7 +229,6 @@ test "a checksum file beside the image is offered but not trusted silently" {
 }
 
 test "a chosen edition goes along to another image by its name, not by its number" {
-    if !Topic.Use.is_offered() { return }
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Threads.Live } {
         let dir = std.r#test.TempDir.with_prefix("editions")?
         defer dir.close()?

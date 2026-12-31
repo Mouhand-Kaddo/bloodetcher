@@ -141,12 +141,27 @@ uint32_t bloodetcher_read(uint32_t slot, uint64_t at, uint8_t *into, size_t len,
     return finish_transfer(disk, ReadFile(disk, into, (DWORD)len, NULL, &order), &order, moved);
 }
 
+static BOOL is_read_only_volume(HANDLE volume) {
+    DWORD got = 0;
+    return !DeviceIoControl(volume, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0, &got, NULL) && GetLastError() == ERROR_WRITE_PROTECT;
+}
+
+static uint32_t drop_read_only_partitions(const Slot *own) {
+    for (uint32_t i = 0; i < own->held_count; i++) {
+        if (is_read_only_volume(own->held[i])) return command_disk(own->handle, IOCTL_DISK_DELETE_DRIVE_LAYOUT, NULL, 0);
+    }
+    return 0;
+}
+
 uint32_t bloodetcher_write(uint32_t slot, uint64_t at, const uint8_t *bytes, size_t len, uint32_t *moved) {
     OVERLAPPED order = {.Offset = (DWORD)at, .OffsetHigh = (DWORD)(at >> 32), .hEvent = event_of_thread()};
     *moved = 0;
     if (slot >= SLOTS || !slots[slot].is_disk || !order.hEvent || len > MAXDWORD) return ERROR_INVALID_HANDLE;
     HANDLE disk = slots[slot].handle;
-    InterlockedExchange(&slots[slot].is_written, 1);
+    if (!InterlockedExchange(&slots[slot].is_written, 1)) {
+        uint32_t status = drop_read_only_partitions(&slots[slot]);
+        if (status) return status;
+    }
     return finish_transfer(disk, WriteFile(disk, bytes, (DWORD)len, NULL, &order), &order, moved);
 }
 
