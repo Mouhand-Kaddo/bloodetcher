@@ -1,0 +1,184 @@
+namespace site
+
+/// A file of the release, shown the way the app shows a drive.
+priv struct Download { system: str, detail: str, file: str }
+
+priv fn downloads(version: str) -> Vec<Download> {
+    [
+        Download { system: "Windows", detail: "Windows 10 or 11", file: "BloodEtcher-$version-windows-x64-setup.exe" }
+        Download { system: "Ubuntu or Debian", detail: "Ubuntu 22.04, Debian 12 or newer", file: "bloodetcher_${version}_amd64.deb" }
+        Download { system: "Fedora or openSUSE", detail: "Fedora 44, openSUSE Tumbleweed", file: "bloodetcher-$version-1.x86_64.rpm" }
+        Download { system: "Another Linux", detail: "Runs without installing", file: "BloodEtcher-$version-x86_64.AppImage" }
+    ]
+}
+
+priv fn release_page(version: str) -> str { "$SOURCE/releases/tag/v$version" }
+
+priv fn Download.shown(download: Download, version: str) -> Html {
+    item([el("a", [("href", "$SOURCE/releases/download/v$version/${download.file}")], [
+        el("span", [("class", "system")], [text(download.system)])
+        text(" ")
+        el("span", [("class", "get")], [text("Download")])
+        text(" ")
+        el("span", [("class", "detail")], [text(download.detail)])
+    ])])
+}
+
+priv fn picker(version: str) -> Html {
+    el("section", [("class", "picker"), ("id", "download")], [
+        h2("What is on your computer?")
+        el("ul", [], [download.shown(version) for download in downloads(version)])
+        p([link("#install", "What to do after the download")])
+        el("p", [("class", "small")], [text("Version $version. Not for Mac, and not for computers with an ARM processor.")])
+    ])
+}
+
+priv fn software(version: str) -> str {
+    """
+    {"@context":"https://schema.org","@type":"SoftwareApplication","name":"BloodEtcher","description":"Writes operating system images to USB sticks and SD cards on Windows and Linux, and checks every drive afterwards.","url":"$ADDRESS","image":"${ADDRESS}card.png","screenshot":"${ADDRESS}writing-light.webp","applicationCategory":"UtilitiesApplication","operatingSystem":"Windows 10, Windows 11, Linux","softwareVersion":"$version","downloadUrl":"${release_page(version)}","license":"$SOURCE/blob/master/LICENSE","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+    """
+}
+
+priv fn how() -> Html {
+    el("section", [("class", "wide part how"), ("id", "how")], [
+        el("div", [], [
+            h2("Three steps")
+            steps([
+                item([strong("Choose the file."), text(" It is the system you downloaded, such as Ubuntu or Windows 11.")])
+                item([strong("Pick your USB stick."), text(" Check its name and size. You can pick more than one.")])
+                item([strong("Press the red button."), text(" BloodEtcher asks once more, writes, and tells you when you can unplug the stick.")])
+            ])
+        ])
+        Picture {
+            scene: "picked", up: "./"
+            alt: "The BloodEtcher window. A Linux file is chosen on the left, two of five drives are ticked, and the red button says Write 2 drives."
+        }.shown()
+    ])
+}
+
+priv fn safety() -> Html {
+    facts("safe", "Is it safe?", [
+        fact("Your computer’s own system is protected", [said("You cannot pick the drive that your system runs from.")])
+        fact("The stick you pick is erased", [said("Everything on it is lost. Copy your files off it first, and check that you picked the right one.")])
+        fact("It checks its own work", [said("After writing, it reads the stick back and compares it with your file. If something is wrong, it says so.")])
+        fact("It is new", [
+            said("It was tried mostly on pretend drives and on one kind of real USB stick. The sticks it made have started in virtual machines, but not yet on a real computer. Keep a backup of anything that matters.")
+        ])
+    ])
+}
+
+priv fn features() -> Html {
+    facts("features", "What else it can do", [
+        fact("Several sticks at once", [said("Write the same system to many sticks together. If one fails, the others go on.")])
+        fact("SD cards too", [said("For small computers such as a Raspberry Pi.")])
+        fact("No unpacking", [said("If your download is packed, choose it as it is.")])
+        fact("Find fake sticks", [said("Some sticks hold less than they claim. BloodEtcher can test yours before it writes.")])
+        fact("Make a stick usable again", [said("Empty a stick, so that you can store files on it as before.")])
+        fact("Keep a copy", [said("Save everything on a stick into one file, and write it back later.")])
+    ])
+}
+
+priv fn terminal() -> Html {
+    el("section", [("class", "wide part terminal"), ("id", "terminal")], [
+        el("div", [], [
+            h2("Also in the terminal")
+            said("Like working with the keyboard? The same program runs in a terminal, and leads you from the first choice to the last check.")
+            command("bloodetcher write")
+        ])
+        terminal_picture("./")
+    ])
+}
+
+priv fn guides() -> Html {
+    facts("guides", "Guides", [
+        fact("Take Linux with you", [p([
+            text("Ubuntu or Debian on a stick that keeps your files and settings. "), link("live-usb/", "Make a live USB that keeps files")
+        ])])
+        fact("Take Windows with you", [p([
+            text("Start Windows 11 from a USB drive, and leave the computer as it is. "), link("windows-to-go/", "Run Windows 11 from USB")
+        ])])
+        fact("Install Windows, starting from Linux", [p([
+            text("Turn the file from Microsoft into a stick that starts. "), link("windows-usb-on-linux/", "Make a Windows 11 USB on Linux")
+        ])])
+        fact("Choose the right program", [p([
+            text("Sometimes it is not this one. "), link("compare/", "Compare BloodEtcher with five others")
+        ])])
+    ])
+}
+
+priv fn install(version: str) -> Html {
+    let files = release_page(version)
+    facts("install", "After the download", [
+        fact("Windows", [
+            said("Open the file. Windows warns you, because it does not know who made it. Choose More info, then Run anyway.")
+            p([text("There is also a zip to unpack on the "), link(files, "release page"), text(". Or use "), link("https://scoop.sh", "Scoop"), text(":")])
+            command("scoop bucket add bloodetcher https://github.com/Mouhand-Kaddo/scoop-bloodetcher\nscoop install bloodetcher")
+        ])
+        fact("Ubuntu or Debian", [said("Open a terminal in the folder with the file, and run:"), command("sudo apt install ./bloodetcher_*_amd64.deb")])
+        fact("Fedora", [said("Open a terminal in the folder with the file, and run:"), command("sudo dnf install ./bloodetcher-*.x86_64.rpm")])
+        fact("openSUSE Tumbleweed", [said("Open a terminal in the folder with the file, and run:"), command("sudo zypper install --allow-unsigned-rpm ./bloodetcher-*.x86_64.rpm")])
+        fact("Another Linux", [
+            said("Allow the file to run, then start it:"), command("chmod +x BloodEtcher-*.AppImage\n./BloodEtcher-*.AppImage")
+            p([text("Without FUSE, take the .tar.gz from the "), link(files, "release page"), text(".")])
+        ])
+        fact("Check where a file came from", [
+            p([text("With the "), link("https://cli.github.com", "GitHub command"), text(", for any file you got:")])
+            command("gh attestation verify FILE --repo Mouhand-Kaddo/bloodetcher")
+        ])
+    ])
+}
+
+priv fn questions() -> Html {
+    facts("questions", "Common questions", [
+        fact("Why can I not just copy the file onto the stick?", [
+            said("A computer starts only from a stick that is laid out in a certain way. A copied file is just a file. BloodEtcher makes the whole stick.")
+        ])
+        fact("Why does Windows warn me?", [
+            p([
+                text("The files are not signed, so Windows does not know who made them. You can check that a file was built from our source code: "), link("#install", "see the last step"), text(".")
+            ])
+        ])
+        fact("Is there a Mac version?", [p([text("No. "), link("compare/", "See which programs run on a Mac"), text(".")])])
+        fact("What does it cost?", [said("Nothing. There are no ads and no account, and anyone can read the source code.")])
+        fact("How finished is it?", [p([
+            text("Expect rough edges. It is written in "), link("https://blood-lang.org", "Blood")
+            text(", a young language that still changes a lot, and AI agents wrote much of the code. On Windows, it was tried on one computer with Windows 11, not with Windows 10.")
+        ])])
+        fact("The window does not open on Linux", [p([
+            text("It needs a working Vulkan graphics driver. The terminal version does not: run "), code("bloodetcher write"), text(".")
+        ])])
+    ])
+}
+
+pub fn home(version: str) -> Page {
+    let body = group([
+        el("div", [("class", "wide opening")], [
+            el("div", [], [
+                el("h1", [], [text("Put Linux or Windows on a USB stick")])
+                el("p", [("class", "lead")], [
+                    text("Want to install a new system, or try one? BloodEtcher makes a USB stick that your computer can start from, and checks that it came out right. It is free.")
+                ])
+                erases([text("This erases the stick. Copy your files off it first.")])
+            ])
+            picker(version)
+        ])
+        el("div", [("class", "wide")], [Picture {
+            scene: "writing", up: "./", first: true
+            alt: "The BloodEtcher window with three USB sticks. One is being checked at 43%, and two are being written at 61% and 12%."
+        }.shown()])
+        how()
+        safety()
+        guides()
+        features()
+        terminal()
+        install(version)
+        questions()
+    ])
+    Page {
+        path: ""
+        title: "BloodEtcher: put Linux or Windows on a USB stick"
+        description: "Free program for Windows and Linux that makes a bootable USB stick or SD card from an ISO or IMG file, several at once, and checks every one."
+        body
+        data: .Some(software(version))
+    }
+}

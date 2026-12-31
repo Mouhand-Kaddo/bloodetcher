@@ -1,0 +1,65 @@
+namespace site
+
+pub fn windows_usb_on_linux() -> Page {
+    let body = article(
+        "Make a Windows 11 install USB on Linux"
+        "Copying a Windows ISO straight to a stick does not make one that starts. BloodEtcher builds a proper install stick from the same ISO, with nothing to set."
+        [
+            h2("What you need")
+            list([
+                item([link("../#download", "BloodEtcher"), text(" for Linux.")])
+                item([text("The Windows 11 ISO. "), link(MICROSOFT_ISO, "Get it from Microsoft"), text(" under “Disk Image (ISO) for x64 devices”.")])
+                item([text("A USB stick. Microsoft asks for at least 8 GB, but newer ISOs nearly fill that, so take 16 GB.")])
+            ])
+            erases([text("Everything on the stick will be erased.")])
+            h2("With the window")
+            steps([
+                item([text("Open BloodEtcher and choose the ISO.")])
+                item([text("Pick your stick. Check its name and size.")])
+                item([text("Press "), strong("Write"), text(", then "), strong("Erase and write"), text(". It asks for your password.")])
+                item([text("Wait until it says the stick is verified.")])
+            ])
+            said("That is all for most computers. More options has settings for Windows Setup, such as a local account, or an install on a computer without TPM.")
+            Picture {
+                scene: "options-windows", up: "../"
+                alt: "The options for a Windows 11 image. Use the stick to is set to Install Windows. Below are settings such as a local account and skipping the TPM checks."
+            }.shown()
+            h2("Or in a terminal")
+            said("One command. It asks for the stick, shows what it will erase, and waits for your yes:")
+            command("bloodetcher write Win11.iso")
+            h2("Before you install")
+            list([
+                item([text("Unplug all other USB drives. Windows Setup may follow a setup file ("), code("autounattend.xml"), text(") that it finds on one of them.")])
+                item([text("Back up the computer. Windows Setup erases the disk or partition that you choose there.")])
+                item([text("Start the computer from the stick. The key for its start menu is often F12, F11, F9 or Esc.")])
+            ])
+            h2("Why a plain copy does not start")
+            p([
+                text("Most Linux ISOs are made so that a byte-for-byte copy starts from USB. The Windows ISO is not. ")
+                link("https://github.com/balena-io/etcher/blob/master/docs/USER-DOCUMENTATION.md#why-is-my-drive-not-bootable", "Etcher’s guide"), text(" says so too, and the dd command has the same problem.")
+            ])
+            p([
+                text("The files have to go onto a partition that the computer can start from, usually FAT32. That holds no file over 4 GB, and "), code("install.wim")
+                text(" is often larger. BloodEtcher makes the partition, splits that file, and adds the start code for old BIOS computers when the ISO has files for them.")
+            ])
+            h2("Other ways")
+            list([
+                item([link("https://www.ventoy.net/en/doc_start.html", "Ventoy"), text(" starts the ISO from a menu on the stick. Good if you want Linux and Windows on one stick.")])
+                item([
+                    text("By hand: format the stick as FAT32, copy the files over, and split "), code("install.wim"), text(" with "), link("https://wimlib.net/man1/wimsplit.html", "wimlib")
+                    text(". Such a stick starts only computers with UEFI.")
+                ])
+                item([text("On a Windows computer, Microsoft’s own Media Creation Tool is the simplest.")])
+            ])
+            h2("What was tried")
+            said("Sticks made this way started in virtual machines, with old BIOS and with UEFI and Secure Boot. One of them was a real USB stick. No physical computer was tried yet.")
+            p([text("Want Windows to run from the stick itself? "), link("../windows-to-go/", "Here is how"), text(".")])
+        ]
+    )
+    Page {
+        path: "windows-usb-on-linux/"
+        title: "How to make a Windows 11 install USB on Linux"
+        description: "Turn the Windows 11 ISO into a bootable USB stick on Ubuntu, Debian, Fedora and other Linux, with a window or one command. And why dd does not work."
+        body
+    }
+}

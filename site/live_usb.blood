@@ -1,0 +1,62 @@
+namespace site
+
+pub fn live_usb() -> Page {
+    let body = article(
+        "Make a live USB that keeps your files"
+        "A live stick of Ubuntu or Debian forgets everything when it shuts down. Give it some room, and your files and settings are still there next time. This is called persistence."
+        [
+            h2("What you need")
+            list([
+                item([link("../#download", "BloodEtcher"), text(", on Windows or Linux.")])
+                item([
+                    text("An ISO of "), link("https://ubuntu.com/download/desktop", "Ubuntu Desktop"), text(" 22.04 or newer, or of "), link("https://www.debian.org/CD/live/", "Debian Live")
+                    text(" 12 or newer. The Ubuntu Server and Debian installer images cannot do this.")
+                ])
+                item([text("A USB stick with space for the image and your files. For Ubuntu with 8 GB of room, take 16 GB or more.")])
+            ])
+            erases([text("Everything on the stick will be erased.")])
+            h2("With the window")
+            steps([
+                item([text("Open BloodEtcher and choose the ISO. Leave it as it is: a packed one does not work here.")])
+                item([text("Pick your stick. Check its name and size.")])
+                item([text("Open "), strong("More options"), text(". Under "), strong("Room to keep files"), text(", choose a size. Sizes that do not fit are grey.")])
+                item([text("Press "), strong("Write"), text(", then "), strong("Erase and write"), text(".")])
+                item([text("Start the computer from the stick, and choose to try or start the live system as usual.")])
+            ])
+            Picture {
+                scene: "options-linux", up: "../"
+                alt: "The options for an Ubuntu image. Room to keep files offers None, 2, 4, 8 and 16 GB. 32 and 64 GB are grey."
+            }.shown()
+            h2("Or in a terminal")
+            said("One command. It asks for the stick, shows what it will erase, and waits for your yes:")
+            command("bloodetcher write ubuntu.iso --keep-files 8GB")
+            h2("Check that it works")
+            said("Start the live system, save a file on the desktop, and restart from the stick. The file should still be there. Shut down properly before you pull the stick out, or the last changes may be lost.")
+            h2("What it changes")
+            p([
+                text("BloodEtcher adds an ext4 partition after the image, named "), code("writable"), text(" for Ubuntu and "), code("persistence")
+                text(" for Debian. It also adds one word to the start menu that tells the system to use it. The rest of the image stays as it is. ")
+                link("https://live-team.pages.debian.net/live-manual/html/live-manual/customizing-run-time-behaviours.en.html", "The Debian Live manual"), text(" explains the idea.")
+            ])
+            h2("Good to know")
+            list([
+                item([text("The room is not encrypted. Whoever finds the stick can read your files.")])
+                item([text("Writing the stick again erases your files too, so copy them off first.")])
+                item([text("It was tried with Debian 13, Ubuntu 24.04 and Ubuntu 26.04 in virtual machines, where files were kept. No physical computer was tried yet.")])
+                item([text("If you made a Debian stick on Windows, its “verify checksums” entry may report "), code("efi.img"), text(". Windows added a folder of its own there.")])
+            ])
+            h2("Another Linux?")
+            p([
+                text("BloodEtcher can write the stick, but it cannot add room and says so before it erases anything. ")
+                link("https://www.ventoy.net/en/plugin_persistence.html", "Ventoy"), text(" can keep files for more systems, such as Arch and MX Linux. You make a data file and a small settings file for it. ")
+                link("../compare/", "See how the programs compare"), text(".")
+            ])
+        ]
+    )
+    Page {
+        path: "live-usb/"
+        title: "Persistent live USB: Ubuntu or Debian that keeps files"
+        description: "Make an Ubuntu or Debian live USB stick with persistence, so that files and settings survive a restart. Step by step, on Windows or Linux."
+        body
+    }
+}

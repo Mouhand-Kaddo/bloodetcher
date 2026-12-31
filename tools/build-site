@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+cd "$root"
+version=$(packaging/version)
+rm -rf dist/site
+mkdir -p dist/site
+blood run site.main -- site/static dist/site "$version"
+echo "Built dist/site for version $version"

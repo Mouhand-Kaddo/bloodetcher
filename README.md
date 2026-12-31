@@ -4,6 +4,8 @@
 
 Writes operating system images to USB sticks and SD cards on Linux and Windows, several at once, and compares every one with the image afterwards. It has a window and a terminal command.
 
+**[Website, with downloads and guides](https://mouhand-kaddo.github.io/bloodetcher/)**
+
 <img src="docs/writing.png" width="720" alt="BloodEtcher writing one image to several drives">
 
 **Writing erases the whole drive.** BloodEtcher will not let you pick system drives, and it asks before it writes. Still check the name and size of the drive yourself.
@@ -134,6 +136,7 @@ bloodetcher save stick.img --from /dev/sdX       # plans to copy a drive into a 
 | `command` | The terminal commands |
 | `win` | What only Windows can do: raw disks, locks, UAC, formatting as NTFS and UDF, and the file pickers |
 | `app` | The window |
+| `site` | The [website](https://mouhand-kaddo.github.io/bloodetcher/): a program that writes its pages |
 
 ## Tests
 
@@ -150,6 +153,10 @@ tools/benchmark            # speed against Caligula and balena CLI, in a sandbox
 ## Releases
 
 `packaging/build` makes the Linux files in `dist/release` with Docker, on Ubuntu 22.04. `packaging/test/run dist/release debian:13 deb appimage tarball` installs, uses and removes them, inside a sandbox. `packaging/version` prints the version number; `packaging/version 1.2.3` sets it and gives the unreleased changes in `CHANGELOG.md` that heading. `packaging/windows/build.ps1` makes the Windows files on Windows, with Inno Setup. Pushing the tag `v` plus the version number makes both and puts them into a draft release. Starting the `release` workflow by hand builds the files without a release.
+
+## Website
+
+`tools/build-site` writes the pages into `dist/site`, with downloads of the version that `packaging/version` prints. `tools/site-pictures` draws the pictures again after the window has changed; it needs `tools/build`, ImageMagick and `rsvg-convert`. `tools/site-terminal-picture` does the same for the terminal, with files as drives in a hidden desktop; it also needs sway, foot, grim and wtype. The `site` workflow publishes the pages when they change on `master` and when a release is published. It stops if a download is not there yet.
 
 ## Licence
 

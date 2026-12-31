@@ -1,0 +1,127 @@
+namespace site
+
+pub const ADDRESS: str = "https://mouhand-kaddo.github.io/bloodetcher/"
+pub const SOURCE: str = "https://github.com/Mouhand-Kaddo/bloodetcher"
+/// Shows Google Search Console whose site this is. Without it, the owner loses access there.
+priv const GOOGLE_PROOF: str = "c-RjnxYIuvmdYFGw_eXNx-ZGgicoywBe0WRmz7epzqQ"
+/// Shows Bing and other search engines that a note about new pages comes from the owner. It is public: the site has a file of this name that holds it.
+priv const INDEXNOW_KEY: str = "0d15f18b539f4d2937876b49d3e6c882"
+
+pub struct Page {
+    /// Its folder, such as `compare/`. The home page has none.
+    path: str
+    title: str
+    description: str
+    body: Html
+    /// Data that tells search engines what the program is.
+    data: Option<str> = .None
+}
+
+/// How this page reaches the home page.
+priv fn Page.up(page: Page) -> str { if page.path.is_empty() { "./" } else { "../" } }
+
+priv fn Page.menu_link(page: Page, path: str, name: str) -> Html {
+    let to = "${page.up()}$path"
+    if page.path == path { return el("a", [("href", to), ("aria-current", "page")], [text(name)]) }
+    link(to, name)
+}
+
+priv fn Page.header(page: Page) -> Html {
+    let icon = lone("img", [("src", "${page.up()}icon.svg"), ("width", "32"), ("height", "32"), ("alt", "")])
+    el("header", [("class", "wide top")], [
+        el("a", [("class", "home"), ("href", page.up())], [icon, text("BloodEtcher")])
+        el("nav", [("aria-label", "Site")], [
+            link("${page.up()}#install", "Install")
+            link("${page.up()}#guides", "Guides")
+            page.menu_link("compare/", "Compare")
+            link(SOURCE, "GitHub")
+        ])
+    ])
+}
+
+priv fn footer() -> Html {
+    el("footer", [("class", "foot")], [el("div", [("class", "wide")], [
+        said("BloodEtcher is free and open source, under the MIT licence. It is not connected to balena, Microsoft, Canonical, Debian or any other project named here. The drives in the pictures are samples.")
+        p([link(SOURCE, "Source code"), text(" "), link("$SOURCE/issues", "Report a problem")])
+    ])])
+}
+
+priv fn meta(name: str, content: str) -> Html { lone("meta", [("name", name.clone()), ("content", content.clone())]) }
+priv fn shared(property: str, content: str) -> Html { lone("meta", [("property", property.clone()), ("content", content.clone())]) }
+
+priv fn ground(theme: str, color: str) -> Html {
+    lone("meta", [("name", "theme-color"), ("media", "(prefers-color-scheme: $theme)"), ("content", color.clone())])
+}
+
+priv fn Page.head(page: Page, style: str) -> Html {
+    let here = "$ADDRESS${page.path}"
+    let parts: Vec<Html> = [
+        lone("meta", [("charset", "utf-8")])
+        meta("viewport", "width=device-width, initial-scale=1")
+        meta("color-scheme", "light dark")
+        el("title", [], [text(page.title)])
+        meta("description", page.description)
+        lone("link", [("rel", "canonical"), ("href", here.clone())])
+        lone("link", [("rel", "icon"), ("href", "${page.up()}icon.svg"), ("type", "image/svg+xml")])
+        ground("light", "#f8f3ec")
+        ground("dark", "#120e0c")
+        shared("og:type", "website")
+        shared("og:site_name", "BloodEtcher")
+        shared("og:title", page.title)
+        shared("og:description", page.description)
+        shared("og:url", here)
+        shared("og:image", "${ADDRESS}card.png")
+        shared("og:image:width", "1200")
+        shared("og:image:height", "630")
+        shared("og:image:alt", "BloodEtcher writing one image to three USB sticks")
+        meta("twitter:card", "summary_large_image")
+        verbatim("style", [], style)
+    ]
+    if page.path.is_empty() { parts.push(meta("google-site-verification", GOOGLE_PROOF)) }
+    if page.data is .Some(data) { parts.push(verbatim("script", [("type", "application/ld+json")], data)) }
+    el("head", [], parts)
+}
+
+priv fn document(move head: Html, body: [Html]) -> str {
+    let html = el("html", [("lang", "en")], [head, el("body", [], body)])
+    "<!DOCTYPE html>\n${html.markup}\n"
+}
+
+/// The whole file. `style` goes into the page itself, so that nothing has to load before it shows.
+pub fn Page.file(page: Page, style: str) -> str {
+    document(move page.head(style), [
+        el("a", [("class", "skip"), ("href", "#main")], [text("Skip to the text")])
+        page.header()
+        el("main", [("id", "main")], [page.body.clone()])
+        footer()
+    ])
+}
+
+/// A page that is mostly text.
+priv fn article(heading: str, lead: str, rest: [Html]) -> Html {
+    el("article", [("class", "wide text")], [el("h1", [], [text(heading)]), el("p", [("class", "lead")], [text(lead)]), group(rest)])
+}
+
+/// What the web server shows for an address that does not exist. It can be shown at any depth, so its links are whole.
+pub fn missing_page(style: str) -> str {
+    let head = el("head", [], [
+        lone("meta", [("charset", "utf-8")])
+        meta("viewport", "width=device-width, initial-scale=1")
+        meta("color-scheme", "light dark")
+        meta("robots", "noindex")
+        el("title", [], [text("Page not found: BloodEtcher")])
+        lone("link", [("rel", "icon"), ("href", "${ADDRESS}icon.svg"), ("type", "image/svg+xml")])
+        verbatim("style", [], style)
+    ])
+    document(move head, [el("main", [], [article("There is no page here", "The address may be mistyped, or the page has moved.", [
+        p([link(ADDRESS, "Go to the BloodEtcher page")])
+    ])])])
+}
+
+/// The list of pages that search engines read.
+pub fn sitemap(pages: [Page]) -> str {
+    let list = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for page in pages { list.push("<url><loc>$ADDRESS${page.path}</loc></url>\n") }
+    list.push("</urlset>\n")
+    list
+}

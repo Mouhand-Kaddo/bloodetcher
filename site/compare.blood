@@ -1,0 +1,88 @@
+namespace site
+
+priv const ETCHER_DOCS: str = "https://github.com/balena-io/etcher/blob/master/docs/USER-DOCUMENTATION.md"
+priv const RUFUS: str = "https://github.com/pbatard/rufus"
+priv const RUFUS_FAQ: str = "https://github.com/pbatard/rufus/wiki/FAQ"
+priv const VENTOY: str = "https://github.com/ventoy/Ventoy"
+priv const CALIGULA: str = "https://github.com/ifd3f/caligula"
+priv const IMAGER: str = "https://github.com/raspberrypi/rpi-imager"
+priv const IMAGER_DOCS: str = "https://github.com/raspberrypi/documentation/blob/master/documentation/asciidoc/computers/imager/introduction.adoc"
+priv const NOT_LISTED: (str, str) = ("Not listed", "")
+priv const PROGRAMS: [str; 6] = ["BloodEtcher", "balenaEtcher", "Rufus", "Ventoy", "Caligula", "Raspberry Pi Imager"]
+
+/// What each program says about one thing, and where it says so.
+priv fn row(feature: str, claims: [(str, str); 6]) -> Html {
+    let parts: Vec<Html> = [el("th", [("scope", "row")], [text(feature)])]
+    for i in 0..PROGRAMS.len() {
+        let (said, source) = claims[i]
+        parts.push(el("td", [("data-program", PROGRAMS[i].clone())], [if source.is_empty() { text(said) } else { link(source, said) }]))
+    }
+    el("tr", [], parts)
+}
+
+priv fn table() -> Html {
+    let names: Vec<Html> = [el("th", [("scope", "col")], [text("Feature")])]
+    for name in PROGRAMS { names.push(el("th", [("scope", "col")], [text(name)])) }
+    let rows = [
+        row("Runs on", [("Windows, Linux", ""), ("Windows, macOS, Linux", "https://etcher.io/"), ("Windows only", "$RUFUS_FAQ#do-you-plan-to-port-rufus-to-linuxmac-ossome-other-os"), ("Windows, Linux", "https://www.ventoy.net/en/doc_start.html"), ("Linux; macOS with known bugs", "$CALIGULA#platform-support"), ("Windows, macOS, Linux", "$IMAGER#raspberry-pi-imager")])
+        row("Checks what it wrote", [("Yes", ""), ("Yes", "https://etcher.io/"), NOT_LISTED, ("Can check an image file from its start menu", "https://www.ventoy.net/en/doc_checksum.html"), ("Yes", "$CALIGULA#features"), ("Yes", IMAGER_DOCS)])
+        row("Several drives at once", [("Yes", ""), ("Yes", "https://github.com/balena-io/etcher/blob/master/CHANGELOG.md"), NOT_LISTED, NOT_LISTED, NOT_LISTED, NOT_LISTED])
+        row("Many images on one stick", [("No", ""), NOT_LISTED, ("No, and not planned", "$RUFUS_FAQ#do-you-plan-to-add-multiboot-support"), ("Yes, with a menu", "$VENTOY#features"), NOT_LISTED, NOT_LISTED])
+        row("Windows install stick", [("Yes", "../windows-usb-on-linux/"), ("No", "$ETCHER_DOCS#why-is-my-drive-not-bootable"), ("Yes", "$RUFUS#features"), ("Yes, starts the ISO", "$VENTOY#tested-os"), ("Planned", "$CALIGULA/issues/14"), ("No", "$IMAGER/issues/1663")])
+        row("Windows that runs from the stick", [("Yes, but new and little tried", "../windows-to-go/"), NOT_LISTED, ("Yes", "$RUFUS#features"), ("From a VHD file, with a plugin", "https://www.ventoy.net/en/plugin_vhdboot.html"), NOT_LISTED, NOT_LISTED])
+        row("Live Linux that keeps files", [("Ubuntu and Debian", "../live-usb/"), ("No", "$ETCHER_DOCS#how-can-i-configure-persistent-storage"), ("Yes", "$RUFUS#features"), ("Yes, with a data file you make", "https://www.ventoy.net/en/plugin_persistence.html"), NOT_LISTED, NOT_LISTED])
+        row("Finds fake sticks", [("Yes", ""), NOT_LISTED, ("Yes", "$RUFUS#features"), NOT_LISTED, NOT_LISTED, NOT_LISTED])
+        row("On GitHub since", [("2026", SOURCE), ("2015", "https://github.com/balena-io/etcher"), ("2011", RUFUS), ("2020", VENTOY), ("2023", CALIGULA), ("2019", IMAGER)])
+        row("Licence", [("MIT", "$SOURCE/blob/master/LICENSE"), ("Apache 2.0", "https://github.com/balena-io/etcher/blob/master/LICENSE"), ("GPL 3", RUFUS), ("GPL 3", VENTOY), ("GPL 3", CALIGULA), ("Apache 2.0", "$IMAGER/blob/main/license.txt")])
+    ]
+    el("section", [("class", "scroll"), ("tabindex", "0"), ("aria-label", "Comparison table")], [
+        el("table", [], [el("thead", [], [el("tr", [], names)]), el("tbody", [], rows)])
+    ])
+}
+
+priv fn choice(situation: str, answer: [Html]) -> Html {
+    item([strong(situation), el("span", [], answer)])
+}
+
+pub fn compare() -> Page {
+    let body = article(
+        "BloodEtcher and five other USB image writers"
+        "We make BloodEtcher. It is the newest and least tried of these, so we also say when another one is the better choice."
+        [
+            h2("Which one should you use?")
+            el("ul", [("class", "choices")], [
+                choice("You have a Mac", [text("balenaEtcher. Raspberry Pi Imager runs there too.")])
+                choice("You want many ISOs on one stick", [text("Ventoy. You copy the files over and pick one when the computer starts.")])
+                choice("You are on Windows and want the well-tried one", [text("Rufus. It has been around since 2011.")])
+                choice("You have a Raspberry Pi", [text("Raspberry Pi Imager. It downloads the system for you as well.")])
+                choice("You only want a small terminal program", [text("Caligula, on Linux.")])
+                choice("You want to write several sticks at once", [text("BloodEtcher or balenaEtcher.")])
+                choice("You are on Linux and need a Windows stick", [text("BloodEtcher or Ventoy. "), link("../windows-usb-on-linux/", "How to make one")])
+                choice("You are on Linux and want a stick that runs Windows", [text("BloodEtcher, if you can live with something new. "), link("../windows-to-go/", "What to expect")])
+            ])
+            h2("Side by side")
+            table()
+            p([
+                text("Read on "), el("time", [("datetime", "2026-12-31")], [text("December 31, 2026")])
+                text(", from what each project says itself. Each linked answer leads to its source. “Not listed” means we did not find it there, so the program may still do it. Versions: balenaEtcher 2.1.12, Rufus 4.16, Ventoy 1.1.19, Caligula 0.5.0 and Raspberry Pi Imager 2.1.0.")
+            ])
+            h2("Which one is fastest?")
+            said("We have no published measurements, so we make no claim. With most sticks, the stick itself is the slow part.")
+            h2("Where BloodEtcher falls short")
+            list([
+                item([text("It is new, and far fewer people have used it than the others.")])
+                item([text("The sticks it made were started in virtual machines only, not on a physical computer yet.")])
+                item([text("Its Windows files are not signed, so Windows warns about them.")])
+                item([text("There is no version for macOS or for ARM computers.")])
+                item([text("It is written in a language that is still in pre-alpha.")])
+            ])
+            p([link("../#download", "Download BloodEtcher"), text(", or tell us "), link("$SOURCE/issues", "what we got wrong here"), text(".")])
+        ]
+    )
+    Page {
+        path: "compare/"
+        title: "BloodEtcher, balenaEtcher, Rufus and Ventoy compared"
+        description: "Six free USB image writers side by side: BloodEtcher, balenaEtcher, Rufus, Ventoy, Caligula and Raspberry Pi Imager. With sources, and when to use which."
+        body
+    }
+}
