@@ -388,7 +388,8 @@ priv fn why_not_room(bytes: u64, subject: Subject) -> str {
     let most = livestick.most_room(image.packed_size, image.room_reach)
     if livestick.room_for(image.packed_size, bytes, image.room_reach).is_none() { return "With this image the room can be at most ${size_text(most)}. Pick a smaller size." }
     if subject.smallest_drive == 0 || livestick.room_for(image.packed_size, bytes, subject.smallest_drive).is_some() { return "" }
-    "The drive has only ${size_text(livestick.most_room(image.packed_size, subject.smallest_drive))} left beside the image."
+    let left = livestick.most_room(image.packed_size, subject.smallest_drive)
+    if left < livestick.LEAST_ROOM { "The drive is too small to keep files beside this image." } else { "The drive has only ${size_text(left)} left beside the image." }
 }
 
 /// The values to choose from, the automatic one first. Empty for text and for plain yes or no.

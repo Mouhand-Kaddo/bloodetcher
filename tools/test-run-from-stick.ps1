@@ -29,6 +29,18 @@ function Assert-That([bool]$isTrue, [string]$what) {
     if ($isTrue) { Write-Host "ok   $time  $what" } else { Write-Host "FAIL $time  $what"; $failures.Add($what) }
 }
 
+Add-Type -Namespace Own -Name Rights -MemberDefinition '[DllImport("ntdll.dll")] public static extern uint RtlAdjustPrivilege(uint right, bool isOn, bool isForThread, out bool wasOn);'
+
+function Remove-WindowsFiles([string]$folder) {
+    $listAnyFolder = 17
+    $deleteAnyFile = 18
+    $wasOn = $false
+    foreach ($right in $listAnyFolder, $deleteAnyFile) {
+        if ([Own.Rights]::RtlAdjustPrivilege($right, $true, $false, [ref]$wasOn) -ne 0) { throw "Files of Windows are left in $folder" }
+    }
+    Remove-Item $folder -Recurse -Force
+}
+
 function Connect-Own([string]$file) {
     Mount-DiskImage -ImagePath $file -NoDriveLetter | Out-Null
     $disk = Get-Disk -Number (Get-DiskImage -ImagePath $file).Number
@@ -224,7 +236,7 @@ try {
     }
 } finally {
     foreach ($image in @(Get-ChildItem "$Folder\*.vhdx" | ForEach-Object FullName) + $(if ($isMountedHere) { $Iso })) { Dismount-DiskImage -ImagePath $image -ErrorAction SilentlyContinue | Out-Null }
-    Remove-Item $Folder -Recurse -Force
+    Remove-WindowsFiles $Folder
 }
 if ($failures.Count -gt 0) { Write-Host "$($failures.Count) failed"; exit 1 }
 Write-Host 'The stick that Windows runs from is right'

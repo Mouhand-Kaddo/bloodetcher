@@ -126,6 +126,16 @@ test "the least room is the same for the option as for the drive" {
     assert livestick.room_for(0, livestick.LEAST_ROOM, 8 * GB).is_some()
 }
 
+test "a size can be typed the way it is shown" {
+    for (word, bytes) in [("1.5gb", 1_500_000_000u64), ("5.9 gb", 5_900_000_000), ("0.5g", 500_000_000), ("300mb", 300_000_000)] { assert size_named(word, 1000) == .Some(bytes) }
+    for word in ["1.55gb", "1.gb", ".5gb", "1.2.3gb", "0.0gb", "-1gb", "1,5gb", "gb"] { assert size_named(word, 1000) is .None }
+}
+
+test "a drive with next to nothing left is called too small" {
+    let subject = Subject { task: .Write, image: .Some(linux_iso()), smallest_drive: linux_iso().packed_size + 200_000_000 }
+    assert why_not(.KeepFiles(GB), Wishes {}, subject) == "The drive is too small to keep files beside this image."
+}
+
 test "every option is explained in the help" {
     for verb in [Verb.Plan, .Write] {
         for known in FLAGS { assert help_for(verb).contains("  ${known.0} ") }

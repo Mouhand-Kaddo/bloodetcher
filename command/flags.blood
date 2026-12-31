@@ -127,15 +127,19 @@ priv fn with_region(request: Request) -> Request needs { std.sys.Env, std.sys.Fs
     ready
 }
 
-/// Bytes in `4k`, `8gb` or `512`, with `step` between one unit and the next.
+/// Bytes in `4k`, `1.5gb` or `512`, with `step` between one unit and the next.
 priv fn size_named(word: str, step: u64) -> Option<u64> {
     let units = [("k", step), ("m", step * step), ("g", step * step * step)]
     let end = if word.ends_with("ib") { word.len() - 2 } else if word.ends_with("b") { word.len() - 1 } else { word.len() }
     let text = word[0..end].clone()
     for unit in units {
         if text.ends_with(unit.0) {
-            let count = std.num.parse_u64(text[0..text.len() - unit.0.len()].trim()) ?? 0
-            return if count == 0 || count > 1_000_000 { .None } else { .Some(count * unit.1) }
+            let number = text[0..text.len() - unit.0.len()].trim()
+            let parts = std.text.split(number, ".")
+            let count = (try std.num.parse_u64(parts[0])).ok()?
+            let tenths = if parts.len() == 1 { 0u64 } else { (try std.num.parse_u64(parts[1])).ok()? }
+            if parts.len() > 2 || (parts.len() == 2 && parts[1].len() != 1) || count > 1_000_000 || count + tenths == 0 { return .None }
+            return .Some(count * unit.1 + tenths * unit.1 / 10)
         }
     }
     let plain = std.num.parse_u64(text) ?? 0

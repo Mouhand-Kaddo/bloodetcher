@@ -49,6 +49,11 @@ function Add-TestVolume($disk, [string]$kind = 'NTFS') {
     $mount
 }
 
+function Add-GuardedVolume($disk) {
+    $null = Add-TestVolume $disk
+    Get-Partition -DiskNumber $disk.Number | Where-Object Size -GT 20MB | Set-Partition -IsReadOnly $true
+}
+
 function Read-Disk($disk, [int]$count) {
     $handle = [IO.File]::OpenHandle($disk.Path, 'Open', 'Read', 'ReadWrite')
     $stream = [IO.FileStream]::new($handle, 'Read', 0)
@@ -412,15 +417,29 @@ try {
     Test-Swap 'while Windows formats it' '"stage":"Flushing"' @{ task = 'Format'; image = ''; layout = @{ file_system = 'Ntfs' } } $spare.File $digest
     Test-Swap 'while it is saved' ($begun -f 'Writing') @{ task = 'Save'; image = (Join-Path $folder 'swapped.img') } $spare.File $digest
 
+    $bystander = New-TestDisk 'bystander' 64
+    Add-GuardedVolume $bystander
+    $untouched = Get-SettledDigest $bystander
     $guarded = New-TestDisk 'guarded' 128
     foreach ($task in 'write', 'format') {
-        $null = Add-TestVolume $guarded
-        Get-Partition -DiskNumber $guarded.Number | Where-Object Size -GT 20MB | Set-Partition -IsReadOnly $true
+        Add-GuardedVolume $guarded
         $result = if ($task -eq 'write') { Invoke-Write $image @($guarded) } else { Invoke-Task @('format', '--to', $guarded.Path, '--file-system', 'ext4') }
         Assert-That ($result.Exit -eq 0) "$task replaces a read-only partition, as on an Ubuntu stick: $(Get-Problem $result)"
         Assert-Own $guarded.Number $guarded.File
         Clear-Disk -Number $guarded.Number -RemoveData -Confirm:$false -ErrorAction SilentlyContinue
         Remove-Item (Join-Path $folder "mount$($guarded.Number)")
+    }
+    Assert-That ((Get-Digest (Read-Disk $bystander $bystander.Size)) -eq $untouched) 'another disk with a read-only partition keeps every byte'
+
+    Dismount-DiskImage -ImagePath $bystander.File | Out-Null
+    $bystander = Connect-TestDisk $bystander.File -ReadOnly
+    $untouched = Get-SettledDigest $bystander
+    foreach ($wishes in @{ image = $image }, @{ image = ''; task = 'Format'; layout = @{ file_system = 'Ext4' } }) {
+        $worker = Start-Work ($wishes + @{ verify = $true; eject = $false; practice_dir = ''; max_bytes_per_second = 0; targets = @(Get-Target $bystander) })
+        $said = $worker.StandardOutput.ReadToEnd()
+        $worker.WaitForExit()
+        $isSame = (Get-Digest (Read-Disk $bystander $bystander.Size)) -eq $untouched
+        Assert-That ($said -match 'This drive is write-protected' -and $said -match '"succeeded":0' -and $isSame) "the writer itself refuses a write-protected disk with a read-only partition: $(($said -split "`n")[0])"
     }
 
     $limited = New-TestDisk 'limited' 512

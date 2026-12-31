@@ -18,6 +18,7 @@ typedef struct Slot {
     volatile LONG is_taken;
     HANDLE handle;
     BOOL is_disk;
+    SRWLOCK first_write;
     volatile LONG is_written;
     uint32_t number;
     uint64_t arrival;
@@ -153,15 +154,22 @@ static uint32_t drop_read_only_partitions(const Slot *own) {
     return 0;
 }
 
+static uint32_t prepare_first_write(Slot *own) {
+    if (InterlockedCompareExchange(&own->is_written, 0, 0)) return 0;
+    AcquireSRWLockExclusive(&own->first_write);
+    uint32_t status = own->is_written ? 0 : drop_read_only_partitions(own);
+    if (!status) InterlockedExchange(&own->is_written, 1);
+    ReleaseSRWLockExclusive(&own->first_write);
+    return status;
+}
+
 uint32_t bloodetcher_write(uint32_t slot, uint64_t at, const uint8_t *bytes, size_t len, uint32_t *moved) {
     OVERLAPPED order = {.Offset = (DWORD)at, .OffsetHigh = (DWORD)(at >> 32), .hEvent = event_of_thread()};
     *moved = 0;
     if (slot >= SLOTS || !slots[slot].is_disk || !order.hEvent || len > MAXDWORD) return ERROR_INVALID_HANDLE;
     HANDLE disk = slots[slot].handle;
-    if (!InterlockedExchange(&slots[slot].is_written, 1)) {
-        uint32_t status = drop_read_only_partitions(&slots[slot]);
-        if (status) return status;
-    }
+    uint32_t status = prepare_first_write(&slots[slot]);
+    if (status) return status;
     return finish_transfer(disk, WriteFile(disk, bytes, (DWORD)len, NULL, &order), &order, moved);
 }
 

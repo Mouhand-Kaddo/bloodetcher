@@ -3,6 +3,7 @@ namespace engine
 priv const KEEPS_NOTHING: str = "This image cannot keep files on the stick. Only live images of Ubuntu 22.04 or newer and Debian 12 or newer can, as .iso files that are not packed. Set the room to keep files to none, or pick another image."
 priv const LITTLE_ROOM: str = "The room to keep files has to be at least ${livestick.LEAST_ROOM / 1_000_000} MB. Pick a larger size."
 priv const KEEPING_SECTORS: str = "This drive stores data in a way that live Linux sticks cannot use. Pick another drive."
+priv const NO_ROOM: str = "This drive is too small to keep files beside this image. Pick a larger drive."
 priv const LEAST_GAP: u64 = MEBIBYTE
 
 /// What turns a written live image into one that keeps files: the changed parts of the image, and the room after it.
@@ -43,7 +44,9 @@ priv fn room_problem(drive: etch.Drive, keeping: Keeping) -> str needs { std.sys
     if blank.sector_of(drive) != 512 { return KEEPING_SECTORS }
     let live = keeping.live
     let .Some(room) = livestick.room_for(live.size, keeping.wished, drive.size) else {
-        return "This drive has room to keep at most ${rounded_down(livestick.most_room(live.size, drive.size))} beside the image. Pick a smaller size or a larger drive."
+        let most = livestick.most_room(live.size, drive.size)
+        if most < livestick.LEAST_ROOM { return NO_ROOM }
+        return "This drive has room to keep at most ${rounded_down(most)} beside the image. Pick a smaller size or a larger drive."
     }
     let is_possible = live.table(room, drive.size, b"").is_some() && (try ext4.Volume.plan(room_recipe(live.family, room.len))).is_ok()
     if is_possible { "" } else { "With this image the room to keep files can be at most ${rounded_down(livestick.most_room(live.size, std.num.min(drive.size, live.reach())))}. Pick a smaller size." }
