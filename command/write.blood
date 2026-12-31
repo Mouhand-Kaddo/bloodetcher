@@ -40,7 +40,7 @@ priv fn run_guided(request: Request) -> u8
     let ready = walk_through(mut screen, watcher, request)?
     let plan = make_plan(ready)?
     if ready.plan != .Some(plan.id.clone()) {
-        fail failure(EXIT_PLAN, "plan_changed", "Nothing was written. The image or a drive changed after you agreed. Start again.")
+        fail failure(EXIT_PLAN, "plan_changed", "Nothing was changed. The image or a drive changed after you agreed. Start again.")
     }
     write_agreed(plan, ready, watcher, mut screen, true)?
 }
@@ -56,16 +56,16 @@ priv fn write_as_planned(request: Request) -> u8
     let plan = make_plan(request)?
     plan.check(request)?
     let .Some(agreed) = request.plan.clone() else {
-        return show_unagreed(plan, failure(EXIT_PLAN, "plan_needed", "Nothing was written. Show this plan to the user first, then run ${task_name(plan.task)} again with its id."), request.json)
+        return show_unagreed(plan, failure(EXIT_PLAN, "plan_needed", "Nothing was changed. Show this plan to the user first, then run ${task_name(plan.task)} again with its id."), request.json)
     }
     if agreed != plan.id {
-        return show_unagreed(plan, failure(EXIT_PLAN, "plan_changed", "Nothing was written. The image, a drive or an option changed since that plan was made. Check the new plan."), request.json)
+        return show_unagreed(plan, failure(EXIT_PLAN, "plan_changed", "Nothing was changed. The image, a drive or an option changed since that plan was made. Check the new plan."), request.json)
     }
     if plan.is_unusual() && !request.allow_unusual {
-        fail failure(EXIT_UNSAFE, "unusual_drive", "Nothing was written. A drive is built in or very large. Check that it is the right one, then add --allow-unusual.")
+        fail failure(EXIT_UNSAFE, "unusual_drive", "Nothing was changed. A drive is built in or very large. Check that it is the right one, then add --allow-unusual.")
     }
     let watcher = std.sys.Signals.open(if std.os.target() is .Windows { [.Int, .Term, .Quit] } else { [.Int, .Term] }) catch {
-        std.sys.IoError { .. } => fail failure(EXIT_FAILED, "writer_unavailable", "Nothing was written, because Ctrl+C could not be set up. Try again.")
+        std.sys.IoError { .. } => fail failure(EXIT_FAILED, "writer_unavailable", "Nothing was changed, because Ctrl+C could not be set up. Try again.")
     }
     defer close_watcher(move watcher)
     let screen = closed_screen()
@@ -131,7 +131,7 @@ priv fn prepare(plan: Plan, image: etch.Image, request: Request, watcher: std.sy
             show_progress(mut screen, mut view, mut board, now_ns)
         }
         !view.wants_stop && !is_asked_to_stop(watcher)
-    }) catch { source.Unreadable { message } => fail failure(EXIT_FAILED, "unpack_failed", "Nothing was written. $message") }
+    }) catch { source.Unreadable { message } => fail failure(EXIT_FAILED, "unpack_failed", "Nothing was changed. $message") }
     let .Some(unpacked) = made else { fail stopped_early() }
     unpacked
 }
@@ -191,7 +191,7 @@ priv fn carry_out(plan: Plan, job: etch.Job, request: Request, watcher: std.sys.
     }
     if route is .Sudo && can_type && !Helper.unlock_sudo() {
         if is_asked_to_stop(watcher) { fail stopped_early() }
-        fail failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because sudo did not accept a password.")
+        fail failure(EXIT_PERMISSION, "permission_refused", "Nothing was changed, because sudo did not accept a password.")
     }
     if is_asked_to_stop(watcher) { fail stopped_early() }
     let is_elsewhere = route is .Pkexec | .Uac
@@ -281,11 +281,11 @@ priv fn unstartable(route: Route) -> Failure {
 /// Explains a writer that ended without a single report, which nearly always means it never got permission.
 priv fn silent_ending(route: Route, ended: Ended, task: etch.Task) -> Failure {
     match route {
-        .Uac if ended.exit == .Code(PKEXEC_DISMISSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because administrator rights were not given.")
-        .Uac if ended.exit == .Code(PKEXEC_REFUSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because Windows did not start the writer as administrator. Try again from the desktop.")
-        .Pkexec if ended.exit == .Code(PKEXEC_DISMISSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because the password prompt was closed.")
-        .Pkexec if ended.exit == .Code(PKEXEC_REFUSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because permission was refused or no password prompt is running on this desktop. Try --elevate sudo in a terminal.")
-        .Sudo | .Doas if ended.exit == .Code(1) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was written, because permission was refused, or a password is needed and there is no terminal to type it in. Ask the user to run this command in their own terminal, or use --elevate pkexec on a desktop.")
+        .Uac if ended.exit == .Code(PKEXEC_DISMISSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was changed, because administrator rights were not given.")
+        .Uac if ended.exit == .Code(PKEXEC_REFUSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was changed, because Windows did not start the writer as administrator. Try again from the desktop.")
+        .Pkexec if ended.exit == .Code(PKEXEC_DISMISSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was changed, because the password prompt was closed.")
+        .Pkexec if ended.exit == .Code(PKEXEC_REFUSED) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was changed, because permission was refused or no password prompt is running on this desktop. Try --elevate sudo in a terminal.")
+        .Sudo | .Doas if ended.exit == .Code(1) => failure(EXIT_PERMISSION, "permission_refused", "Nothing was changed, because permission was refused, or a password is needed and there is no terminal to type it in. Ask the user to run this command in their own terminal, or use --elevate pkexec on a desktop.")
         _ => failure(EXIT_FAILED, "writer_stopped", "The writer stopped without saying why. ${next_try(task)}${complaint_of(ended)}")
     }
 }

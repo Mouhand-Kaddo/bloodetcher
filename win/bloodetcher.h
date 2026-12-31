@@ -33,6 +33,7 @@ uint32_t describe_disk(HANDLE disk, uint32_t number, Facts *facts);
 uint32_t bloodetcher_describe(uint32_t number, Facts *facts);
 uint32_t disk_number_of(HANDLE device, uint32_t *number);
 uint32_t number_of_open_disk(uint32_t slot, uint32_t *number);
+uint32_t bloodetcher_media(uint32_t slot, uint64_t *arrival, uint32_t *changes);
 uint32_t find_only_volume(uint32_t number, wchar_t *path);
 uint32_t find_disk_node(uint32_t number, DWORD *node);
 uint32_t hold_volumes_of(uint32_t number, HANDLE *held, uint32_t room, uint32_t *count);

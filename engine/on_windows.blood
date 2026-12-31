@@ -82,15 +82,22 @@ priv fn files_probed_for(process: str, path: str) -> Vec<std.sys.FileId> needs {
 }
 
 /// Has a second copy of this program do the formatting, so that Windows taking forever cannot hold up the writer.
-priv fn have_windows_format(drive: etch.Drive, shape: blank.Shape) needs { std.sys.Process } fails { Setback } {
+priv fn have_windows_format(drive: etch.Drive, shape: blank.Shape) needs { std.sys.Process, std.sys.Fs } fails { Setback } {
     let order = FormatOrder {
         target: etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
         is_ntfs: shape.file_system is .Ntfs, cluster: if shape.file_system is .Ntfs { shape.cluster } else { 0 }, label: shape.label.clone()
         autorun: if shape.is_branded { shape.autorun() } else { [] }
     }
     if is_carried_out(order, FORMAT_NS) { return }
+    if !is_still_listed(order.target) { fail Setback.Swapped }
     let failure = Setback.Broken { message: NOT_FORMATTED }
     fail if is_carried_out(FormatOrder { is_undo: true, ..order }, UNDO_NS) { failure } else { left_unsafe(failure) }
+}
+
+/// Whether the disk is still plugged in with the same card, or cannot be looked up.
+priv fn is_still_listed(target: etch.Target) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let listed = drives.list() catch { drives.Unavailable { .. } => return true }
+    (try drives.confirm_reading(target, listed, "")).is_ok()
 }
 
 priv fn is_carried_out(order: FormatOrder, longest_ns: u64) -> bool needs { std.sys.Process } {
@@ -120,6 +127,9 @@ pub fn format_disk(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
     provide { win.Disks } { carry_out(order_text) }
 }
 
+/// Whether the disk open as `fd` says for certain that it is the one counted as `sequence`.
+priv fn still_holds(fd: std.os.Fd, sequence: u64) -> bool needs { win.Win32 } { win.disk_sequence(fd) == .Some(sequence) }
+
 /// The disk stays open from before it is confirmed until the end. Once it is gone the descriptor fails, also when another disk has its number by then.
 priv fn carry_out(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
     try {
@@ -127,13 +137,16 @@ priv fn carry_out(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
         let (fd, disk) = win.open_disk(order.target.path, false)?
         defer std.sys.Fs.close_quiet(move fd)
         let drive = drives.confirm(order.target, [drives.to_windows_drive(disk)])?
-        if order.is_undo { return blank_disk(drive) }
-        let folder = win.format_volume(fd, order.is_ntfs, order.cluster, order.label)?
+        let sequence = order.target.sequence
+        if order.is_undo { return still_holds(fd, sequence) && blank_disk(drive) }
+        let folder = win.format_volume(fd, sequence, order.is_ntfs, order.cluster, order.label)?
         if !order.autorun.is_empty() {
+            if !still_holds(fd, sequence) { return false }
             std.sys.Fs.write("${folder}autorun.inf", order.autorun)?
+            if !still_holds(fd, sequence) { return false }
             std.sys.Fs.write("${folder}DRIVE.ICO", blank.icon_file())?
         }
-        win.flush_volume(fd) && win.disk_sequence(fd) is .Some(counted) && counted == order.target.sequence
+        win.flush_volume(fd, sequence) && still_holds(fd, sequence)
     } catch { std.json.Bad { .. } | std.sys.IoError { .. } | drives.Unavailable { .. } => false }
 }
 

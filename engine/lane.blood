@@ -11,9 +11,9 @@ priv const SLOW_SETTLE_NS: u64 = 200_000_000
 priv const TICK_NS: u64 = 50_000_000
 priv const REPORT_NS: u64 = 100_000_000
 priv const NOT_BLANKED: str = "Do not use this drive: it may look finished, but it is not. Erase it first."
-priv const SWAPPED: str = "The card or drive was swapped. Nothing more was written to it."
+priv const SWAPPED: str = "The card or drive was swapped or unplugged. Nothing more was written to it."
 priv const SWAPPED_MIDWAY: str = "$SWAPPED Do not use the one that was taken out: it is not finished."
-priv const SWAPPED_WHILE_SAVING: str = "The card or drive was swapped, so no file was made. Leave it in and start again."
+priv const SWAPPED_WHILE_SAVING: str = "The card or drive was swapped or unplugged, so no file was made. Leave it in and start again."
 priv const TOO_BIG: str = "The image is bigger than this drive. Pick a larger drive."
 
 /// A drive that passed every check and is open for writing.

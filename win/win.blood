@@ -14,8 +14,11 @@ priv const PATH_BYTES: u64 = 131_072
 priv const ERROR_CANCELLED: u32 = 1223
 priv const ERROR_TIMEOUT: u32 = 1460
 priv const ERROR_NOT_READY: u32 = 21
+priv const ERROR_DISK_GONE: u32 = 55
+priv const ERROR_NO_SUCH_DEVICE: u32 = 433
 priv const ERROR_MEDIA_CHANGED: u32 = 1110
 priv const ERROR_NO_MEDIA: u32 = 1112
+priv const ERROR_NOT_CONNECTED: u32 = 1167
 
 @repr(C)
 priv struct Facts {
@@ -84,9 +87,9 @@ pub shareable extern service Win32 {
     @target(os: "windows")
     priv fn fleeting_file(folder: [u8], mut into: [u8], mut len: u32) -> u32 = "bloodetcher_fleeting_file"
     @target(os: "windows")
-    priv fn format_volume(slot: u32, is_ntfs: u32, cluster: u32, label: [u8], mut into: [u8], mut len: u32) -> u32 = "bloodetcher_format_volume"
+    priv fn format_volume(slot: u32, sequence: u64, is_ntfs: u32, cluster: u32, label: [u8], mut into: [u8], mut len: u32) -> u32 = "bloodetcher_format_volume"
     @target(os: "windows")
-    priv fn flush_volume(slot: u32) -> u32 = "bloodetcher_flush_volume"
+    priv fn flush_volume(slot: u32, sequence: u64) -> u32 = "bloodetcher_flush_volume"
     @target(os: "windows")
     priv fn downloads_folder(mut into: [u8], mut len: u32) -> u32 = "bloodetcher_downloads_folder"
     @target(os: "windows")
@@ -172,7 +175,7 @@ pub fn hold_volumes(fd: std.os.Fd) needs { Win32 } fails { std.sys.IoError } {
     } else { fail not_here() }
 }
 
-/// What `drives.Disk` counts for the disk open as `fd`, asked anew. A card that is out or was just changed counts as another disk.
+/// What `drives.Disk` counts for the disk open as `fd`, asked anew. A disk that is unplugged, and a card that is out or was just changed, count as another disk.
 /// Nothing when the disk does not say.
 pub fn disk_sequence(fd: std.os.Fd) -> Option<u64> needs { Win32 } {
     if std.os.target() is .Windows {
@@ -181,7 +184,7 @@ pub fn disk_sequence(fd: std.os.Fd) -> Option<u64> needs { Win32 } {
         let changes: u32 = 0
         match Win32.media(slot, mut arrival, mut changes) {
             0 => .Some(drives.sequence_of(arrival, changes))
-            ERROR_NOT_READY | ERROR_MEDIA_CHANGED | ERROR_NO_MEDIA => .Some(std.u64.MAX)
+            ERROR_NOT_READY | ERROR_MEDIA_CHANGED | ERROR_NO_MEDIA | ERROR_DISK_GONE | ERROR_NO_SUCH_DEVICE | ERROR_NOT_CONNECTED => .Some(std.u64.MAX)
             _ => .None
         }
     } else { .None }
@@ -379,22 +382,22 @@ pub fn fleeting_file(folder: str) -> Option<str> needs { Win32 } {
     } else { .None }
 }
 
-/// Has Windows make a new file system, NTFS or UDF, on the only volume of the disk open as `fd`. Answers the folder that opens it.
-pub fn format_volume(fd: std.os.Fd, is_ntfs: bool, cluster: u64, label: str) -> str needs { Win32 } fails { std.sys.IoError } {
+/// Has Windows make a new file system, NTFS or UDF, on the only volume of the disk open as `fd`, as long as `disk_sequence` stays `sequence`. Answers the folder that opens it.
+pub fn format_volume(fd: std.os.Fd, sequence: u64, is_ntfs: bool, cluster: u64, label: str) -> str needs { Win32 } fails { std.sys.IoError } {
     if std.os.target() is .Windows {
         let .Some(slot) = slot_in(fd) else { fail std.sys.io_of(std.os.EBADF, "") }
         let bytes: Vec<u8> = Vec.filled(PATH_BYTES, 0)
         let len: u32 = 0
-        let status = Win32.format_volume(slot, if is_ntfs { 1 } else { 0 }, cluster.to_u32(), std.bytes.of_str(label), mut bytes, mut len)
+        let status = Win32.format_volume(slot, sequence, if is_ntfs { 1 } else { 0 }, cluster.to_u32(), std.bytes.of_str(label), mut bytes, mut len)
         if status != 0 { fail refused(status) }
         std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()])
     } else { fail not_here() }
 }
 
 /// Sends everything that Windows still holds back for the only volume of the disk open as `fd`.
-pub fn flush_volume(fd: std.os.Fd) -> bool needs { Win32 } {
+pub fn flush_volume(fd: std.os.Fd, sequence: u64) -> bool needs { Win32 } {
     if std.os.target() is .Windows {
         let .Some(slot) = slot_in(fd) else { return false }
-        Win32.flush_volume(slot) == 0
+        Win32.flush_volume(slot, sequence) == 0
     } else { false }
 }

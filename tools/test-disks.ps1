@@ -38,11 +38,11 @@ function Connect-TestDisk([string]$file, [switch]$ReadOnly) {
     [pscustomobject]@{ File = $file; Number = $number; Path = "\\.\PhysicalDrive$number"; Size = (Get-Disk -Number $number).Size }
 }
 
-function Add-TestVolume($disk) {
+function Add-TestVolume($disk, [string]$kind = 'NTFS') {
     Assert-Own $disk.Number $disk.File
     Initialize-Disk -Number $disk.Number -PartitionStyle GPT
     $partition = New-Partition -DiskNumber $disk.Number -UseMaximumSize
-    $partition | Format-Volume -FileSystem NTFS -NewFileSystemLabel 'BLOODTEST' | Out-Null
+    $partition | Format-Volume -FileSystem $kind -NewFileSystemLabel 'BLOODTEST' | Out-Null
     $mount = Join-Path $folder "mount$($disk.Number)"
     New-Item -ItemType Directory $mount | Out-Null
     $partition | Add-PartitionAccessPath -AccessPath $mount
@@ -142,6 +142,47 @@ function Start-Save([string]$file, $disk, [int]$caller) {
     $writer.StandardInput.Close()
     $writer.WaitForExit()
     $heard -join "`n"
+}
+
+function Start-Work($job) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Program, '--writer')
+    $start.RedirectStandardInput = $start.RedirectStandardOutput = $true
+    $start.Environment['BLOODETCHER_CALLER'] = (Get-Process explorer | Select-Object -First 1).Id
+    $worker = [Diagnostics.Process]::Start($start)
+    $worker.StandardInput.WriteLine(($job | ConvertTo-Json -Compress -Depth 5))
+    $worker.StandardInput.Flush()
+    $worker
+}
+
+function Start-Format($target, [bool]$isUndo) {
+    $start = [Diagnostics.ProcessStartInfo]::new($Program)
+    $start.ArgumentList.Add('--format-disk')
+    $start.ArgumentList.Add((@{ target = $target; is_ntfs = $true; cluster = 0; label = 'WRONG'; autorun = @(1); is_undo = $isUndo } | ConvertTo-Json -Compress))
+    [Diagnostics.Process]::Start($start)
+}
+
+function Get-Target($disk) {
+    $facts = (& $Program --list-disks | ConvertFrom-Json).disks | Where-Object number -EQ $disk.Number
+    @{ path = $disk.Path; serial = $facts.serial.Trim(); size = $facts.size; sequence = $facts.arrival + $facts.media_changes }
+}
+
+function Test-Swap([string]$moment, [string]$cue, $wishes, [string]$spare, [string]$digest, $companion) {
+    $leaving = New-TestDisk "swap-$([Guid]::NewGuid())" 64
+    $job = @{ image = $image; verify = $true; eject = $false; practice_dir = ''; max_bytes_per_second = 40 * $MiB; targets = @(Get-Target $leaving) }
+    foreach ($wish in $wishes.Keys) { $job[$wish] = $wishes[$wish] }
+    if ($companion) { $job.targets += Get-Target $companion }
+    $worker = Start-Work $job
+    do { $line = $worker.StandardOutput.ReadLine() } while ($null -ne $line -and $line -notmatch $cue)
+    if ($job['task'] -eq 'Format') { Start-Sleep -Milliseconds 300 }
+    $isWorking = $null -ne $line
+    Dismount-DiskImage -ImagePath $leaving.File | Out-Null
+    $coming = Connect-TestDisk $spare
+    $said = $worker.StandardOutput.ReadToEnd()
+    $worker.WaitForExit()
+    $isUntouched = (Get-Digest (Read-Disk $coming $coming.Size)) -eq $digest
+    Dismount-DiskImage -ImagePath $spare | Out-Null
+    $told = if ($said -match '"target":0,"message":"([^"]*)"') { $Matches[1] } else { $said }
+    Assert-That ($isWorking -and $isUntouched -and $told -match 'was swapped' -and -not (Test-Path (Join-Path $folder 'swapped.img'))) "a disk swapped $moment is noticed and the new one is left alone: disk $($leaving.Number), then $($coming.Number), $told"
 }
 
 New-Item -ItemType Directory $folder | Out-Null
@@ -283,22 +324,47 @@ try {
     Dismount-DiskImage -ImagePath $bare.File | Out-Null
 
     $coming = New-TestDisk 'coming' 64
-    Set-Content (Join-Path (Add-TestVolume $coming) 'precious.txt') 'precious'
+    Set-Content (Join-Path (Add-TestVolume $coming 'FAT32') 'precious.txt') 'precious'
+    Dismount-DiskImage -ImagePath $coming.File | Out-Null
+    $coming = Connect-TestDisk $coming.File
+    $before = Get-Digest (Read-Disk $coming $coming.Size)
+    foreach ($isUndo in $false, $true) {
+        foreach ($count in 'one more', 'unknown') {
+            $target = Get-Target $coming
+            $target.sequence = if ($count -eq 'unknown') { 0 } else { $target.sequence + 1 }
+            $formatter = Start-Format $target $isUndo
+            $isOver = $formatter.WaitForExit(45000)
+            $isSame = (Get-Digest (Read-Disk $coming $coming.Size)) -eq $before
+            Assert-That ($isOver -and $formatter.ExitCode -ne 0 -and $isSame) "nothing is $(if ($isUndo) { 'blanked' } else { 'formatted' }) when the count of the disk is $count"
+        }
+    }
     Dismount-DiskImage -ImagePath $coming.File | Out-Null
     $leaving = New-TestDisk 'leaving' 64
-    $facts = (& $Program --list-disks | ConvertFrom-Json).disks | Where-Object number -EQ $leaving.Number
-    $target = @{ path = $leaving.Path; serial = $facts.serial.Trim(); size = $facts.size; sequence = $facts.arrival + $facts.media_changes }
-    $start = [Diagnostics.ProcessStartInfo]::new($Program)
-    $start.ArgumentList.Add('--format-disk')
-    $start.ArgumentList.Add((@{ target = $target; is_ntfs = $true; cluster = 0; label = 'WRONG'; autorun = @() } | ConvertTo-Json -Compress))
-    $formatter = [Diagnostics.Process]::Start($start)
+    $formatter = Start-Format (Get-Target $leaving) $false
     Start-Sleep 2
     $isWaiting = -not $formatter.HasExited
     Dismount-DiskImage -ImagePath $leaving.File | Out-Null
     $coming = Connect-TestDisk $coming.File
     $isOver = $formatter.WaitForExit(45000)
-    $volume = Get-Partition -DiskNumber $coming.Number | Get-Volume | Where-Object FileSystemLabel
-    Assert-That ($isWaiting -and $isOver -and $formatter.ExitCode -ne 0 -and $volume.FileSystemLabel -eq 'BLOODTEST') "a disk that takes the place of the one to format keeps its files: disk $($leaving.Number), then $($coming.Number) called $($volume.FileSystemLabel)"
+    $isSame = (Get-Digest (Read-Disk $coming $coming.Size)) -eq $before
+    Assert-That ($isWaiting -and $isOver -and $formatter.ExitCode -ne 0 -and $isSame) "a disk that takes the place of the one to format stays byte for byte the same: disk $($leaving.Number), then $($coming.Number)"
+
+    $spare = New-TestDisk 'spare' 64
+    $noise = [byte[]]::new($spare.Size)
+    [Random]::new(8).NextBytes($noise)
+    $handle = [IO.File]::OpenHandle($spare.Path, 'Open', 'ReadWrite', 'ReadWrite')
+    [IO.RandomAccess]::Write($handle, $noise, 0)
+    $handle.Dispose()
+    $digest = Get-Digest $noise
+    Dismount-DiskImage -ImagePath $spare.File | Out-Null
+    $begun = '"stage":"{0}","bytes":\d{{7}}'
+    Test-Swap 'during the drive test' ($begun -f 'Testing') @{ surface_passes = 1 } $spare.File $digest
+    Test-Swap 'while it waits for a slower one' '"target":0,"stage":"Testing","bytes":(\d+),"total":\1,' @{ surface_passes = 1 } $spare.File $digest $second
+    Test-Swap 'while it is written' ($begun -f 'Writing') @{} $spare.File $digest
+    Test-Swap 'while it is checked' ($begun -f 'Verifying') @{} $spare.File $digest
+    Test-Swap 'while Windows formats it' '"stage":"Flushing"' @{ task = 'Format'; image = ''; layout = @{ file_system = 'Ntfs' } } $spare.File $digest
+    Test-Swap 'while it is saved' ($begun -f 'Writing') @{ task = 'Save'; image = (Join-Path $folder 'swapped.img') } $spare.File $digest
+
     $limited = New-TestDisk 'limited' 512
     $mount = Add-TestVolume $limited
     $said = Start-Save (Join-Path $mount 'mounted.img') $first $explorer

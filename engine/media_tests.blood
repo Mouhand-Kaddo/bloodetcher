@@ -75,8 +75,17 @@ priv fn run_with_swap(job: etch.Job, cue: u64, is_polled: bool) -> (bool, Witnes
     provide { CardReader, CardMedia } { run_job(job, .None)? }
 }
 
-/// Swaps the card at places all over the job and answers where that went unnoticed or did harm.
+/// Swaps the card at places all over the job and answers where that went unnoticed or did harm, whether or not the system polls the reader.
 priv fn weak_spots(job: etch.Job) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
+{
+    let weak = weak_spots_of(job, true)?
+    weak.append_move(weak_spots_of(job, false)?)
+    weak
+}
+
+/// How many commands a job takes depends on the transfer size that was quickest, so a late swap may come after the end. Most of them must take place.
+priv fn weak_spots_of(job: etch.Job, is_polled: bool) -> Vec<str>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc } fails { std.sys.IoError }
 {
     let path = job.targets[0].path
@@ -87,17 +96,22 @@ priv fn weak_spots(job: etch.Job) -> Vec<str>
     if !is_success || commands < 4 { weak.push("no swap: $commands") }
     if job.task is .Save { std.sys.Fs.remove(job.image)? }
     let points = std.num.min(commands, SWAP_POINTS)
+    let swaps: u64 = 0
     for i in 0..points {
         let cue = 1 + i * (commands - 1) / (points - 1)
-        for is_polled in [true, false] {
-            let (_, witnessed) = run_with_swap(job, cue, is_polled)?
-            let is_told = failure_of(witnessed, 0).contains("was swapped")
-            let is_kept_out = job.task is .Save && (try std.sys.Fs.exists(job.image)) == .Ok(false)
-            let is_right = outcome(witnessed) == (others, 1, false) && is_told && !has(path, "harmed") && (is_kept_out || !(job.task is .Save))
-            if !is_right { weak.push("after $cue of $commands, polled $is_polled, harmed ${has(path, "harmed")}: ${failure_of(witnessed, 0)}") }
-            if job.task is .Save && !is_kept_out { std.sys.Fs.remove(job.image)? }
+        let (is_finished, witnessed) = run_with_swap(job, cue, is_polled)?
+        if is_finished && !has(path, "swapped") {
+            if job.task is .Save { std.sys.Fs.remove(job.image)? }
+            continue
         }
+        swaps += 1
+        let is_told = failure_of(witnessed, 0).contains("was swapped")
+        let is_kept_out = job.task is .Save && (try std.sys.Fs.exists(job.image)) == .Ok(false)
+        let is_right = outcome(witnessed) == (others, 1, false) && is_told && !has(path, "harmed") && (is_kept_out || !(job.task is .Save))
+        if !is_right { weak.push("after $cue of $commands, polled $is_polled, harmed ${has(path, "harmed")}: ${failure_of(witnessed, 0)}") }
+        if job.task is .Save && !is_kept_out { std.sys.Fs.remove(job.image)? }
     }
+    if swaps < points / 2 { weak.push("only $swaps of $points swaps took place") }
     weak
 }
 
@@ -109,6 +123,11 @@ priv fn small_job(dir: str) -> etch.Job needs { std.sys.Fs } fails { std.sys.IoE
     make_drives(dir, [6 * MEBIBYTE, 6 * MEBIBYTE])?
     std.sys.Fs.write("$dir/image.img", pattern(3 * MEBIBYTE))?
     in_order(job_for(dir, 2)?)
+}
+
+priv fn one_windows_stick(dir: str) -> etch.Job needs { std.sys.Fs } fails { std.sys.IoError } {
+    let job = in_order(windows_job(dir)?)
+    etch.Job { layout: etch.Layout { firmware: .Uefi, full_format: true }, targets: [job.targets[0].clone()], ..job.clone() }
 }
 
 @target(os: "linux")
@@ -139,12 +158,22 @@ test "a card swapped at any moment of a drive test is left alone" {
 }
 
 @target(os: "linux")
-test "a card swapped at any moment of making a Windows stick is left alone" {
+@timeout(ms: 120_000)
+test "a card swapped at any moment of making a Windows stick is left alone when the system polls the reader" {
     provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("etch")?
         defer std.test.TempDir.close_quiet(move dir)
-        let job = in_order(windows_job(dir.path())?)
-        assert weak_spots(etch.Job { layout: etch.Layout { firmware: .Uefi, full_format: true }, ..job.clone() })? == []
+        assert weak_spots_of(one_windows_stick(dir.path())?, true)? == []
+    }
+}
+
+@target(os: "linux")
+@timeout(ms: 120_000)
+test "a card swapped at any moment of making a Windows stick is left alone when the system does not poll the reader" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        assert weak_spots_of(one_windows_stick(dir.path())?, false)? == []
     }
 }
 

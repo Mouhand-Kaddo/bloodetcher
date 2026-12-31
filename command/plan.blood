@@ -212,7 +212,7 @@ pub fn Plan.check(plan: Plan, request: Request) needs { std.sys.Stdio, std.sys.F
 
 pub fn Plan.require_unchanged(plan: Plan, request: Request) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
     if make_plan(request)?.id != plan.id {
-        fail failure(EXIT_PLAN, "plan_changed", "Nothing was written. The image or a drive changed while the checksum was checked. Start again.")
+        fail failure(EXIT_PLAN, "plan_changed", "Nothing was changed. The image or a drive changed while the checksum was checked. Start again.")
     }
 }
 

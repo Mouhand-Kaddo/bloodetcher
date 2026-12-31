@@ -226,7 +226,7 @@ priv fn write_unpacked(image: etch.Image, path_for_root: str, cache: str, caller
         }
         !(stops.try_recv() is .Ok(_)) && !stops.is_closed()
     }) catch { source.Unreadable { message } => {
-        say_event(news, .JobFailed { message: "Nothing was written. $message" })
+        say_event(news, .JobFailed { message: "Nothing was changed. $message" })
         return .Exited(1)
     } }
     let .Some(unpacked) = made else { return .Killed }
