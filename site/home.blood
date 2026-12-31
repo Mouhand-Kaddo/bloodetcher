@@ -84,6 +84,7 @@ priv fn terminal() -> Html {
             h2("Also in the terminal")
             said("Like working with the keyboard? The same program runs in a terminal, and leads you from the first choice to the last check.")
             command("bloodetcher write")
+            p([text("BloodEtcher is written in the Blood language. Do you use it too? "), link("for-blood-developers/", "Its packages are free to use"), text(".")])
         ])
         terminal_picture("./")
     ])

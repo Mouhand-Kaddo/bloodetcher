@@ -39,10 +39,10 @@ priv fn Page.header(page: Page) -> Html {
     ])
 }
 
-priv fn footer() -> Html {
+priv fn Page.footer(page: Page) -> Html {
     el("footer", [("class", "foot")], [el("div", [("class", "wide")], [
         said("BloodEtcher is free and open source, under the MIT licence. It is not connected to balena, Microsoft, Canonical, Debian or any other project named here. The drives in the pictures are samples.")
-        p([link(SOURCE, "Source code"), text(" "), link("$SOURCE/issues", "Report a problem")])
+        p([link(SOURCE, "Source code"), text(" "), link("$SOURCE/issues", "Report a problem"), text(" "), page.menu_link("for-blood-developers/", "For Blood developers")])
     ])])
 }
 
@@ -93,7 +93,7 @@ pub fn Page.file(page: Page, style: str) -> str {
         el("a", [("class", "skip"), ("href", "#main")], [text("Skip to the text")])
         page.header()
         el("main", [("id", "main")], [page.body.clone()])
-        footer()
+        page.footer()
     ])
 }
 
