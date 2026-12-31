@@ -9,14 +9,16 @@ if [ $# -gt 0 ]; then
     exit 1
   fi
   sed -i "s/^pub const VERSION: str = \"$number\"\$/pub const VERSION: str = \"$1\"/" "$root/app/app.blood"
-  sed -i "s/^    version: \"$number\"\$/    version: \"$1\"/" "$root/app/package.blood"
+  sed -i "s/^    version: \"$number\"\$/    version: \"$1\"/" "$root"/*/package.blood
   sed -i "s/^## Unreleased\$/## $1/" "$root/CHANGELOG.md"
 fi
 
 version=$(sed -n "s/^pub const VERSION: str = \"\($number\)\"\$/\1/p" "$root/app/app.blood")
 [ -n "$version" ] || { echo "version: app/app.blood has no VERSION like 1.2.3" >&2; exit 1; }
-if ! grep -qxF "    version: \"$version\"" "$root/app/package.blood"; then
-  echo "version: app/package.blood has another version than $version. Set both with packaging/version $version" >&2
-  exit 1
-fi
+for package in "$root"/*/package.blood; do
+  if ! grep -qxF "    version: \"$version\"" "$package"; then
+    echo "version: ${package#"$root"/} has no version, or another one than $version. Set them all with packaging/version $version" >&2
+    exit 1
+  fi
+done
 echo "$version"

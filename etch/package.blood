@@ -1,1 +1,5 @@
-Package { name: "etch", caps: [] }
+Package {
+    name: "etch"
+    version: "0.1.1"
+    caps: []
+}
