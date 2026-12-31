@@ -1,0 +1,114 @@
+/// The full-screen view for a person at a terminal. It lives beside the scrollback, so resizing never
+/// leaves torn lines behind and closing it brings back exactly what was there before.
+namespace command
+
+priv const ENTER_SCREEN: str = "\u{1b}[?1049h\u{1b}[?25l\u{1b}[?7l\u{1b}[?2004h\u{1b}[8l\u{1b}[H\u{1b}[2J"
+priv const LEAVE_SCREEN: str = "\u{1b}[0m\u{1b}[8h\u{1b}[?2004l\u{1b}[?7h\u{1b}[?25h\u{1b}[?1049l"
+priv const ASK_BACKDROP: str = "\u{1b}]11;?\u{1b}\\"
+priv const BACKDROP_WAIT_NS: u64 = 80_000_000
+priv const ESCAPE_WAIT_NS: u64 = 30_000_000
+priv const PASTE_LOST_AFTER: u64 = 5
+
+pub struct Screen {
+    look: Look = Look {}
+    columns: u64 = 80
+    rows: u64 = 24
+    is_open: bool = false
+    /// How the keyboard worked before, while it is ours.
+    before: Option<std.sys.TtyMode> = .None
+    drawn: Vec<str> = []
+    unread: Unread
+    /// How often in a row nothing came in.
+    quiet: u64 = 0
+    /// The keyboard is gone, for example because the window was closed.
+    is_deaf: bool = false
+    knows_backdrop: bool = false
+}
+
+priv fn closed_screen() -> Screen { Screen { unread: Unread { bytes: std.bytes.Bytes.new() } } }
+
+pub fn Screen.open(mut screen: Screen) needs { std.sys.Stdio, std.sys.Env, Terminal } {
+    if screen.is_open { return }
+    if !screen.knows_backdrop { screen.look = look_here() }
+    let mode: Option<std.sys.TtyMode> = if std.sys.Stdio.is_tty(0) { (try Terminal.enter_keys()).ok() } else { .None }
+    screen.before = mode
+    screen.is_deaf = mode.is_none()
+    screen.is_open = true
+    screen.drawn = []
+    print(ENTER_SCREEN)
+    if !screen.is_deaf && !screen.knows_backdrop && screen.look.has_colours() {
+        print(ASK_BACKDROP)
+        for press in screen.presses(BACKDROP_WAIT_NS) { screen.heed(press) }
+    }
+    screen.knows_backdrop = true
+}
+
+/// Brings the terminal back to how it was. Safe to call at any time.
+pub fn Screen.close(mut screen: Screen) needs { std.sys.Stdio, Terminal } {
+    if !screen.is_open { return }
+    screen.is_open = false
+    print(LEAVE_SCREEN)
+    if screen.before is .Some(mode) { Terminal.leave_keys(mode) }
+    screen.before = .None
+}
+
+/// Takes in what the terminal says about itself.
+pub fn Screen.heed(mut screen: Screen, press: Press) {
+    if press is .Backdrop { is_light } {
+        screen.look.backdrop = if is_light { .Light } else { .Dark }
+        screen.drawn = []
+    }
+}
+
+/// Presses since the last call, waiting up to `wait_ns` for one. Answers `.Idle` alone when nobody pressed anything.
+/// When the end of a paste stays away, only Ctrl+C and escape still count, each after a pause.
+pub fn Screen.presses(mut screen: Screen, wait_ns: u64) -> Vec<Press> needs { Terminal } {
+    if screen.is_deaf { return [.Idle] }
+    let was_lost = screen.unread.is_pasting() && screen.quiet >= PASTE_LOST_AFTER
+    let had = screen.unread.bytes.len()
+    let heard = screen.listen(wait_ns)
+    screen.quiet = if heard { 0 } else { screen.quiet + 1 }
+    if !heard && screen.unread.bytes.is_empty() && !screen.unread.is_dropping { return [.Idle] }
+    let lone: Option<u8> = if was_lost && screen.unread.bytes.len() == had + 1 { .Some(screen.unread.bytes.view_of()[had]) } else { .None }
+    let presses = take_presses(mut screen.unread, false)
+    if !heard && screen.unread.is_pasting() { return presses }
+    if !screen.unread.bytes.is_empty() && !screen.listen(ESCAPE_WAIT_NS) {
+        presses.append_move(take_presses(mut screen.unread, true))
+        if screen.unread.is_pasting() && lone is .Some(key) {
+            if key == 3 { presses.push(.Interrupt) }
+            if key == ESCAPE { presses.push(.Escape) }
+        }
+    }
+    presses
+}
+
+pub fn Screen.listen(mut screen: Screen, wait_ns: u64) -> bool needs { Terminal } {
+    let got = Terminal.read_keys(mut screen.unread.bytes, wait_ns) catch { std.sys.IoError { .. } => .Some(0) }
+    if got == .Some(0) { screen.is_deaf = true }
+    (got ?? 0) > 0
+}
+
+/// Notices a new window size.
+pub fn Screen.measure(mut screen: Screen) needs { Terminal } {
+    let (columns, rows) = Terminal.size()
+    if columns != screen.columns || rows != screen.rows { screen.drawn = [] }
+    screen.columns = columns
+    screen.rows = rows
+}
+
+/// Shows `lines`, sending only the rows that changed, in one piece.
+pub fn Screen.show(mut screen: Screen, lines: [Line]) needs { std.sys.Stdio } {
+    if !screen.is_open { return }
+    let frame = ""
+    let is_fresh = screen.drawn.is_empty()
+    if is_fresh { frame.push("\u{1b}[0m\u{1b}[2J") }
+    let rendered: Vec<str> = []
+    for row in 0..screen.rows {
+        let text: str = if row < lines.len() { lines[row].render(screen.look) } else { "" }
+        let is_same = if is_fresh { text.is_empty() } else { screen.drawn[row] == text }
+        if !is_same { frame.push("\u{1b}[${row + 1};1H\u{1b}[2K$text") }
+        rendered.push(text)
+    }
+    screen.drawn = rendered
+    if !frame.is_empty() { print("\u{1b}[?2026h$frame\u{1b}[?2026l") }
+}

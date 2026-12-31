@@ -1,0 +1,106 @@
+/// Puts right-to-left letters in the order they are seen, for text drawing that only goes left to right, as on Windows.
+namespace app
+
+/// How a letter connects to its neighbours. Joined forms follow each other: alone, end, start, middle.
+@derive(Copy)
+priv struct Letter { code: u32, alone: u32, joins_next: bool }
+
+priv const LETTERS: [Letter; 49] = [
+    Letter { code: 0x621, alone: 0xfe80, joins_next: false }, Letter { code: 0x622, alone: 0xfe81, joins_next: false }
+    Letter { code: 0x623, alone: 0xfe83, joins_next: false }, Letter { code: 0x624, alone: 0xfe85, joins_next: false }
+    Letter { code: 0x625, alone: 0xfe87, joins_next: false }, Letter { code: 0x626, alone: 0xfe89, joins_next: true }
+    Letter { code: 0x627, alone: 0xfe8d, joins_next: false }, Letter { code: 0x628, alone: 0xfe8f, joins_next: true }
+    Letter { code: 0x629, alone: 0xfe93, joins_next: false }, Letter { code: 0x62a, alone: 0xfe95, joins_next: true }
+    Letter { code: 0x62b, alone: 0xfe99, joins_next: true }, Letter { code: 0x62c, alone: 0xfe9d, joins_next: true }
+    Letter { code: 0x62d, alone: 0xfea1, joins_next: true }, Letter { code: 0x62e, alone: 0xfea5, joins_next: true }
+    Letter { code: 0x62f, alone: 0xfea9, joins_next: false }, Letter { code: 0x630, alone: 0xfeab, joins_next: false }
+    Letter { code: 0x631, alone: 0xfead, joins_next: false }, Letter { code: 0x632, alone: 0xfeaf, joins_next: false }
+    Letter { code: 0x633, alone: 0xfeb1, joins_next: true }, Letter { code: 0x634, alone: 0xfeb5, joins_next: true }
+    Letter { code: 0x635, alone: 0xfeb9, joins_next: true }, Letter { code: 0x636, alone: 0xfebd, joins_next: true }
+    Letter { code: 0x637, alone: 0xfec1, joins_next: true }, Letter { code: 0x638, alone: 0xfec5, joins_next: true }
+    Letter { code: 0x639, alone: 0xfec9, joins_next: true }, Letter { code: 0x63a, alone: 0xfecd, joins_next: true }
+    Letter { code: 0x641, alone: 0xfed1, joins_next: true }, Letter { code: 0x642, alone: 0xfed5, joins_next: true }
+    Letter { code: 0x643, alone: 0xfed9, joins_next: true }, Letter { code: 0x644, alone: 0xfedd, joins_next: true }
+    Letter { code: 0x645, alone: 0xfee1, joins_next: true }, Letter { code: 0x646, alone: 0xfee5, joins_next: true }
+    Letter { code: 0x647, alone: 0xfee9, joins_next: true }, Letter { code: 0x648, alone: 0xfeed, joins_next: false }
+    Letter { code: 0x649, alone: 0xfeef, joins_next: false }, Letter { code: 0x64a, alone: 0xfef1, joins_next: true }
+    Letter { code: 0x679, alone: 0xfb66, joins_next: true }, Letter { code: 0x67e, alone: 0xfb56, joins_next: true }
+    Letter { code: 0x686, alone: 0xfb7a, joins_next: true }, Letter { code: 0x688, alone: 0xfb88, joins_next: false }
+    Letter { code: 0x691, alone: 0xfb8c, joins_next: false }, Letter { code: 0x698, alone: 0xfb8a, joins_next: false }
+    Letter { code: 0x6a9, alone: 0xfb8e, joins_next: true }, Letter { code: 0x6af, alone: 0xfb92, joins_next: true }
+    Letter { code: 0x6ba, alone: 0xfb9e, joins_next: false }, Letter { code: 0x6be, alone: 0xfbaa, joins_next: true }
+    Letter { code: 0x6c1, alone: 0xfba6, joins_next: true }, Letter { code: 0x6cc, alone: 0xfbfc, joins_next: true }
+    Letter { code: 0x6d2, alone: 0xfbae, joins_next: false }
+]
+
+priv const LAM: u32 = 0x644
+priv const STRETCH: u32 = 0x640
+priv const HAMZA: u32 = 0x621
+
+/// One letter with the marks that belong to it.
+priv struct Cluster { code: u32, marks: str }
+
+/// The text to draw for `piece`.
+pub fn drawn_text(piece: Strand) -> str {
+    let is_turned = piece.script is .Arabic | .ArabicDigits | .Hebrew
+    if std.os.target() is .Windows && is_turned { seen_order(piece.text) } else { piece.text.clone() }
+}
+
+/// The letters of `text` from left to right, each in the shape it has beside its neighbours.
+pub fn seen_order(text: str) -> str {
+    let clusters: Vec<Cluster> = []
+    for c in text.chars() {
+        let code: u32 = c
+        let last = clusters.len().saturating_sub(1)
+        if !clusters.is_empty() && is_mark(code) { clusters[last].marks.push_char(c); continue }
+        if !clusters.is_empty() && clusters[last].code == LAM && clusters[last].marks.is_empty() && lam_with(code) is .Some(both) {
+            clusters[last].code = both
+            continue
+        }
+        clusters.push(Cluster { code, marks: "" })
+    }
+    let shown = ""
+    for back in 0..clusters.len() {
+        let i = clusters.len() - 1 - back
+        let after_join = i > 0 && joins_next(clusters[i - 1].code) && joins_before(clusters[i].code)
+        let before_join = i + 1 < clusters.len() && joins_next(clusters[i].code) && joins_before(clusters[i + 1].code)
+        push_code(mut shown, shape(clusters[i].code, after_join, before_join))
+        shown.push(clusters[i].marks)
+    }
+    shown
+}
+
+priv fn push_code(mut text: str, code: u32) { if std.text.Char.check(code) is .Some(c) { text.push_char(c) } }
+
+priv fn is_mark(code: u32) -> bool {
+    (code >= 0x64b && code <= 0x65f) || code == 0x670 || (code >= 0x610 && code <= 0x61a) || (code >= 0x6d6 && code <= 0x6ed && code != 0x6dd && code != 0x6de && code != 0x6e5 && code != 0x6e6 && code != 0x6e9)
+        || (code >= 0x591 && code <= 0x5c7 && code != 0x5be && code != 0x5c0 && code != 0x5c3 && code != 0x5c6)
+}
+
+priv fn letter(code: u32) -> Option<Letter> {
+    for one in LETTERS { if one.code == code { return .Some(one) } }
+    .None
+}
+
+/// Lam and alef are written as one shape.
+priv fn lam_with(code: u32) -> Option<u32> {
+    match code {
+        0x622 => .Some(0xfef5)
+        0x623 => .Some(0xfef7)
+        0x625 => .Some(0xfef9)
+        0x627 => .Some(0xfefb)
+        _ => .None
+    }
+}
+
+priv fn is_lam_alef(code: u32) -> bool { code >= 0xfef5 && code <= 0xfefb }
+
+priv fn joins_next(code: u32) -> bool { code == STRETCH || (if letter(code) is .Some(one) { one.joins_next } else { false }) }
+
+priv fn joins_before(code: u32) -> bool { code == STRETCH || is_lam_alef(code) || (code != HAMZA && letter(code).is_some()) }
+
+priv fn shape(code: u32, after_join: bool, before_join: bool) -> u32 {
+    if is_lam_alef(code) { return if after_join { code + 1 } else { code } }
+    let .Some(one) = letter(code) else { return code }
+    one.alone + (if after_join { 1 } else { 0 }) + (if before_join { 2 } else { 0 })
+}

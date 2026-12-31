@@ -1,0 +1,238 @@
+/// Finds and describes drives and images.
+namespace command
+
+@derive(std.Json)
+priv struct ConcernView { code: str, blocks: bool, message: str }
+
+@derive(std.Json)
+priv struct DriveView {
+    path: str
+    name: str
+    model: str
+    vendor: str
+    serial: str
+    transport: str
+    size: u64
+    removable: bool
+    read_only: bool
+    system: bool
+    mounts: Vec<str>
+    writable: bool
+    needs_allow_unusual: bool
+    concerns: Vec<ConcernView>
+}
+
+@derive(std.Json)
+priv struct DrivesLine { ok: bool, drives: Vec<DriveView>, hidden_system_drives: u64 }
+
+@derive(std.Json)
+priv struct ImageView {
+    path: str
+    name: str
+    packing: str
+    packed_size: u64
+    unpacked_size: Option<u64>
+    bootable: bool
+    windows_install_stick: bool
+    starts: Option<str>
+}
+
+@derive(std.Json)
+priv struct ImageLine {
+    ok: bool
+    image: ImageView
+    checksum: Option<ChecksumView>
+    checksum_file_beside: Option<str>
+    @std.Json(omit_empty: true) checksums: Option<Digests>
+}
+
+priv fn fresh_drives(practice: Option<str>) -> Vec<etch.Drive> needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    try {
+        if practice is .Some(dir) { drives.list_practice(dir)? } else { drives.list()? }
+    } catch {
+        drives.Unavailable { message } => fail failure(EXIT_FAILED, "drives_unavailable", message)
+    }
+}
+
+priv fn read_image(path: str) -> etch.Image needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    source.inspect(path) catch {
+        source.Unreadable { message } => fail failure(EXIT_FAILED, "image_unreadable", message)
+    }
+}
+
+/// The listed drive `asked` names, directly, through a link such as `/dev/disk/by-id/...`, or by its letter on Windows.
+priv fn find_drive(asked: str, now: [etch.Drive]) -> etch.Drive needs { std.sys.Fs } fails { Failure } {
+    let resolved = if std.os.target() is .Windows { path_of_letter(asked, now) } else { std.sys.Fs.resolve(asked) catch { std.sys.IoError { .. } => asked.clone() } }
+    let matches = [drive.clone() for drive in now if drive.path == asked || drive.path == resolved]
+    if matches.is_empty() {
+        fail failure(EXIT_FAILED, "drive_not_found", "${shown(asked)} is not a drive that is connected now. Run bloodetcher drives and use a path from the list.")
+    }
+    if matches.len() > 1 {
+        fail failure(EXIT_UNSAFE, "drive_unsafe", "Two drives answer to ${shown(asked)}. Unplug one and try again.")
+    }
+    matches[0].clone()
+}
+
+priv fn path_of_letter(asked: str, now: [etch.Drive]) -> str {
+    let lower = std.text.ascii_lower_str(asked)
+    let root = if lower.ends_with(":") { "$lower\\" } else { lower }
+    if root.len() != 3 { return asked.clone() }
+    for drive in now {
+        if drive.mounts.any({ mount => std.text.ascii_lower_str(mount) == root }) { return drive.path.clone() }
+    }
+    asked.clone()
+}
+
+priv fn drive_name(drive: etch.Drive) -> str {
+    let name = drives.readable("${drives.readable(drive.vendor)} ${drives.readable(drive.model)}")
+    if name.is_empty() { "Unnamed drive" } else { name }
+}
+
+priv fn concern_code(concern: etch.Concern) -> str {
+    match concern {
+        .System => "system"
+        .ReadOnly => "read_only"
+        .TooSmall => "too_small"
+        .NoMedia => "no_media"
+        .HoldsImage => "holds_image"
+        .NotRemovable => "not_removable"
+        .VeryLarge => "very_large"
+    }
+}
+
+priv fn concern_words(concern: etch.Concern) -> str {
+    match concern {
+        .System => "in use by this computer"
+        .ReadOnly => "write-protected"
+        .TooSmall => "too small for the image"
+        .NoMedia => "no card inserted"
+        .HoldsImage => "holds the image itself"
+        .NotRemovable => "built in, not removable"
+        .VeryLarge => "very large, may be a backup disk"
+    }
+}
+
+priv fn is_blocked(concerns: [etch.Concern]) -> bool { concerns.any { concern => concern.blocks() } }
+
+priv fn view_drive(drive: etch.Drive, image: Option<etch.Image>) -> DriveView {
+    let concerns = drives.concerns(drive, image)
+    let blocked = is_blocked(concerns)
+    DriveView {
+        path: drive.path.clone(), name: drive_name(drive), model: drive.model.clone(), vendor: drive.vendor.clone()
+        serial: drive.serial.clone(), transport: drive.transport.clone(), size: drive.size
+        removable: drive.removable, read_only: drive.read_only, system: drive.system, mounts: drive.mounts.clone()
+        writable: !blocked, needs_allow_unusual: !blocked && !concerns.is_empty()
+        concerns: [ConcernView { code: concern_code(c), blocks: c.blocks(), message: concern_words(c) } for c in concerns]
+    }
+}
+
+priv fn packing_name(packing: etch.Packing) -> str {
+    match packing {
+        .Raw => "raw"
+        .Gzip => "gzip"
+        .Xz => "xz"
+        .Zstd => "zstd"
+        .Bzip2 => "bzip2"
+        .Zip => "zip"
+    }
+}
+
+priv fn view_image(image: etch.Image, starts: str) -> ImageView {
+    ImageView {
+        path: image.path.clone(), name: image.name.clone(), packing: packing_name(image.packing)
+        packed_size: image.packed_size, unpacked_size: image.unpacked_size, bootable: image.bootable
+        windows_install_stick: image.windows, starts: if starts.is_empty() { .None } else { .Some(starts.clone()) }
+    }
+}
+
+priv fn describe_image(image: etch.Image) -> str {
+    let size = size_text(image.packed_size)
+    if image.windows { return "${shown(image.name)}, $size, makes a Windows install stick${if image.packing is .Raw { "" } else { ", unpacked first" }}" }
+    if image.packing is .Raw { return "${shown(image.name)}, $size" }
+    let unpacked = if image.unpacked_size is .Some(bytes) { "unpacks to ${size_text(bytes)}" } else { "unpacked size unknown" }
+    "${shown(image.name)}, $size ${packing_name(image.packing)}, $unpacked"
+}
+
+priv fn describe_drive(drive: etch.Drive, concerns: [etch.Concern]) -> str {
+    let lines = "${shown_path(drive.path)}  ${shown(drive_name(drive))}, ${size_text(drive.size)}\n"
+    if !drives.readable(drive.serial).is_empty() { lines.push("    serial ${shown(drive.serial)}\n") }
+    if !drive.mounts.is_empty() {
+        lines.push("    mounted at ${std.text.join([shown(mount) for mount in drive.mounts], ", ")}\n")
+    }
+    let words = std.text.join([concern_words(concern) for concern in concerns], "; ")
+    if is_blocked(concerns) {
+        lines.push("    cannot be written: $words\n")
+    } else if !concerns.is_empty() {
+        lines.push("    needs --allow-unusual: $words\n")
+    }
+    lines
+}
+
+priv fn run_drives(request: Request) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, Terminal } fails { Failure } {
+    let image: Option<etch.Image> = if request.image is .Some(path) { .Some(read_image(path)?) } else { .None }
+    let found = fresh_drives(request.practice)?
+    let listed = [drive.clone() for drive in found if request.all || !drive.system]
+    let hidden = found.len() - listed.len()
+    if request.json {
+        print_json(DrivesLine { ok: true, drives: [view_drive(drive, image) for drive in listed], hidden_system_drives: hidden })
+        return EXIT_OK
+    }
+    if report_columns() is .Some(columns) {
+        let ports = [port_of(drive) for drive in listed]
+        print(render_all(drives_report(listed, image, ports, hidden, columns), look_here()))
+        return EXIT_OK
+    }
+    if listed.is_empty() { print("No drives to write to. Plug one in and try again.\n") }
+    for drive in listed {
+        print(describe_drive(drive, drives.concerns(drive, image)))
+        if drives.concerns(drive, image).is_empty() { print("    can be written\n") }
+    }
+    if hidden > 0 { note("$hidden in use by this computer not shown. Add --all to see them.") }
+    EXIT_OK
+}
+
+priv fn run_inspect(request: Request) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Threads, Terminal } fails { Failure } {
+    let image = read_image(request.operand)?
+    let checksum = wanted_checksum(request, image)?
+    let digests: Option<Digests> = if request.all_checksums { .Some(show_digests(image, checksum, request.json)?) } else { .None }
+    if digests.is_none() && checksum is .Some(known) { check_image(image.path, known, request.json)? }
+    let beside: Option<str> = if checksum.is_none() { checksum_beside(request.operand) } else { .None }
+    if request.json {
+        print_json(ImageLine { ok: true, image: view_image(image, etch.starts_text(image, etch.Layout {})), checksum: view_checksum(checksum), checksum_file_beside: beside, checksums: digests })
+        return EXIT_OK
+    }
+    if report_columns() is .Some(columns) {
+        print(render_all(image_report(image, checksum, digests, beside, columns), look_here()))
+        return EXIT_OK
+    }
+    print("${describe_image(image)}\n    ${shown_path(image.path)}\n")
+    let starts = etch.starts_text(image, etch.Layout {})
+    if !starts.is_empty() { print("$starts\n") }
+    print(if image.bootable { "Looks bootable\n" } else { "Has no boot signature, so it may not start a computer\n" })
+    if checksum is .Some(known) { print("Matches its ${algorithm_name(known.algorithm)} checksum\n") }
+    if digests is .Some(all) { print("MD5      ${all.md5}\nSHA-1    ${all.sha1}\nSHA-256  ${all.sha256}\nSHA-512  ${all.sha512}\n") }
+    mention_checksum(beside)
+    EXIT_OK
+}
+
+@derive(std.Json)
+priv struct EjectedLine { ok: bool, ejected: str }
+
+priv fn run_eject(request: Request) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let drive = find_drive(request.operand, fresh_drives(request.practice)?)?
+    if drive.system || !drive.removable {
+        fail failure(EXIT_UNSAFE, "drive_unsafe", "${shown_path(drive.path)} is part of this computer and cannot be ejected.")
+    }
+    try {
+        drives.unmount(drive)?
+        drives.eject(drive)?
+    } catch {
+        drives.Unavailable { message } => fail failure(EXIT_FAILED, "eject_failed", message)
+    }
+    if request.json {
+        print_json(EjectedLine { ok: true, ejected: drive.path.clone() })
+    } else {
+        print("${shown(drive_name(drive))} can be pulled out now.\n")
+    }
+    EXIT_OK
+}

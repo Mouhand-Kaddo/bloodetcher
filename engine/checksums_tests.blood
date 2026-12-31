@@ -1,0 +1,67 @@
+namespace engine
+
+priv fn checksums_of(bytes: [u8], piece: u64) -> Checksums {
+    let texts: Vec<str> = []
+    for algorithm in [Algorithm.Md5, Algorithm.Sha1, Algorithm.Sha256, Algorithm.Sha512] {
+        let digester = Digester.new(algorithm)
+        let at: u64 = 0
+        while at < bytes.len() {
+            let end = std.num.min(at + piece, bytes.len())
+            digester.update(bytes[at..end])
+            at = end
+        }
+        texts.push(digester.finish())
+    }
+    Checksums { md5: texts[0].clone(), sha1: texts[1].clone(), sha256: texts[2].clone(), sha512: texts[3].clone() }
+}
+
+test "digests in pieces equal the digests of the whole" {
+    let data = pattern(1000)
+    for len in [0u64, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1000] {
+        let bytes = data.view_of()[0..len]
+        let whole = Checksums {
+            md5: std.enc.hex_str(std.crypto.md5(bytes)), sha1: std.enc.hex_str(std.crypto.sha1(bytes))
+            sha256: std.enc.hex_str(std.crypto.sha256(bytes)), sha512: std.enc.hex_str(std.crypto.sha512(bytes))
+        }
+        for piece in [1u64, 7, 64, 100, 1000] { assert checksums_of(bytes, piece) == whole }
+    }
+}
+
+test "an image is read once for all its checksums" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        for len in [1u64, CHUNK_BYTES, 40 * MEBIBYTE + 13] {
+            let bytes = pattern(len)
+            let path = "${dir.path()}/image$len.img"
+            std.sys.Fs.write(path, bytes)?
+            let heard: Vec<u64> = []
+            let found = checksum_image(source.inspect(path)?) { at =>
+                heard.push(at)
+                true
+            }?
+            assert found == .Some(checksums_of(bytes, len))
+            assert heard[heard.len() - 1] == len && heard.len() == (len + CHUNK_BYTES - 1) / CHUNK_BYTES
+        }
+    }
+}
+
+test "checksums stop when asked and refuse an image that changed" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/image.img"
+        std.sys.Fs.write(path, pattern(60 * MEBIBYTE))?
+        let image = source.inspect(path)?
+        let furthest: u64 = 0
+        let found = checksum_image(image) { at =>
+            furthest = at
+            at < 3 * MEBIBYTE
+        }?
+        assert found.is_none() && furthest == 3 * MEBIBYTE
+        std.sys.Fs.write(path, pattern(MEBIBYTE))?
+        assert (try checksum_image(image, { _ => true })) == .Err(Refused { message: IMAGE_CHANGED })
+        std.sys.Fs.remove(path)?
+        assert (try checksum_image(image, { _ => true })) == .Err(Refused { message: image_problem(.NotFound) })
+    }
+}

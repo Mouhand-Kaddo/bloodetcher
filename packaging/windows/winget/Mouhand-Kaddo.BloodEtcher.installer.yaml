@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.28.0.schema.json
+PackageIdentifier: Mouhand-Kaddo.BloodEtcher
+PackageVersion: @VERSION@
+MinimumOSVersion: 10.0.0.0
+InstallerType: inno
+Scope: machine
+ElevationRequirement: elevatesSelf
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+Commands:
+  - bloodetcher
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Mouhand-Kaddo/bloodetcher/releases/download/v@VERSION@/BloodEtcher-@VERSION@-windows-x64-setup.exe
+    InstallerSha256: @SETUP_SHA256@
+    ProductCode: '{6B3C5B0E-3E0B-4B7C-9B0D-6C1E7B1E9A52}_is1'
+ManifestType: installer
+ManifestVersion: 1.28.0

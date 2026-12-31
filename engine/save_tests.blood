@@ -1,0 +1,134 @@
+namespace engine
+
+priv const SAVED_BYTES: u64 = 13 * MEBIBYTE + 512
+
+priv layer FailsReadingAtFiveMegabytes: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at <= FLIPPED_AT && at + len > FLIPPED_AT { fail std.sys.io_of(std.os.EIO, "") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv layer HasNoRoomLeft: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at >= 2 * MEBIBYTE { fail std.sys.io_of(std.os.ENOSPC, "") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv fn save_as(dir: str, name: str) -> etch.Job needs { std.sys.Fs } fails { std.sys.IoError } {
+    etch.Job { image: "$dir/$name", task: .Save, ..job_for(dir, 1)? }
+}
+
+/// One drive with noise and long runs of zeros on it.
+priv fn make_source(dir: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = pattern(6 * MEBIBYTE)
+    bytes.resize_u8(SAVED_BYTES, 0)
+    std.sys.Fs.write("$dir/stick0.drive", bytes)?
+    bytes
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(dir)?]
+    names.sort()
+    names
+}
+
+@target(os: "linux")
+test "a drive saved in any way comes back the same" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let original = make_source(dir.path())?
+        for name in ["a.img", "a.img.gz", "a.IMG.ZST", "a.img.xz"] {
+            let (is_saved, witnessed) = run_job(save_as(dir.path(), name)?, .None)?
+            assert is_saved && last_stage(witnessed, 0) is .Done
+            std.sys.Fs.write("${dir.path()}/stick0.drive", Vec.filled(SAVED_BYTES, 7u8))?
+            let (is_written, _) = run_job(etch.Job { image: "${dir.path()}/$name", ..job_for(dir.path(), 1)? }, .None)?
+            assert is_written && std.sys.Fs.read("${dir.path()}/stick0.drive")? == original
+        }
+        let (is_saved, _) = run_job(save_as(dir.path(), "a.vhd")?, .None)?
+        let disk = std.sys.Fs.read("${dir.path()}/a.vhd")?
+        assert is_saved && disk.view_of()[..SAVED_BYTES] == original.view_of() && disk.view_of()[SAVED_BYTES..SAVED_BYTES + 8] == b"conectix"
+        assert names_in(dir.path())? == ["a.IMG.ZST", "a.img", "a.img.gz", "a.img.xz", "a.vhd", "stick0.drive"]
+    }
+}
+
+@target(os: "linux")
+test "a file or link that is already there is never touched" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _original = make_source(dir.path())?
+        std.sys.Fs.write("${dir.path()}/mine.img", b"mine")?
+        std.sys.Fs.symlink("${dir.path()}/elsewhere", "${dir.path()}/link.img")?
+        for name in ["mine.img", "link.img"] {
+            let (is_success, witnessed) = run_job(save_as(dir.path(), name)?, .None)?
+            assert !is_success && refusal_of(witnessed).contains("already a file named $name")
+        }
+        assert std.sys.Fs.read("${dir.path()}/mine.img")? == b"mine"
+        assert names_in(dir.path())? == ["link.img", "mine.img", "stick0.drive"]
+    }
+}
+
+@target(os: "linux")
+test "a sector that cannot be read is named and no file is left" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _original = make_source(dir.path())?
+        provide { FailsReadingAtFiveMegabytes } {
+            let (is_success, witnessed) = run_job(save_as(dir.path(), "a.img.zst")?, .None)?
+            assert !is_success && failure_of(witnessed, 0).contains("at sector ${FLIPPED_AT / 512}, ")
+        }
+        assert names_in(dir.path())? == ["stick0.drive"]
+    }
+}
+
+@target(os: "linux")
+test "a full disk, a damaged file and a cancel leave no file" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _original = make_source(dir.path())?
+        provide { HasNoRoomLeft } {
+            let (is_success, witnessed) = run_job(save_as(dir.path(), "a.img")?, .None)?
+            assert !is_success && failure_of(witnessed, 0) == DISK_FULL
+        }
+        provide { FlipsOneByteOnFlush } {
+            let (is_success, witnessed) = run_job(save_as(dir.path(), "a.img")?, .None)?
+            assert !is_success && failure_of(witnessed, 0) == FILE_DIFFERS
+        }
+        let slow = etch.Job { max_bytes_per_second: 10 * MEBIBYTE, ..save_as(dir.path(), "a.img")? }
+        let (is_success, witnessed) = run_job(slow, .Some(.Writing))?
+        assert !is_success && last_stage(witnessed, 0) is .Cancelled
+        assert names_in(dir.path())? == ["stick0.drive"]
+    }
+}
+
+test "names that no saved drive can have are refused" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let _original = make_source(dir.path())?
+        for (name, words) in [("a.vhdx", ".vhdx files"), ("missing/a.img", "does not exist"), ("sub/", "a name for the new file"), ("stick0.drive", "on the drive that is being saved")] {
+            let (is_success, witnessed) = run_job(save_as(dir.path(), name)?, .None)?
+            assert !is_success && refusal_of(witnessed).contains(words)
+        }
+        let labelled = etch.Job { layout: etch.Layout { label: "x" }, ..save_as(dir.path(), "a.img")? }
+        assert refusal_of(run_job(labelled, .None)?.1) == NOT_YET
+    }
+}
+
+test "the VHD footer follows its specification" {
+    let footer = vhd_footer(40 * 1024 * MEBIBYTE, YEAR_2000 + 5, std.hash.blake3(b"id"))
+    assert footer.len() == 512
+    let sum: u32 = 0
+    for i in 0..footer.len() { if i < 64 || i >= 68 { sum += footer[i].to_u32() } }
+    assert std.bytes.load_u32_be(footer, 64) == std.u32.MAX - sum
+    assert std.bytes.load_u32_be(footer, 24) == 5 && std.bytes.load_u32_be(footer, 60) == 2
+    assert vhd_geometry(40 * 1024 * 2048) == (20_560, 16, 255)
+    assert vhd_geometry(100 * 2048) == (1_003, 12, 17)
+}

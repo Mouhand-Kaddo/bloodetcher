@@ -1,0 +1,78 @@
+namespace source
+
+priv const XZ_FRAME_LEN: u64 = 12
+priv const XZ_MIN_INDEX: u64 = 8
+priv const XZ_MAX_INDEX: u64 = 1_048_576
+priv const XZ_MAX_STREAMS: u64 = 1_024
+priv const XZ_MAX_PADDING: u64 = 65_536
+
+@derive(Copy)
+priv struct XzIndex { packed: u64, unpacked: u64 }
+
+/// Adds up the indexes at the end of every stream, last one first. `.None` when they are too large to read quickly.
+priv fn xz_unpacked_size(fd: std.os.Fd, size: u64, name: str) -> Option<u64> needs { std.sys.Fs } fails { Unreadable } {
+    let end = size
+    let total: u64 = 0
+    for _ in 0..XZ_MAX_STREAMS {
+        let .Some(stream_end) = xz_skip_padding(fd, end, name)? else { return .None }
+        if stream_end < 2 * XZ_FRAME_LEN { fail damaged(name) }
+        let footer = read_range(fd, stream_end - XZ_FRAME_LEN, XZ_FRAME_LEN, name)?
+        if !has(footer.view_of(), 10, b"YZ") || std.bytes.load_u32_le(footer.view_of(), 0) != std.hash.crc32(footer.view_of()[4..10]) { fail damaged(name) }
+        let index_len = (std.bytes.load_u32_le(footer.view_of(), 4).to_u64() + 1) * 4
+        if index_len > stream_end - 2 * XZ_FRAME_LEN { fail damaged(name) }
+        if index_len > XZ_MAX_INDEX { return .None }
+        let index_bytes = read_range(fd, stream_end - XZ_FRAME_LEN - index_len, index_len, name)?
+        let blocks_end = stream_end - XZ_FRAME_LEN - index_len
+        let .Some(index) = xz_parse_index(index_bytes.view_of(), blocks_end - XZ_FRAME_LEN) else { fail damaged(name) }
+        if index.unpacked > std.u64.MAX - total { fail damaged(name) }
+        total += index.unpacked
+        end = blocks_end - XZ_FRAME_LEN - index.packed
+        if end == 0 { return .Some(total) }
+    }
+    .None
+}
+
+priv fn xz_skip_padding(fd: std.os.Fd, end: u64, name: str) -> Option<u64> needs { std.sys.Fs } fails { Unreadable } {
+    let window = std.num.min(end, XZ_MAX_PADDING)
+    let bytes = read_range(fd, end - window, window, name)?
+    let kept = bytes.len()
+    while kept >= 4 && std.bytes.load_u32_le(bytes.view_of(), kept - 4) == 0 { kept -= 4 }
+    if kept < 4 { return .None }
+    .Some(end - (window - kept))
+}
+
+/// `available` is how many bytes the blocks named by the index may take up.
+priv fn xz_parse_index(index: [u8], available: u64) -> Option<XzIndex> {
+    if index.len() < XZ_MIN_INDEX { return .None }
+    let body = index[..index.len() - 4]
+    if std.bytes.load_u32_le(index, body.len()) != std.hash.crc32(body) { return .None }
+    if body[0] != 0 { return .None }
+    let at: u64 = 1
+    let records = xz_read_number(body, mut at)?
+    let packed: u64 = 0
+    let unpacked: u64 = 0
+    let record: u64 = 0
+    while record < records {
+        let block = xz_read_number(body, mut at)?
+        let content = xz_read_number(body, mut at)?
+        if block > available { return .None }
+        let padded = (block + 3) / 4 * 4
+        if padded > available - packed || content > std.u64.MAX - unpacked { return .None }
+        packed += padded
+        unpacked += content
+        record += 1
+    }
+    .Some(XzIndex { packed, unpacked })
+}
+
+priv fn xz_read_number(bytes: [u8], mut at: u64) -> Option<u64> {
+    let value: u64 = 0
+    for position in 0..9 {
+        if at >= bytes.len() { return .None }
+        let byte = bytes[at].to_u64()
+        at += 1
+        value |= (byte & 127) << (position * 7)
+        if byte < 128 { return .Some(value) }
+    }
+    .None
+}

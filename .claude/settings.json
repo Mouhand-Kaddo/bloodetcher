@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(dd * of=/dev/*)",
+      "Bash(dd of=/dev/*)",
+      "Bash(mkfs*)",
+      "Bash(wipefs *)",
+      "Bash(sudo dist/bin/bloodetcher *)",
+      "Bash(sudo ./dist/bin/bloodetcher *)",
+      "Bash(sudo python3 tools/block_devices.py *)"
+    ]
+  }
+}

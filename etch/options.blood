@@ -1,0 +1,76 @@
+namespace etch
+
+/// What a job does with its drives.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Task {
+    /// Writes `Job.image`, or builds an install stick from it.
+    Write
+    /// Leaves an empty drive with one file system. `Job.image` is empty.
+    Format
+    /// Copies one drive into the new file `Job.image`. The drive is only read.
+    Save
+}
+
+/// What a stick made from a Windows image is for.
+@derive(std.Json, Copy, Eq, Show)
+pub enum WindowsUse {
+    /// Installs Windows on a computer.
+    Install
+    /// Runs Windows from the stick itself, which Microsoft calls Windows To Go.
+    Portable
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum PartitionTable { Automatic, Gpt, Mbr }
+
+/// Which computers the stick has to start.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Firmware { Automatic, Uefi, Bios, UefiAndBios }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum FileSystem { Automatic, Fat32, ExFat, Ntfs, Udf, Ext4, ReFs }
+
+/// How the drive is laid out. Every default means that BloodEtcher picks what works.
+@derive(std.Json, Eq, Show)
+pub struct Layout {
+    pub windows_use: WindowsUse = .Install
+    pub table: PartitionTable = .Automatic
+    pub firmware: Firmware = .Automatic
+    pub file_system: FileSystem = .Automatic
+    /// Bytes in one cluster, or 0 to pick by drive size.
+    pub cluster_bytes: u64 = 0
+    /// The name the drive shows once plugged in, or empty to take it from the image.
+    pub label: str = ""
+    /// Shows a longer name and an icon for the drive in Windows.
+    pub branded: bool = true
+    /// Overwrites the whole drive first instead of only what is needed.
+    pub full_format: bool = false
+    /// Room for files that a live Linux system keeps between starts, or 0 for none.
+    pub persistence_bytes: u64 = 0
+}
+
+/// Answers that Windows Setup finds on the stick. Every default leaves Windows Setup as Microsoft made it.
+@derive(std.Json, Eq, Show)
+pub struct SetupAnswers {
+    /// Installs on computers without TPM 2.0, Secure Boot, enough memory or a listed processor.
+    pub skips_requirements: bool = false
+    /// Allows finishing setup without a Microsoft account or the internet.
+    pub skips_online_account: bool = false
+    /// Makes a local account with this name, or none when empty.
+    pub account_name: str = ""
+    /// Language and region such as `en-GB`, and Windows time zone name such as `GMT Standard Time`, or empty to let Setup ask.
+    pub locale: str = ""
+    pub time_zone: str = ""
+    /// Answers the privacy questions with the choice that sends the least.
+    pub declines_data_collection: bool = false
+    /// Keeps Windows from encrypting the drive by itself.
+    pub skips_device_encryption: bool = false
+    /// Leaves out Copilot, Teams, Outlook and other extras that Windows starts by itself.
+    pub skips_extras: bool = false
+}
+
+/// The most times `Job.surface_passes` can go over a drive.
+pub const MAX_SURFACE_PASSES: u64 = 4
+
+/// Whether nothing about Windows Setup is changed.
+pub fn SetupAnswers.is_untouched(answers: SetupAnswers) -> bool { answers == SetupAnswers {} }

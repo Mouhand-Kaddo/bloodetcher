@@ -1,0 +1,15 @@
+# shellcheck shell=sh
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_CC="$root/.toolchain/wgpu/bin/wgpu-clang"
+
+test_compiler="$root/.toolchain/wgpu/bin/wgpu-test-clang"
+for compiler in "$BLOOD_CC" "$test_compiler"; do
+  if [ -d "$root/.toolchain/wgpu/include" ] && ! cmp -s "$root/tools/wgpu-clang" "$compiler"; then
+    install -D "$root/tools/wgpu-clang" "$compiler"
+  fi
+done
+
+workspace_members() {
+  sed -n 's/.*members: \[\(.*\)\].*/\1/p' "$root/workspace.blood" | tr -d '",'
+}

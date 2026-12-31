@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+. "$(dirname -- "$0")/env"
+blood_version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' "$root/workspace.blood")
+wgpu_version=v29.0.1.1
+
+case "$(uname -m)" in
+  x86_64) arch=x86_64 sum=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a ;;
+  *) echo "setup: only x86-64 Linux is supported" >&2; exit 1 ;;
+esac
+
+if [ ! -x "$HOME/.blood/toolchains/v$blood_version/blood" ]; then
+  installer=$(mktemp)
+  curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$blood_version/tools/install/install.sh" -o "$installer"
+  sh "$installer" --version "$blood_version"
+  rm -f "$installer"
+fi
+
+if [ ! -f "$root/.toolchain/wgpu/lib/libwgpu_native.so" ]; then
+  archive=$(mktemp)
+  curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$wgpu_version/wgpu-linux-$arch-release.zip" -o "$archive"
+  echo "$sum  $archive" | sha256sum -c - >/dev/null
+  mkdir -p "$root/.toolchain/wgpu"
+  unzip -q -o "$archive" -d "$root/.toolchain/wgpu"
+  rm -f "$archive"
+fi
+git -C "$root" config core.hooksPath .githooks 2>/dev/null || true
+echo "Ready. Next: tools/build"

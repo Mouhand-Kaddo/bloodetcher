@@ -1,0 +1,98 @@
+namespace engine
+
+priv const CALLER_NAMES: [str; 3] = ["PKEXEC_UID", "SUDO_UID", "DOAS_USER"]
+priv const PROBE_NS: u64 = 10_000_000_000
+priv const NO_PROBE: str = "The setpriv tool is missing. Install util-linux and try again."
+priv const NO_GROUP: str = "The id tool is missing. Install coreutils and try again."
+
+/// Who asked for administrator rights, as a user number or name, or as a process number on Windows. `.None` when nobody else did.
+pub fn find_caller() -> Option<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows { return std.sys.Env.var_non_empty(CALLER_NAME) }
+    if std.os.current_euid() != .Some(0) { return .None }
+    for name in CALLER_NAMES {
+        let who = std.sys.Env.var_non_empty(name) ?? "0"
+        if who != "0" && who != "root" { return .Some(who) }
+    }
+    .None
+}
+
+/// The files `who` has open after opening `path` and reading from it, without administrator rights.
+/// Nothing when `path` is not a file with contents, which the caller of this function reports better.
+priv fn files_opened_by(who: str, path: str) -> Vec<std.sys.FileId> needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(stat) => if !(stat.kind is .File) || stat.len == 0 { return [] }
+        .Err(std.sys.IoError { kind, .. }) => if kind is .NotFound | .NotDir { return [] }
+    }
+    if std.os.target() is .Windows { return files_probed_for(who, path)? }
+    let account = account_of(who)?
+    let child = start_tool(words_as(account, ["/usr/bin/tail", "-c", "1", "-f", "--", path.clone()])) catch { std.sys.IoError { .. } => fail Refused { message: NO_PROBE } }
+    let sample = std.bytes.Bytes.new()
+    let is_read = (try child.read_within(mut sample, PROBE_NS)).is_ok() && !sample.is_empty()
+    let opened: Vec<std.sys.FileId> = []
+    for number in 3..16 {
+        let link = std.path.OsPath.from_str("/proc/${child.pid()}/fd/$number")
+        if (try std.sys.Fs.stat_follow_os(link)) is .Ok(stat) && stat.kind is .File && stat.file_id() is .Some(id) { opened.push(id) }
+    }
+    child.abort()
+    if !is_read { fail Refused { message: NOT_YOURS } }
+    opened
+}
+
+/// The numbers of a user and of that user's own group. On Windows, the number of a process that has the user's rights.
+@derive(Eq, Show)
+pub struct Account { user: str, group: str }
+
+priv fn account_of(who: str) -> Account needs { std.sys.Process } fails { Refused } {
+    if std.os.target() is .Windows { return Account { user: who.clone(), group: "" } }
+    Account { user: ask_id("-u", who)?, group: ask_id("-g", who)? }
+}
+
+priv fn ask_id(what: str, who: str) -> str needs { std.sys.Process } fails { Refused } {
+    let ask = std.sys.command("/usr/bin/id")
+    ask.args = [what.clone(), "--", who.clone()]
+    ask.timeout_ns = PROBE_NS
+    let answer = std.sys.Process.run(ask) catch {
+        std.sys.Nonzero { .. } => fail Refused { message: NOT_YOURS }
+        std.sys.IoError { .. } => fail Refused { message: NO_GROUP }
+    }
+    answer.stdout.trim().clone()
+}
+
+/// The command `words`, run with the rights of `account` and nothing more.
+priv fn words_as(account: Account, move words: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["/usr/bin/setpriv", "--reuid=${account.user}", "--regid=${account.group}", "--init-groups", "--"]
+    all.append_move(move words)
+    all
+}
+
+/// Unpacks `image` as `source.unpack` does, once `caller` is known to be able to read it without administrator rights.
+pub fn unpack_for(caller: Option<str>, image: etch.Image, cache: str, report: |u64| -> bool from {}) -> Option<source.Unpacked>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { source.Unreadable }
+{
+    if caller is .Some(who) {
+        let _ = files_opened_by(who, image.path) catch { Refused { message } => fail source.Unreadable { message } }
+    }
+    source.unpack(image, cache, report)?
+}
+
+/// Whether `path` is a file that the program which started this one holds open, when that is BloodEtcher with
+/// administrator rights. It asked `unpack_for` about its caller already, and nobody else can choose what it holds.
+priv fn is_held_by_own_front(path: str) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return false }
+    let status = std.sys.Fs.read("/proc/self/status") catch { std.sys.IoError { .. } => return false }
+    let .Some(parent) = status_field(status, "PPid:") else { return false }
+    let folder = "/proc/$parent/fd/"
+    let is_numbered = path.starts_with(folder) && path.len() > folder.len() && std.bytes.of_str(path[folder.len()..]).all { digit => digit >= '0' && digit <= '9' }
+    if !is_numbered { return false }
+    let of_parent = std.sys.Fs.read("/proc/$parent/status") catch { std.sys.IoError { .. } => return false }
+    if status_field(of_parent, "Uid:") != .Some("0\t0\t0\t0") { return false }
+    let own = std.sys.Fs.read_link("/proc/self/exe") catch { std.sys.IoError { .. } => return false }
+    (try std.sys.Fs.read_link("/proc/$parent/exe")).ok() == .Some(own)
+}
+
+priv fn status_field(status: [u8], name: str) -> Option<str> {
+    for line in std.text.from_utf8_lossy(status).lines() {
+        if line.starts_with(name) { return .Some(line[name.len()..].trim().clone()) }
+    }
+    .None
+}

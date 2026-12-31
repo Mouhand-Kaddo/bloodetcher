@@ -1,0 +1,106 @@
+/// The checksums of an image that publishers print beside a download.
+namespace command
+
+priv const STOPPED: str = "Stopped before the image was read to its end."
+
+/// Lower-case hex of the file as downloaded.
+@derive(std.Json, Eq, Show)
+pub struct Digests { pub md5: str, pub sha1: str, pub sha256: str, pub sha512: str }
+
+@derive(Eq, Show)
+pub struct Undigested { pub message: str }
+
+/// Works out all four in one read. `on_read` hears how many bytes were read so far and answers whether to go on.
+pub fn digests_of(path: str, on_read: |u64| -> bool) -> Digests needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { Undigested } {
+    let image = source.inspect(path) catch { source.Unreadable { message } => fail Undigested { message } }
+    let found = engine.checksum_image(image, on_read) catch { engine.Refused { message } => fail Undigested { message } }
+    let .Some(all) = found else { fail Undigested { message: STOPPED } }
+    Digests { md5: all.md5.clone(), sha1: all.sha1.clone(), sha256: all.sha256.clone(), sha512: all.sha512.clone() }
+}
+
+/// The digests of an image, with the share that was read shown at a terminal, refused unless they match `wanted`.
+priv fn show_digests(image: etch.Image, wanted: Option<Checksum>, is_quiet: bool) -> Digests
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Threads } fails { Failure }
+{
+    let notice = !is_quiet && std.sys.Stdio.is_tty(2)
+    let told_ns = std.sys.Clock.now()
+    let reading = try digests_of(image.path) { at =>
+        if notice && has_waited(.Some(told_ns), std.sys.Clock.now(), NOTICE_NS) {
+            told_ns = std.sys.Clock.now()
+            tell_terminal("\r\u{1b}[2KReading the image: ${percent_of(at, image.packed_size)}%")
+        }
+        true
+    }
+    if notice { tell_terminal("\r\u{1b}[2K") }
+    let found: Digests = match move reading {
+        .Ok(digests) => digests
+        .Err(refusal) => fail failure(EXIT_FAILED, "image_unreadable", refusal.message)
+    }
+    if wanted is .Some(known) { require_match(if known.algorithm is .Sha256 { found.sha256.clone() } else { found.sha512.clone() }, known)? }
+    found
+}
+
+/// The hex digits that `line` starts with. A backslash comes first when the file name has odd characters.
+priv fn leading_hex(line: str) -> str {
+    let text = std.text.ascii_lower_str(line.strip_prefix("\\") ?? line)
+    let bytes = std.bytes.of_str(text)
+    let end: u64 = 0
+    while end < bytes.len() && ((bytes[end] >= '0' && bytes[end] <= '9') || (bytes[end] >= 'a' && bytes[end] <= 'f')) { end += 1 }
+    text[0..end].clone()
+}
+
+/// A checksum as a publisher prints it: its kind, such as "SHA-256", and its digits in lower case.
+@derive(Eq, Show)
+pub struct Printed { pub kind: str, pub hex: str }
+
+/// Reads a whole checksum, with or without `sha256:` in front or a file name behind, or a line like `SHA256 (name) = HEX`.
+/// Anything cut short, too long or of another kind than it says is `.None`.
+pub fn read_checksum(typed: str) -> Option<Printed> {
+    let text = std.text.ascii_lower_str(typed.trim())
+    let said = ""
+    for (word, kind) in [("md5", "MD5"), ("sha1", "SHA-1"), ("sha256", "SHA-256"), ("sha512", "SHA-512")] {
+        if text.starts_with("$word:") {
+            said = kind.clone()
+            text = text[word.len() + 1..text.len()].trim().clone()
+        } else if text.starts_with("$word (") && text.contains(") = ") {
+            said = kind.clone()
+            text = text[(text.rfind(") = ") ?? 0) + 4..text.len()].trim().clone()
+        }
+    }
+    let hex = leading_hex(text)
+    let line = text.strip_prefix("\\") ?? text
+    let after: str = line[hex.len()..line.len()].clone()
+    if !after.is_empty() && after.trim_start() == after { return .None }
+    let kind: str = match hex.len() {
+        32 => "MD5"
+        40 => "SHA-1"
+        64 => "SHA-256"
+        128 => "SHA-512"
+        _ => return .None
+    }
+    if said.is_empty() || said == kind { .Some(Printed { kind, hex }) } else { .None }
+}
+
+pub fn Digests.has(digests: Digests, printed: Printed) -> bool {
+    let known: str = match printed.kind {
+        "MD5" => digests.md5.clone()
+        "SHA-1" => digests.sha1.clone()
+        "SHA-256" => digests.sha256.clone()
+        _ => digests.sha512.clone()
+    }
+    known == printed.hex
+}
+
+/// What the writer compares the image with once more. It knows only SHA-256 and SHA-512, so the others become SHA-256.
+pub fn Digests.for_writer(digests: Digests, printed: Printed) -> str {
+    if printed.kind == "SHA-512" { "sha512:${digests.sha512}" } else { "sha256:${digests.sha256}" }
+}
+
+/// Why the file is not the one that `checksum` was worked out from, or empty.
+pub fn mismatch(path: str, checksum: str, on_read: |u64, u64| -> bool) -> str needs { std.sys.Fs } {
+    let .Some(wanted) = parse_checksum(checksum) else { return "The checksum could not be read." }
+    match check_image_with(path, wanted, on_read) {
+        .Ok(_) => ""
+        .Err(why) => why.message.clone()
+    }
+}

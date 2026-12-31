@@ -1,0 +1,16 @@
+namespace app
+
+test "Arabic letters are joined and turned around" {
+    assert seen_order("سلام") == "\u{fee1}\u{fefc}\u{feb3}"
+    assert seen_order("لا") == "\u{fefb}"
+    assert seen_order("ذاكرة") == "\u{fe93}\u{feae}\u{fedb}\u{fe8d}\u{feab}"
+    assert seen_order("پارسی") == "\u{fbfd}\u{feb3}\u{fead}\u{fe8e}\u{fb58}"
+    assert seen_order("بء ب") == "\u{fe8f} \u{fe80}\u{fe8f}"
+}
+
+test "marks stay with their letter, and the rest is only turned around" {
+    assert seen_order("ذَا") == "\u{fe8d}\u{feab}\u{64e}"
+    assert seen_order("שלום") == "םולש"
+    assert seen_order("۶۴") == "۴۶"
+    assert seen_order("") == "" && seen_order("\u{64e}") == "\u{64e}"
+}

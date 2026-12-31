@@ -1,0 +1,49 @@
+/// The terminal commands, for coding agents and for people without a window.
+namespace command
+
+/// The words that start a terminal command instead of opening the window.
+pub const VERBS: [str; 8] = ["drives", "inspect", "plan", "write", "format", "save", "eject", "guide"]
+
+/// Whether `args` (without the program name) ask for a terminal command.
+pub fn is_command(args: [str]) -> bool {
+    args.len() > 0 && verb_named(args[0]).is_some()
+}
+
+/// Runs the terminal command in `args` and returns the exit status.
+pub fn run(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, std.sys.Tty, std.sys.Poll, win.Win32 }
+{
+    provide { LiveHelper(std.os.current_euid() == .Some(0) || win.is_elevated()), LiveTerminal } { answer(args) }
+}
+
+priv fn answer(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal }
+{
+    let json = wants_json(args)
+    try { obey(parse(args)?)? } catch {
+        why => {
+            report(why, json)
+            why.exit
+        }
+    }
+}
+
+priv fn obey(request: Request) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Threads, Helper, Terminal } fails { Failure }
+{
+    if request.help {
+        print_text(help_for(request.verb), request.json)
+        return EXIT_OK
+    }
+    match request.verb {
+        .Drives => run_drives(request)?
+        .Inspect => run_inspect(request)?
+        .Plan => run_plan(with_region(request)?)?
+        .Write | .Format | .Save => run_write(with_region(request)?)?
+        .Eject => run_eject(request)?
+        .Guide => {
+            print_text(for_this_system(GUIDE), request.json)
+            EXIT_OK
+        }
+    }
+}

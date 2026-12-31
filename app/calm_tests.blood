@@ -1,0 +1,34 @@
+namespace app
+
+/// Plays an idle minute in which each second costs `cost(frames drawn so far)` milliseconds of processor time, and counts the frames.
+priv fn frames_drawn(cost: u64 -> u64) -> u64 {
+    let calmer = Calmer {}
+    let drawn: u64 = 0
+    let effort = win.Effort { at: 5_000, spent: 300 }
+    for _ in 0..60 {
+        while calmer.wants_frame(.Some(effort)) { drawn += 1 }
+        effort.at += 1_000
+        effort.spent += cost(drawn)
+    }
+    drawn
+}
+
+test "a computer that is quiet draws no extra frame" {
+    assert frames_drawn({ _ => 0 }) == 0
+    assert frames_drawn({ _ => 500 }) == 0
+}
+
+test "a busy driver gets one burst, and a driver that stays busy only three" {
+    assert frames_drawn({ drawn => if drawn < 150 { 980 } else { 2 } }) == 150
+    assert frames_drawn({ drawn => if drawn < 300 { 980 } else { 2 } }) == 300
+    assert frames_drawn({ _ => 980 }) == 450
+}
+
+test "work, a hidden window and other drivers draw no extra frame" {
+    let calmer = Calmer {}
+    for second in 0u64..60 {
+        assert !calmer.wants_frame(.Some(win.Effort { at: second * 1_000, spent: second * 1_000 }))
+        assert !calmer.wants_frame(.None)
+    }
+    assert calmer.is_watching()
+}

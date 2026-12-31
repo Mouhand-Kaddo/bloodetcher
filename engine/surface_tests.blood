@@ -1,0 +1,265 @@
+namespace engine
+
+priv const HONEST_BYTES: u64 = 20 * MEBIBYTE + 512
+priv const FAKE_BYTES: u64 = 90 * MEBIBYTE
+priv const HUGE_BYTES: u64 = 2_000_000_000_000
+priv const ODD_REAL_BYTES: u64 = 37 * MEBIBYTE + 512
+priv const REAL_BYTES: u64 = 37 * MEBIBYTE
+priv const BAD_AT: u64 = 7 * MEBIBYTE
+
+@derive(Copy, Eq, Show)
+priv enum Flaw { Nothing, Wraps { real: u64 }, DropsPast { real: u64 }, UnreadableAt { place: u64 }, UnwritableAt { place: u64 }, SticksBitAt { place: u64 }, EmptiesOnFlush }
+
+/// The flaw of the test drive that claims `size` bytes. Layers for threads hold no state, so the size picks it.
+priv fn flaw_of(size: u64) -> Flaw {
+    match size {
+        94371840 => .Wraps { real: REAL_BYTES }
+        94371841 => .Wraps { real: 32 * MEBIBYTE }
+        94371842 => .Wraps { real: ODD_REAL_BYTES }
+        94371843 => .DropsPast { real: REAL_BYTES }
+        94371844 => .UnreadableAt { place: BAD_AT + 9000 }
+        94371845 => .UnwritableAt { place: BAD_AT + 9000 }
+        94371846 => .UnreadableAt { place: FAKE_BYTES - 1 }
+        94371847 => .SticksBitAt { place: BAD_AT + 77 }
+        94371848 => .EmptiesOnFlush
+        2000000000000 => .Wraps { real: REAL_BYTES }
+        2000000000001 => .DropsPast { real: REAL_BYTES }
+        _ => .Nothing
+    }
+}
+
+priv fn write_wrapped(fd: std.os.Fd, at: u64, bytes: [u8], real: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let place = (at + done) % real
+        let len = std.num.min(bytes.len() - done, real - place)
+        let _ = std.sys.Fs.write_at(fd, place, bytes[done..done + len])?
+        done += len
+    }
+}
+
+priv fn read_wrapped(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes, real: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < len {
+        let place = (at + done) % real
+        done += std.sys.Fs.read_at(fd, place, std.num.min(len - done, real - place), mut into)?
+    }
+}
+
+priv layer Flawed: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        match flaw_of(std.sys.Fs.size(fd)?) {
+            .Wraps { real } => write_wrapped(fd, at, bytes, real)?
+            .DropsPast { real } if at >= real => {}
+            .UnwritableAt { place } if at <= place && place < at + bytes.len() => fail std.sys.io_of(std.os.EIO, "")
+            _ => return std.sys.Fs.write_at(fd, at, bytes)?
+        }
+        bytes.len()
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let start = into.len()
+        match flaw_of(std.sys.Fs.size(fd)?) {
+            .Wraps { real } => {
+                read_wrapped(fd, at, len, mut into, real)?
+                return len
+            }
+            .UnreadableAt { place } if at <= place && place < at + len => fail std.sys.io_of(std.os.EIO, "")
+            .SticksBitAt { place } if at <= place && place < at + len => {
+                let got = std.sys.Fs.read_at(fd, at, len, mut into)?
+                into.set(start + place - at, into.byte(start + place - at) | 4)
+                return got
+            }
+            _ => return std.sys.Fs.read_at(fd, at, len, mut into)?
+        }
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if flaw_of(std.sys.Fs.size(fd)?) is .EmptiesOnFlush { std.sys.Fs.truncate(fd, 0)? }
+    }
+    ..
+}
+
+/// Tests an honest drive and a drive of `size` bytes together and answers what was said about the second one.
+priv fn verdict_on(size: u64, passes: u64) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, std.os.Libc, Media } fails { std.sys.IoError }
+{
+    let dir = std.test.TempDir.with_prefix("etch")?
+    defer std.test.TempDir.close_quiet(move dir)
+    make_drives(dir.path(), [HONEST_BYTES, size])?
+    let image = pattern(3 * MEBIBYTE + 5)
+    std.sys.Fs.write("${dir.path()}/image.img", image)?
+    let (_, witnessed) = run_job(etch.Job { surface_passes: passes, ..job_for(dir.path(), 2)? }, .None)?
+    let stored = std.sys.Fs.read("${dir.path()}/stick0.drive")?
+    if stored.view_of()[0..image.len()] != image[..] || !(last_stage(witnessed, 0) is .Done) { return "the honest drive was not written" }
+    if outcome(witnessed) != (1, 1, false) { return "wrong outcome ${outcome(witnessed).0}" }
+    for event in witnessed.events {
+        if event is .Progress { target: 1, stage: .Writing | .Flushing | .Verifying, .. } { return "the bad drive was written" }
+    }
+    failure_of(witnessed, 1)
+}
+
+priv fn fake_words(claimed: u64, real: u64) -> str {
+    let Setback.Broken { message } = fake_of(claimed, real) else { return "" }
+    message
+}
+
+test "a pattern names the place each block was written for" {
+    let pattern = Pattern.new(PatternKey { seed: 5 })
+    let block = pattern.expected(3 * MEBIBYTE + 1024, 512).to_vec()
+    assert pattern.origin(block, 9 * MEBIBYTE) == .Some(3 * MEBIBYTE + 1024)
+    assert pattern.origin(block, MEBIBYTE).is_none()
+    assert !pattern.fits(4 * MEBIBYTE + 1024, block) && pattern.fits(3 * MEBIBYTE + 1024, block)
+    block[300] = block[300] ^ 1
+    assert pattern.origin(block, 9 * MEBIBYTE).is_none()
+    let other = Pattern.new(PatternKey { seed: 6 })
+    assert other.origin(pattern.expected(0, 512), 9 * MEBIBYTE).is_none()
+}
+
+test "the second pattern of a pair stores the opposite of every bit" {
+    let first = Pattern.new(PatternKey { seed: 5 })
+    let second = Pattern.new(PatternKey { seed: 5, is_inverted: true })
+    let kept = first.expected(MEBIBYTE, 8192).to_vec()
+    let opposite = second.expected(MEBIBYTE, 8192).to_vec()
+    for i in 0..kept.len() { assert kept[i] ^ opposite[i] == 255 }
+    assert second.origin(opposite, 2 * MEBIBYTE) == .Some(MEBIBYTE)
+}
+
+test "the fine net catches a wrap at any whole mebibyte" {
+    for size in [90 * MEBIBYTE, 1000 * MEBIBYTE + 512, 4096 * MEBIBYTE] {
+        let places = fine_net(size)
+        for real in 1..size / MEBIBYTE {
+            assert places.any { place => place >= real * MEBIBYTE && places.contains(place % (real * MEBIBYTE)) }
+            if real > 1100 { break }
+        }
+    }
+    assert fine_net(HUGE_BYTES).len() < 4000
+}
+
+test "nets stay inside the drive, sorted and without repeats" {
+    for size in [PROBE_BYTES, 5000u64, MEBIBYTE, 13 * MEBIBYTE + 512, HUGE_BYTES, std.u64.MAX] {
+        let fine = if size == std.u64.MAX { wide_net(0, size) } else { fine_net(size) }
+        let nets = [wide_net(0, size), wide_net(size / 2, size), move fine]
+        for places in nets {
+            assert places[0] == 0 && places[places.len() - 1] <= size - PROBE_BYTES
+            for i in 1..places.len() { assert places[i - 1] < places[i] }
+        }
+    }
+}
+
+test "a little lost at the end is no proof of a fake" {
+    let probes = [Probe { at: 0, trace: .Kept }, Probe { at: 40 * MEBIBYTE, trace: .Kept }, Probe { at: 80 * MEBIBYTE, trace: .Lost }]
+    assert trusted_size(probes, 90 * MEBIBYTE, false) == 90 * MEBIBYTE
+    assert trusted_size(probes, 90 * MEBIBYTE, true) == 80 * MEBIBYTE
+    probes[1].trace = .Lost
+    assert trusted_size(probes, 90 * MEBIBYTE, false) == 40 * MEBIBYTE
+    probes[0].trace = .Lost
+    assert trusted_size(probes, 90 * MEBIBYTE, false) == 90 * MEBIBYTE
+    let edge = [Probe { at: 0, trace: .Kept }, Probe { at: 88 * MEBIBYTE, trace: .Lost }, Probe { at: 89 * MEBIBYTE, trace: .Lost }]
+    assert trusted_size(edge, 90 * MEBIBYTE, false) == 90 * MEBIBYTE && trusted_size(edge, 90 * MEBIBYTE, true) == 88 * MEBIBYTE
+}
+
+test "good drives pass one to four tests and are then written" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        for passes in [1u64, 4] {
+            let dir = std.test.TempDir.with_prefix("etch")?
+            defer std.test.TempDir.close_quiet(move dir)
+            make_drives(dir.path(), [HONEST_BYTES, 4 * MEBIBYTE + 77, 4 * MEBIBYTE])?
+            let image = pattern(2 * MEBIBYTE + 100)
+            std.sys.Fs.write("${dir.path()}/image.img", image)?
+            let (is_success, witnessed) = run_job(etch.Job { surface_passes: passes, ..job_for(dir.path(), 3)? }, .None)?
+            assert is_success && outcome(witnessed) == (3, 0, false)
+            let tested: u64 = 0
+            for event in witnessed.events {
+                if event is .Progress { target: 0, stage: .Testing, bytes, total, .. } {
+                    assert total == HONEST_BYTES * 2 * passes && bytes >= tested && bytes <= total
+                    tested = bytes
+                }
+            }
+            assert tested == HONEST_BYTES * 2 * passes
+            for i in 0..3 { assert std.sys.Fs.read("${dir.path()}/stick$i.drive")?[0..image.len()] == image[..] }
+        }
+    }
+}
+
+test "a drive that wraps or drops writes is called a fake with its real size" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        provide { Flawed } {
+            for (claimed, real) in [(FAKE_BYTES, REAL_BYTES), (FAKE_BYTES + 1, 32 * MEBIBYTE), (FAKE_BYTES + 2, ODD_REAL_BYTES), (FAKE_BYTES + 3, REAL_BYTES)] {
+                assert verdict_on(claimed, 1)? == fake_words(claimed, real)
+            }
+        }
+    }
+}
+
+@target(os: "linux")
+test "a fake drive of two terabytes is found within seconds" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let began = std.sys.Clock.now()
+        provide { Flawed } {
+            for claimed in [HUGE_BYTES, HUGE_BYTES + 1] { assert verdict_on(claimed, 1)? == fake_words(claimed, REAL_BYTES) }
+        }
+        assert std.sys.Clock.now() - began < 10 * NS_PER_SECOND
+    }
+}
+
+test "a bad block is reported where it is" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        provide { Flawed } {
+            for (claimed, place) in [(FAKE_BYTES + 4, "7 MB"), (FAKE_BYTES + 5, "7 MB"), (FAKE_BYTES + 6, "89 MB"), (FAKE_BYTES + 7, "7 MB")] {
+                assert verdict_on(claimed, 2)?.contains("does not keep data at $place")
+            }
+        }
+    }
+}
+
+test "a drive pulled out during the test is not called a fake" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        provide { Flawed } { assert verdict_on(FAKE_BYTES + 8, 1)?.contains("Plug it in again") }
+    }
+}
+
+test "a test can be stopped and nothing is written afterwards" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [HONEST_BYTES, HONEST_BYTES])?
+        std.sys.Fs.write("${dir.path()}/image.img", pattern(MEBIBYTE))?
+        let job = etch.Job { surface_passes: 2, max_bytes_per_second: 20 * MEBIBYTE, ..job_for(dir.path(), 2)? }
+        let (_, witnessed) = run_job(job, .Some(.Testing))?
+        let (succeeded, failed, cancelled) = outcome(witnessed)
+        assert succeeded == 0 && failed == 0 && cancelled
+        assert last_stage(witnessed, 0) is .Cancelled
+        assert last_stage(witnessed, 1) is .Cancelled
+        assert witnessed.cancel_ns < 250_000_000
+    }
+}
+
+test "a good block that failed together with a bad one is not blamed" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [HONEST_BYTES])?
+        let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move events)
+        let desk = Desk.new(events.sink(), Flag.new())
+        defer Desk.release(move desk)
+        let blamed: Vec<u64> = []
+        Vec.drain_with(open_all(job_for(dir.path(), 1)?)?) { move one => blamed = blame_after_damage(move one, desk) }
+        assert blamed == [BAD_AT - MEBIBYTE, BAD_AT]
+    }
+}
+
+/// Where the fault is said to be when the block before `BAD_AT` failed, first on a whole drive and then on a damaged one.
+priv fn blame_after_damage(move one: Opened, desk: Desk) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, Media } {
+    let Opened { index, drive, fd, is_direct, sector } = move one
+    let bench = Bench { index, drive: move drive, fd: Shared.new(move fd), is_direct, sector, is_install_stick: false, passes: 1, rate: 0, readers: 1, desk: desk.share() }
+    let gauge = Gauge { target: 0, total: 0, rate: 0 }
+    let key = PatternKey { seed: 9 }
+    let fault = Fault { at: BAD_AT - MEBIBYTE, is_unreadable: true }
+    let blamed: Vec<u64> = []
+    if (try fill_drive(bench, key, mut gauge)).is_ok() && (try pin_down(bench, fault, key, mut gauge)) is .Ok(found) { blamed.push(found.at) }
+    let _damaged = bench.fd.with { fd => (try std.sys.Fs.write_at(fd, BAD_AT + 5000, b"damage")).is_ok() }
+    if (try pin_down(bench, fault, key, mut gauge)) is .Ok(found) { blamed.push(found.at) }
+    bench.abandon()
+    blamed
+}

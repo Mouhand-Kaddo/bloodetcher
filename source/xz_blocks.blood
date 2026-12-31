@@ -1,0 +1,201 @@
+namespace source
+
+priv const XZ_WORKERS: u64 = 4
+priv const XZ_MAX_WORK_BYTES: u64 = 335_544_320
+priv const XZ_LZMA2: u64 = 0x21
+priv const XZ_BLOCK_HEAD: u64 = 32
+
+@derive(Copy)
+priv struct XzRecord { at: u64, unpadded: u64, unpacked: u64 }
+
+/// An xz file whose blocks can be unpacked side by side.
+priv struct XzPlan { header: Vec<u8>, records: Vec<XzRecord>, workers: u64 }
+
+priv enum XzResult { Unpacked(Vec<u8>), Damaged, Unread(std.sys.IoKind) }
+
+/// Like `stream`, but unpacks xz files made of several blocks on several threads.
+pub fn stream_fast(image: etch.Image, sink: |[u8]| -> bool from {}) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { Unreadable } {
+    if !(image.packing is .Xz) { return stream(image, sink)? }
+    let fd = open_image(image.path, image.name)?
+    let plan = try xz_plan(fd, image)
+    match move plan {
+        .Ok(.Some(found)) => stream_xz_blocks(move fd, move found, image, sink)?
+        .Ok(.None) => {
+            std.sys.Fs.close_quiet(move fd)
+            stream(image, sink)?
+        }
+        .Err(problem) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail problem
+        }
+    }
+}
+
+/// `.None` when the file has to be unpacked from start to end.
+priv fn xz_plan(fd: std.os.Fd, image: etch.Image) -> Option<XzPlan> needs { std.sys.Fs } fails { Unreadable } {
+    let size = size_of(fd, image.name)?
+    if size != image.packed_size { fail changed(image.name) }
+    let .Some(layout) = xz_layout(fd, size, image.name)? else { return .None }
+    let largest: u64 = 0
+    for record in layout.records {
+        if !xz_is_plain_block(fd, record.at, image.name)? { return .None }
+        largest = std.num.max(largest, record.unpadded + 2 * std.num.min(record.unpacked, XZ_MAX_WORK_BYTES))
+    }
+    let workers = std.num.min(std.num.min(XZ_WORKERS, layout.records.len()), XZ_MAX_WORK_BYTES / std.num.max(largest, 1))
+    if workers < 2 { return .None }
+    let XzLayout { header, records } = move layout
+    .Some(XzPlan { header: move header, records: move records, workers })
+}
+
+/// Where the blocks of an xz file are.
+struct XzLayout { header: Vec<u8>, records: Vec<XzRecord> }
+
+/// `.None` when the file does not hold exactly one stream, or its index is too large to read quickly.
+fn xz_layout(fd: std.os.Fd, size: u64, name: str) -> Option<XzLayout> needs { std.sys.Fs } fails { Unreadable } {
+    if size < 3 * XZ_FRAME_LEN { return .None }
+    let header = read_range(fd, 0, XZ_FRAME_LEN, name)?
+    let footer = read_range(fd, size - XZ_FRAME_LEN, XZ_FRAME_LEN, name)?
+    if !has(footer.view_of(), 10, b"YZ") || std.bytes.load_u32_le(footer.view_of(), 0) != std.hash.crc32(footer.view_of()[4..10]) { return .None }
+    if header.len() != XZ_FRAME_LEN || header.view_of()[6..8] != footer.view_of()[8..10] { return .None }
+    let index_len = (std.bytes.load_u32_le(footer.view_of(), 4).to_u64() + 1) * 4
+    if index_len > XZ_MAX_INDEX || index_len > size - 2 * XZ_FRAME_LEN { return .None }
+    let index_at = size - XZ_FRAME_LEN - index_len
+    let index = read_range(fd, index_at, index_len, name)?
+    let .Some(totals) = xz_parse_index(index.view_of(), index_at - XZ_FRAME_LEN) else { fail damaged(name) }
+    if totals.packed != index_at - XZ_FRAME_LEN { return .None }
+    .Some(XzLayout { header: header.into_vec(), records: xz_records(index.view_of()) })
+}
+
+priv fn xz_records(index: [u8]) -> Vec<XzRecord> {
+    let cursor: u64 = 1
+    let count = xz_read_number(index, mut cursor) ?? 0
+    let records: Vec<XzRecord> = []
+    let at = XZ_FRAME_LEN
+    for _ in 0..count {
+        let unpadded = xz_read_number(index, mut cursor) ?? 0
+        records.push(XzRecord { at, unpadded, unpacked: xz_read_number(index, mut cursor) ?? 0 })
+        at += (unpadded + 3) / 4 * 4
+    }
+    records
+}
+
+/// Whether the block uses LZMA2 alone, the only filter the built-in decoder knows.
+priv fn xz_is_plain_block(fd: std.os.Fd, at: u64, name: str) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let head = read_range(fd, at, XZ_BLOCK_HEAD, name)?
+    if head.len() < XZ_BLOCK_HEAD { return false }
+    let flags = head.view_of()[1]
+    let cursor: u64 = 2
+    if (flags & 0x40) != 0 && xz_read_number(head.view_of(), mut cursor).is_none() { return false }
+    if (flags & 0x80) != 0 && xz_read_number(head.view_of(), mut cursor).is_none() { return false }
+    (flags & 3) == 0 && xz_read_number(head.view_of(), mut cursor) == .Some(XZ_LZMA2)
+}
+
+priv linear struct XzDuty { fd: Shared<std.os.Fd>, plan: Shared<XzPlan>, first: u64, done: std.sync.Sink<XzResult> }
+
+priv fn stream_xz_blocks(move fd: std.os.Fd, move plan: XzPlan, image: etch.Image, sink: |[u8]| -> bool from {}) -> u64 needs { std.sys.Fs, std.sys.Threads } fails { Unreadable } {
+    let blocks = plan.records.len()
+    let workers = plan.workers
+    let shared_fd = Shared.new(move fd)
+    let shared_plan = Shared.new(move plan)
+    let results: Vec<std.sync.Channel<XzResult>> = Vec.new_linear()
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    for first in 0..workers {
+        let done: std.sync.Channel<XzResult> = std.sync.Channel.new(1)
+        match std.sys.Thread.spawn(XzDuty { fd: shared_fd.share(), plan: shared_plan.share(), first, done: done.sink() }, { move own => unpack_xz_blocks(move own) }) {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(refusal) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refusal
+                arg.release()
+            }
+        }
+        results.push_linear(move done)
+    }
+    let delivery = Delivery { name: image.name.clone(), packed: true, expected: image.unpacked_size, handed_over: 0, stopped: false }
+    let outcome = try hand_over_blocks(results.view_linear(), blocks, mut delivery, sink)
+    Vec.drain_with(move results) { move done => std.sync.Channel.close_drain(move done) { move _unused => {} } }
+    Vec.drain_with(move threads) { move thread => std.sys.Thread.join(move thread) }
+    Shared.release(move shared_plan)
+    Shared.release_with(move shared_fd) { move last => std.sys.Fs.close_quiet(move last) }
+    outcome?
+    delivery.finish()?
+}
+
+priv fn hand_over_blocks(results: [std.sync.Channel<XzResult>], blocks: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) fails { Unreadable } {
+    for i in 0..blocks {
+        let result = results[i % results.len()].recv() catch { std.sync.ChannelClosed => fail Unreadable { message: "${delivery.name} could not be unpacked because this computer is too busy. Close some programs and try again." } }
+        match result {
+            .Unpacked(bytes) => if !delivery.hand_over(bytes, sink)? { return }
+            .Damaged => fail damaged(delivery.name)
+            .Unread(kind) => fail read_failed(delivery.name, kind)
+        }
+    }
+}
+
+priv fn XzDuty.release(move duty: XzDuty) needs { std.sys.Fs } {
+    let XzDuty { fd, plan, done, .. } = move duty
+    std.sync.Sink.release(move done)
+    Shared.release(move plan)
+    Shared.release_with(move fd) { move last => std.sys.Fs.close_quiet(move last) }
+}
+
+priv fn unpack_xz_blocks(move duty: XzDuty) needs { std.sys.Fs } {
+    let packed = std.bytes.Bytes.new()
+    let blocks = duty.plan.with { plan => plan.records.len() }
+    let workers = duty.plan.with { plan => plan.workers }
+    let i = duty.first
+    while i < blocks {
+        let result = duty.plan.with { plan => duty.fd.with { fd => unpack_xz_block(fd, plan, i, mut packed) } }
+        let is_wanted = duty.done.send(move result).is_ok()
+        if !is_wanted { break }
+        i += workers
+    }
+    duty.release()
+}
+
+/// Unpacks one block as if it were a file of its own, so the decoder checks its header, content and index entry.
+priv fn unpack_xz_block(fd: std.os.Fd, plan: XzPlan, i: u64, mut packed: std.bytes.Bytes) -> XzResult needs { std.sys.Fs } {
+    let record = plan.records[i]
+    let padded = (record.unpadded + 3) / 4 * 4
+    packed.clear()
+    packed.reserve(padded + 64)
+    packed.push_bytes(plan.header)
+    let got = std.sys.Fs.read_at(fd, record.at, padded, mut packed) catch { e => return .Unread(e.kind) }
+    if got != padded { return .Damaged }
+    push_xz_ending(mut packed, record, plan.header.view_of()[6..8])
+    let unpacked: Vec<u8> = Vec.with_capacity(record.unpacked)
+    let options = xz.Options { max_out: record.unpacked, max_dict: std.u64.MAX, max_blocks: 1 }
+    let is_good = (try xz.decompress_into(packed.view_of(), options, mut unpacked)) == .Ok(record.unpacked)
+    if is_good { .Unpacked(move unpacked) } else { .Damaged }
+}
+
+priv fn push_xz_ending(mut out: std.bytes.Bytes, record: XzRecord, flags: [u8]) {
+    let sizes = std.bytes.Bytes.new()
+    push_xz_number(mut sizes, record.unpadded)
+    push_xz_number(mut sizes, record.unpacked)
+    push_xz_index(mut out, 1, sizes.view_of(), flags)
+}
+
+/// Adds the index and footer of a file with `blocks` blocks, whose sizes are written down in `sizes`.
+priv fn push_xz_index(mut out: std.bytes.Bytes, blocks: u64, sizes: [u8], flags: [u8]) {
+    let index = std.bytes.Bytes.from_vec(b"\x00")
+    push_xz_number(mut index, blocks)
+    index.push_bytes(sizes)
+    while index.len() % 4 != 0 { index.push_byte(0) }
+    index.push_u32_le(std.hash.crc32(index.view_of()))
+    let footer = std.bytes.Bytes.new()
+    footer.push_u32_le((index.len() / 4 - 1).to_u32())
+    footer.push_bytes(flags)
+    out.push_bytes(index.view_of())
+    out.push_u32_le(std.hash.crc32(footer.view_of()))
+    out.push_bytes(footer.view_of())
+    out.push_bytes(b"YZ")
+}
+
+priv fn push_xz_number(mut out: std.bytes.Bytes, value: u64) {
+    let rest = value
+    while rest >= 128 {
+        out.push_byte((rest & 127).to_u8() | 128)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}

@@ -1,0 +1,4 @@
+Package {
+    name: "setupanswers"
+    deps: [Dep { name: "etch" }, Dep { name: "drives" }]
+}

@@ -1,0 +1,126 @@
+namespace etch
+
+/// A whole disk the user could write to, or a practice file standing in for one.
+@derive(std.Json, Eq, Show)
+pub struct Drive {
+    pub path: str
+    pub model: str
+    pub vendor: str
+    pub serial: str
+    pub transport: str
+    pub size: u64
+    pub removable: bool
+    pub read_only: bool
+    pub system: bool
+    pub practice: bool
+    pub mounts: Vec<str>
+    /// The kernel's count for this very disk or card; it changes on every re-plug. 0 when unknown.
+    pub sequence: u64 = 0
+    /// The names of the file systems on it, or their kinds when they have no name.
+    pub volumes: Vec<str> = []
+    /// The bytes in one sector, or 0 when listing the drive does not tell.
+    pub sector: u64 = 0
+}
+
+/// Why a drive cannot be picked, or needs a second look before it is.
+@derive(Copy, Eq, Show)
+pub enum Concern { System, ReadOnly, TooSmall, NoMedia, HoldsImage, NotRemovable, VeryLarge }
+
+/// Whether the concern stops the drive from being written at all.
+pub fn Concern.blocks(c: Concern) -> bool {
+    match c {
+        .System | .ReadOnly | .TooSmall | .NoMedia | .HoldsImage => true
+        .NotRemovable | .VeryLarge => false
+    }
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Packing { Raw, Gzip, Xz, Zstd, Bzip2, Zip }
+
+/// What is known about an image file before it is written.
+@derive(std.Json, Eq, Show)
+pub struct Image {
+    pub path: str
+    pub name: str
+    pub packing: Packing
+    pub packed_size: u64
+    pub unpacked_size: Option<u64>
+    pub bootable: bool
+    pub modified_ns: u64 = 0
+    /// A Windows install image. Drives get an install stick built from it, and
+    /// `unpacked_size` is the smallest drive that holds one. A packed one has to go through `source.unpack` first.
+    pub windows: bool = false
+    /// Which computers an install stick from this Windows image can start, or `.Automatic` while that is not known.
+    pub starts_on: Firmware = .Automatic
+}
+
+pub const UEFI_ONLY: str = "Starts computers with UEFI, not old BIOS-only ones."
+pub const ANY_FIRMWARE: str = "Starts computers with UEFI and old BIOS ones."
+pub const BIOS_ONLY: str = "Starts old BIOS computers, not ones with UEFI only."
+
+/// How much of a drive an MBR partition table reaches, in bytes.
+pub const MBR_REACH: u64 = 2_199_023_255_552
+
+/// Whether a Windows stick with `layout` fills more of a drive of `capacity` bytes than an MBR reaches.
+/// One with FAT32 never does, because its partition stays small.
+pub fn Layout.outgrows_mbr(layout: Layout, capacity: u64) -> bool { layout.file_system is .Ntfs && capacity > MBR_REACH }
+
+/// Which computers an install stick made from `image` with `layout` starts, or `.Automatic` while the image is
+/// packed and that is not known. `capacity` is the size of the drive, or 0 before one is picked.
+pub fn firmware_of(image: Image, layout: Layout, capacity: u64 = 0) -> Firmware {
+    if layout.firmware is .Automatic && layout.table is .Automatic && layout.outgrows_mbr(capacity) { return .Uefi }
+    if layout.firmware is .Uefi || (layout.firmware is .Automatic && layout.table is .Gpt) { return .Uefi }
+    if layout.firmware is .Automatic || !(image.starts_on is .Automatic) { image.starts_on } else { layout.firmware }
+}
+
+/// The same in one sentence, or nothing while it is not known.
+pub fn starts_text(image: Image, layout: Layout, capacity: u64 = 0) -> str {
+    match firmware_of(image, layout, capacity) {
+        .Automatic => ""
+        .Uefi => UEFI_ONLY
+        .Bios => BIOS_ONLY
+        .UefiAndBios => ANY_FIRMWARE
+    }
+}
+
+/// A drive as the user confirmed it. The writer refuses the path if anything here changed since.
+@derive(std.Json, Eq, Show)
+pub struct Target { pub path: str, pub serial: str, pub size: u64, pub sequence: u64 = 0 }
+
+/// Everything the privileged writer needs, sent as one JSON line on its standard input.
+@derive(std.Json, Eq, Show)
+pub struct Job {
+    pub image: str
+    pub targets: Vec<Target>
+    pub verify: bool
+    pub eject: bool
+    pub practice_dir: str
+    pub max_bytes_per_second: u64
+    /// Size and time of the image file as the user confirmed it.
+    pub image_size: u64 = 0
+    pub image_modified_ns: u64 = 0
+    /// `sha256:HEX` or `sha512:HEX` of the image file as downloaded, or empty.
+    pub checksum: str = ""
+    pub task: Task = .Write
+    pub layout: Layout = Layout {}
+    pub setup: SetupAnswers = SetupAnswers {}
+    /// How often the whole drive is tested for bad or faked storage first, up to `MAX_SURFACE_PASSES`.
+    pub surface_passes: u64 = 0
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Stage { Waiting, Unpacking, Testing, Writing, Flushing, Verifying, Done, Failed, Cancelled }
+/// One JSON line on the writer's standard output. `target` indexes `Job.targets`.
+@derive(std.Json, Eq, Show)
+pub enum Event {
+    Progress { target: u64, stage: Stage, bytes: u64, total: u64, bytes_per_second: u64 }
+    TargetFailed { target: u64, message: str }
+    JobFailed { message: str }
+    Finished { succeeded: u64, failed: u64, digest: str, seconds: u64, cancelled: bool }
+}
+
+/// The line that asks the writer to stop. Closing its standard input does the same.
+pub const CANCEL_LINE: str = "cancel"
+
+/// Files are much faster than sticks, so practice for people is slowed down to look like the real thing.
+pub const PRACTICE_BYTES_PER_SECOND: u64 = 120_000_000

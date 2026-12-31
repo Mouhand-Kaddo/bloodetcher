@@ -1,0 +1,119 @@
+namespace engine
+
+priv fn format_of(dir: str, count: u64, layout: etch.Layout) -> etch.Job needs { std.sys.Fs } fails { std.sys.IoError } {
+    etch.Job { image: "", task: .Format, layout: layout.clone(), ..job_for(dir, count)? }
+}
+
+priv fn dirty(path: str, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, pattern(4 * MEBIBYTE))?
+    let _ = std.sys.Fs.write_at(fd, len - MEBIBYTE, pattern(MEBIBYTE))?
+}
+
+priv fn bytes_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, at, len)?
+}
+
+test "drives of different sizes are formatted together, and one that is too small fails alone" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [64 * MEBIBYTE, 4 * MEBIBYTE, if std.os.target() is .Windows { 20 * MEBIBYTE } else { 40 * 1024 * MEBIBYTE }])?
+        dirty("${dir.path()}/stick0.drive", 64 * MEBIBYTE)?
+        let (is_success, witnessed) = run_job(format_of(dir.path(), 3, etch.Layout { label: "Bones" })?, .None)?
+        assert !is_success && outcome(witnessed) == (2, 1, false)
+        assert failure_of(witnessed, 1).contains("at least 16 MB")
+        assert bytes_at("${dir.path()}/stick0.drive", MEBIBYTE + 82, 5)? == b"FAT32"
+        assert bytes_at("${dir.path()}/stick0.drive", MEBIBYTE + 71, 11)? == b"BONES      "
+        assert bytes_at("${dir.path()}/stick0.drive", 63 * MEBIBYTE, MEBIBYTE)?.all({ byte => byte == 0 })
+        assert bytes_at("${dir.path()}/stick2.drive", MEBIBYTE + 3, 5)? == b"EXFAT"
+        assert last_stage(witnessed, 2) is .Done
+    }
+}
+
+test "a full format leaves nothing of what was there" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [64 * MEBIBYTE])?
+        let path = "${dir.path()}/stick0.drive"
+        std.sys.Fs.write(path, Vec.filled(64 * MEBIBYTE, 0xaau8))?
+        let job = format_of(dir.path(), 1, etch.Layout { file_system: .ExFat, table: .Gpt, branded: false, full_format: true })?
+        let (is_success, _) = run_job(job, .None)?
+        assert is_success
+        assert bytes_at(path, 8 * MEBIBYTE, 54 * MEBIBYTE)?.all({ byte => byte == 0 })
+        assert bytes_at(path, 512, 8)? == b"EFI PART" && bytes_at(path, 64 * MEBIBYTE - 512, 8)? == b"EFI PART"
+    }
+}
+
+test "damage to a formatted drive is found" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [64 * MEBIBYTE])?
+        provide { FlipsOneByteOnFlush } {
+            let (is_success, witnessed) = run_job(format_of(dir.path(), 1, etch.Layout { full_format: true })?, .None)?
+            assert !is_success && failure_of(witnessed, 0).contains("did not keep what was written at 5 MB")
+            assert is_blank_at_both_ends(std.sys.Fs.read("${dir.path()}/stick0.drive")?)
+        }
+    }
+}
+
+test "wishes that cannot be met leave the drive as it was" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [64 * MEBIBYTE])?
+        let path = "${dir.path()}/stick0.drive"
+        dirty(path, 64 * MEBIBYTE)?
+        let before = std.sys.Fs.read(path)?
+        for layout in [etch.Layout { file_system: .ReFs }, etch.Layout { cluster_bytes: 3 }, etch.Layout { label: "a:b" }, etch.Layout { persistence_bytes: 9 }, etch.Layout { firmware: .Bios }] {
+            let (is_success, witnessed) = run_job(format_of(dir.path(), 1, layout)?, .None)?
+            assert !is_success && outcome(witnessed) == (0, 1, false)
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
+
+test "cancelling a full format ends quickly" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [64 * MEBIBYTE])?
+        dirty("${dir.path()}/stick0.drive", 64 * MEBIBYTE)?
+        let job = etch.Job { max_bytes_per_second: 20 * MEBIBYTE, ..format_of(dir.path(), 1, etch.Layout { full_format: true })? }
+        let (is_success, witnessed) = run_job(job, .Some(.Writing))?
+        assert !is_success && last_stage(witnessed, 0) is .Cancelled && witnessed.cancel_ns < 300_000_000
+        assert is_blank_at_both_ends(std.sys.Fs.read("${dir.path()}/stick0.drive")?)
+    }
+}
+
+test "parts that touch are written once" {
+    let joined = join_spans([Span { at: 8, len: 4 }, Span { at: 0, len: 4 }, Span { at: 4, len: 2 }, Span { at: 9, len: 1 }])
+    assert joined == [Span { at: 0, len: 6 }, Span { at: 8, len: 4 }]
+}
+
+test "a drive that fails its test is not formatted, and the others are" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.test.TempDir.with_prefix("etch")?
+        defer std.test.TempDir.close_quiet(move dir)
+        make_drives(dir.path(), [64 * MEBIBYTE, FAKE_BYTES, 4 * MEBIBYTE])?
+        provide { Flawed } {
+            let (_, witnessed) = run_job(etch.Job { surface_passes: 1, ..format_of(dir.path(), 3, etch.Layout {})? }, .None)?
+            assert outcome(witnessed) == (1, 2, false) && last_stage(witnessed, 0) is .Done
+            assert failure_of(witnessed, 1) == fake_words(FAKE_BYTES, REAL_BYTES) && failure_of(witnessed, 2).contains("at least 16 MB")
+            let is_tested = false
+            for event in witnessed.events {
+                if event is .Progress { target: 0, stage: .Testing, .. } { is_tested = true }
+                if event is .Progress { target, stage, .. } && target > 0 {
+                    assert !(stage is .Writing) && !(target == 2 && stage is .Testing)
+                }
+            }
+            assert is_tested
+        }
+        assert bytes_at("${dir.path()}/stick0.drive", MEBIBYTE + 82, 5)? == b"FAT32"
+    }
+}

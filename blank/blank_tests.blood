@@ -1,0 +1,122 @@
+namespace blank
+
+priv const GB: u64 = 1_000_000_000
+
+priv fn problem(layout: etch.Layout, capacity: u64) -> str {
+    match try shape_for(layout, capacity, 512) {
+        .Ok(_) => ""
+        .Err(Unfit { message }) => message
+    }
+}
+
+priv fn shape(layout: etch.Layout, capacity: u64) -> Shape fails { Unfit } { shape_for(layout, capacity, 512)? }
+
+test "automatic makes a drive that everything reads" {
+    let small = shape(etch.Layout {}, 32 * GB)?
+    assert small.file_system is .Fat32 && !small.is_gpt && small.cluster == 16 * KIBIBYTE
+    let large = shape(etch.Layout {}, 64 * GB)?
+    assert large.file_system is .ExFat && !large.is_gpt && large.cluster == 128 * KIBIBYTE
+    let huge = shape(etch.Layout {}, 3 * TEBIBYTE)?
+    assert huge.file_system is .ExFat && huge.is_gpt
+    let tiny = shape(etch.Layout {}, 20 * MEBIBYTE)?
+    assert tiny.file_system is .ExFat
+}
+
+test "wishes that a drive cannot have are refused with what it can" {
+    assert problem(etch.Layout { file_system: .ReFs }, 64 * GB) == ONLY_WINDOWS
+    assert problem(etch.Layout { table: .Mbr }, 3 * TEBIBYTE) == TOO_LARGE_FOR_MBR
+    assert problem(etch.Layout { file_system: .Fat32 }, 3 * TEBIBYTE).contains("too large for FAT32")
+    assert problem(etch.Layout { file_system: .Fat32 }, 20 * MEBIBYTE).contains("too small for FAT32")
+    assert problem(etch.Layout {}, MEBIBYTE).contains("at least 16 MB")
+    assert problem(etch.Layout { file_system: .Ntfs, cluster_bytes: 5_000 }, 64 * GB).contains("512 bytes, 1 KB, 2 KB, 4 KB, 8 KB, 16 KB, 32 KB, 64 KB")
+    assert problem(etch.Layout { file_system: .Udf, cluster_bytes: 4_096 }, 64 * GB).contains("no cluster size to choose")
+    assert problem(etch.Layout { file_system: .Fat32, cluster_bytes: 64 * KIBIBYTE }, 2 * GB).contains("takes clusters of")
+}
+
+test "names are held against what the file system keeps" {
+    let plain = etch.Layout { file_system: .Fat32, branded: false }
+    assert shape(etch.Layout { label: "My Stick", ..plain.clone() }, 8 * GB)?.label == "MY STICK"
+    for bad in ["TWELVE CHARS", "caf\u{e9}", "a.b", "a/b", "a\"b"] { assert problem(etch.Layout { label: bad.clone(), ..plain.clone() }, 8 * GB).contains("up to 11 characters") }
+    let long = shape(etch.Layout { file_system: .Fat32, label: "Holiday pictures 2026" }, 8 * GB)?
+    assert long.label == "HOLIDAY PIC" && long.shown_name == "Holiday pictures 2026"
+    assert problem(etch.Layout { label: "x".repeat(33) }, 64 * GB).contains("up to 32 characters")
+    assert shape(etch.Layout { label: "\u{1f480}".repeat(6) }, 64 * GB)?.label == "\u{1f480}".repeat(5)
+    assert problem(etch.Layout { file_system: .Ext4, label: "\u{e9}".repeat(9) }, 64 * GB).contains(if std.os.target() is .Windows { "cannot make ext4" } else { "up to 16" })
+    assert problem(etch.Layout { file_system: .Udf, label: "x".repeat(31) }, 64 * GB).contains("up to 30")
+    for hidden in ["a\nlabel=b", "a\u{202e}b", "a\u{0}b"] { assert problem(etch.Layout { label: hidden.clone() }, 64 * GB) == HIDDEN_SIGNS }
+}
+
+test "only what fits a drive is offered, with a size that works picked for it" {
+    for capacity in [16 * MEBIBYTE, 64 * MEBIBYTE, 300 * MEBIBYTE, 8 * GB, 32 * GB, 128 * GB, 2 * TEBIBYTE, 2 * TEBIBYTE + 8 * MEBIBYTE, 20 * TEBIBYTE] {
+        for sector in [512u64, 4096] {
+            for choice in choices_for(capacity, sector) {
+                assert choice.cluster_sizes.is_empty() || choice.cluster_sizes.contains(choice.automatic_cluster)
+                for cluster_bytes in choice.cluster_sizes {
+                    let settled = shape_for(etch.Layout { file_system: choice.file_system, cluster_bytes }, capacity, sector)?
+                    assert settled.cluster == cluster_bytes && (choice.fits_mbr || settled.is_gpt)
+                }
+            }
+        }
+    }
+    let offered = choices_for(3 * TEBIBYTE, 512)
+    assert !(offered.any { choice => choice.file_system is .Fat32 | .Udf })
+    assert choices_for(MEBIBYTE, 512).is_empty()
+}
+
+test "everything written stays inside the drive, in whole sectors" {
+    let checked: u64 = 0
+    for capacity in [16 * MEBIBYTE, 64 * MEBIBYTE + 512 * 7, 8 * GB, 40 * GB, 3 * TEBIBYTE] {
+        for sector in [512u64, 4096] {
+            for file_system in [etch.FileSystem.Fat32, .ExFat] {
+                for table in [etch.PartitionTable.Gpt, .Mbr] {
+                    let layout = etch.Layout { file_system, table, label: "Bones" }
+                    let whole = capacity / sector * sector
+                    let .Ok(found) = try shape_for(layout, whole, sector) else { continue }
+                    checked += 1
+                    let (start, len) = found.partition()
+                    for stretch in found.file_system_stretches(b"seed") {
+                        assert stretch.at >= start && stretch.at + stretch.len <= start + len
+                        assert stretch.at % sector == 0 && stretch.len % sector == 0 && stretch.bytes.len() <= stretch.len
+                    }
+                    for stretch in found.table_stretches(b"seed") {
+                        assert stretch.at + stretch.len <= start || stretch.at >= start + len
+                        assert stretch.at + stretch.len <= whole && stretch.at % sector == 0 && stretch.bytes.len() <= stretch.len
+                    }
+                }
+            }
+        }
+    }
+    assert checked == 31
+}
+
+test "the up-case table is the one in the exFAT specification" {
+    assert ntfs.upcase_table().len() == 5_836
+    assert checksum(0, ntfs.upcase_table()) == 0xe619_d30d
+}
+
+test "Windows finds the name and the icon" {
+    let plain = shape(etch.Layout { label: "Bones" }, 8 * GB)?
+    assert plain.autorun() == std.bytes.of_str("[autorun]\r\nicon=DRIVE.ICO\r\nlabel=Bones\r\n")
+    assert shape(etch.Layout { label: "Caf\u{e9}" }, 64 * GB)?.autorun()[..4] == b"\xff\xfe[\x00"
+    assert icon_file()[..6] == b"\x00\x00\x01\x00\x03\x00"
+    assert residents_of(shape(etch.Layout { branded: false }, 8 * GB)?).is_empty()
+}
+
+@target(os: "linux")
+test "tools get plain arguments and never a shell" {
+    let ntfs = shape(etch.Layout { file_system: .Ntfs, label: "-x; reboot" }, 64 * GB)?
+    let words = ntfs.tool_arguments("/proc/self/fd/9", .None)
+    assert words[words.len() - 2] == "-x; reboot" && words[words.len() - 1] == "/proc/self/fd/9"
+    let ext4 = shape(etch.Layout { file_system: .Ext4 }, 64 * GB)?
+    assert ext4.tool_arguments("f", .Some(("1000", "100"))).contains("nodiscard,lazy_itable_init=1,root_owner=1000:100")
+    assert missing_tool(.Udf).contains("udftools")
+}
+
+@target(os: "windows")
+test "what Windows formats is written as empty exFAT first" {
+    let ntfs = shape(etch.Layout { file_system: .Ntfs, table: .Gpt, label: "Bones", cluster_bytes: 8_192 }, 64 * GB)?
+    let first = ntfs.stand_in()
+    assert is_made_by_windows(ntfs.file_system) && ntfs.cluster == 8_192 && ntfs.label == "Bones"
+    assert first.file_system is .ExFat && first.is_gpt && first.partition() == ntfs.partition() && !first.is_branded
+    assert shape(etch.Layout {}, 8 * GB)?.stand_in() == shape(etch.Layout {}, 8 * GB)?
+}

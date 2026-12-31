@@ -1,0 +1,126 @@
+namespace ntfs
+
+priv const HAS_CHILD: u16 = 1
+priv const IS_LAST: u16 = 2
+priv const ROOM: u64 = BLOCK - BLOCK_ENTRIES
+
+/// A name in a folder and the entry that leads to its file.
+priv struct Listing { capitals: Vec<u16>, body: Vec<u8> }
+
+/// The index of one folder: its root inside the file record, and blocks of its own when it has many names.
+priv struct Tree { root: Vec<u8>, blocks: Vec<std.bytes.Bytes> }
+
+priv fn compare_units(a: [u16], b: [u16]) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+/// What a file record holds of a folder's own name and of the names in it.
+priv const RECORD_ROOM: u64 = 640
+
+/// Sorts the names as Windows does and packs them into blocks, from the leaves up. `name_len` counts the letters of
+/// the folder's own name, which shares the file record with a short list.
+priv fn plant(move listings: Vec<Listing>, cluster: u64, name_len: u64 = 0) -> Tree {
+    listings.sort_by { (a: Listing, b: Listing) -> Ordering => compare_units(a.capitals, b.capitals) }
+    let small: u64 = 0
+    for one in listings { small += one.body.len() }
+    if small <= 256 && small + name_len * 2 <= RECORD_ROOM {
+        let entries: Vec<Vec<u8>> = [one.body.clone() for one in listings]
+        entries.push(last_entry(.None))
+        return Tree { root: index_root(entries, false, cluster), blocks: [] }
+    }
+    let blocks: Vec<std.bytes.Bytes> = []
+    let level: Vec<Vec<u8>> = [one.body.clone() for one in listings]
+    let children: Vec<u64> = []
+    loop {
+        let raised: Vec<Vec<u8>> = []
+        let made: Vec<u64> = []
+        let held: Vec<Vec<u8>> = []
+        let used: u64 = 0
+        for i in 0..level.len() {
+            let own = if children.is_empty() { level[i].clone() } else { with_child(level[i], children[i]) }
+            if used + own.len() + 24 > ROOM {
+                let is_very_last = i + 1 == level.len()
+                let up = if is_very_last { i - 1 } else { i }
+                if is_very_last { held = held[..held.len() - 1].to_vec() }
+                made.push(close_block(mut blocks, held, if children.is_empty() { .None } else { .Some(children[up]) }, cluster))
+                raised.push(level[up].clone())
+                held = []
+                used = 0
+                if !is_very_last { continue }
+            }
+            used += own.len()
+            held.push(move own)
+        }
+        made.push(close_block(mut blocks, held, if children.is_empty() { .None } else { .Some(children[level.len()]) }, cluster))
+        if made.len() == 1 { return Tree { root: index_root([last_entry(.Some(made[0]))], true, cluster), blocks } }
+        level = move raised
+        children = move made
+    }
+}
+
+/// Block numbers count clusters, or sectors when a cluster is larger than a block.
+priv fn block_step(cluster: u64) -> u64 { if cluster <= BLOCK { BLOCK / cluster } else { BLOCK / SECTOR } }
+
+priv fn close_block(mut blocks: Vec<std.bytes.Bytes>, held: [Vec<u8>], child: Option<u64>, cluster: u64) -> u64 {
+    let number = blocks.len() * block_step(cluster)
+    let out = std.bytes.Bytes.zeroed(BLOCK)
+    put(mut out, 0, b"INDX")
+    out.put_u16_le(4, BLOCK_GUARD.to_u16())
+    out.put_u16_le(6, (BLOCK / SECTOR + 1).to_u16())
+    out.put_u64_le(16, number)
+    let at = BLOCK_ENTRIES
+    for entry in held {
+        put(mut out, at, entry)
+        at += entry.len()
+    }
+    let last = last_entry(child)
+    put(mut out, at, last)
+    out.put_u32_le(24, (BLOCK_ENTRIES - 24).to_u32())
+    out.put_u32_le(28, (at + last.len() - 24).to_u32())
+    out.put_u32_le(32, (BLOCK - 24).to_u32())
+    out.put_u32_le(36, if child.is_some() { 1 } else { 0 })
+    guard(mut out, BLOCK_GUARD)
+    blocks.push(move out)
+    number
+}
+
+priv fn last_entry(child: Option<u64>) -> Vec<u8> {
+    let entry = std.bytes.Bytes.zeroed(16)
+    entry.put_u16_le(8, 16)
+    entry.put_u16_le(12, IS_LAST)
+    let .Some(number) = child else { return entry.into_vec() }
+    with_child(entry.view_of(), number)
+}
+
+priv fn with_child(entry: [u8], child: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.from_vec(entry.to_vec())
+    out.push_u64_le(child)
+    out.put_u16_le(8, out.len().to_u16())
+    out.put_u16_le(12, std.bytes.load_u16_le(entry, 12) | HAS_CHILD)
+    out.into_vec()
+}
+
+priv fn index_root(entries: [Vec<u8>], has_blocks: bool, cluster: u64, kind: u32 = 0x30, order: u32 = 1) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(32)
+    out.put_u32_le(0, kind)
+    out.put_u32_le(4, order)
+    out.put_u32_le(8, BLOCK.to_u32())
+    out.put_u32_le(12, block_step(cluster).to_u32())
+    for entry in entries { out.push_bytes(entry) }
+    out.put_u32_le(16, 16)
+    out.put_u32_le(20, (out.len() - 16).to_u32())
+    out.put_u32_le(24, (out.len() - 16).to_u32())
+    out.put_u32_le(28, if has_blocks { 1 } else { 0 })
+    out.into_vec()
+}
+
+/// The entry of a folder for the file in `record`, whose name attribute is `name`.
+priv fn name_entry(record: u64, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(align(16 + name.len(), 8))
+    out.put_u64_le(0, reference(record))
+    out.put_u16_le(8, out.len().to_u16())
+    out.put_u16_le(10, name.len().to_u16())
+    put(mut out, 16, name)
+    out.into_vec()
+}

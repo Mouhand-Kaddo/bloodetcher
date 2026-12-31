@@ -1,0 +1,182 @@
+namespace engine
+
+/// A drive under test, before anything is written to keep.
+pub linear struct Bench {
+    index: u64
+    drive: etch.Drive
+    fd: Shared<std.os.Fd>
+    is_direct: bool
+    sector: Option<u64>
+    is_install_stick: bool
+    passes: u64
+    rate: u64
+    readers: u64
+    desk: Desk
+}
+
+/// Closes the drive without writing it.
+pub fn Bench.abandon(move bench: Bench) needs { std.sys.Fs } {
+    let Bench { fd, desk, .. } = move bench
+    close_shared(move fd)
+    desk.release()
+}
+
+/// Hands the drive on, still open.
+priv fn Bench.pass_on(move bench: Bench) -> Vec<Opened> needs { std.sys.Fs } {
+    let Bench { index, drive, fd, is_direct, sector, desk, .. } = move bench
+    desk.release()
+    let passed: Vec<Opened> = Vec.new_linear()
+    match Shared.try_unwrap(move fd) {
+        .Ok(last) => passed.push_linear(Opened { index, drive: move drive, fd: move last, is_direct, sector })
+        .Err(shared) => close_shared(move shared)
+    }
+    passed
+}
+
+/// Fills every drive with random data and reads it back, `job.surface_passes` times, all drives at once.
+/// Answers the drives that kept everything. The others are closed and reported.
+priv fn test_surfaces(move opened: Vec<Opened>, job: etch.Job, is_install_stick: bool, desk: Desk) -> Vec<Opened> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } {
+    if job.surface_passes == 0 { return move opened }
+    let readers = readers_per_drive(job, opened.len_linear())
+    let threads: Vec<std.sys.Thread<Vec<Opened>>> = Vec.new_linear()
+    Vec.drain_with(move opened) { move one =>
+        let Opened { index, drive, fd, is_direct, sector } = move one
+        let bench = Bench {
+            index, drive: move drive, fd: Shared.new(move fd), is_direct, sector, is_install_stick
+            passes: job.surface_passes, rate: job.max_bytes_per_second, readers, desk: desk.share()
+        }
+        match std.sys.Thread.spawn(move bench, { move own => put_to_test(move own) }) {
+            .Ok(thread) => threads.push_linear(move thread)
+            .Err(refusal) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refusal
+                desk.turn_away(arg.index, NO_THREAD)
+                arg.abandon()
+            }
+        }
+    }
+    let passed: Vec<Opened> = Vec.new_linear()
+    Vec.drain_with(move threads) { move thread =>
+        Vec.drain_with(std.sys.Thread.join(move thread)) { move one => passed.push_linear(move one) }
+    }
+    passed
+}
+
+priv fn put_to_test(move bench: Bench) -> Vec<Opened> needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } {
+    let gauge = Gauge { target: bench.index, total: bench.drive.size * bench.passes * 2, rate: bench.rate }
+    let setback = (try test_drive(bench, mut gauge)).err()
+    if setback is .Some(first) { setback = .Some(cause_of(first, bench.fd, bench.drive.sequence)) }
+    match setback {
+        .None => return bench.pass_on()
+        .Some(.Swapped) => {
+            gauge.enter(.Failed, gauge.bytes, bench.desk)
+            bench.desk.fail_target(bench.index, SWAPPED)
+        }
+        .Some(.Broken { message }) => {
+            gauge.enter(.Failed, gauge.bytes, bench.desk)
+            bench.desk.fail_target(bench.index, message)
+        }
+        .Some(.Stopped | .Abandoned) => {
+            bench.desk.settle(bench.index, .Cancelled)
+            gauge.enter(.Cancelled, gauge.bytes, bench.desk)
+        }
+    }
+    bench.abandon()
+    Vec.new_linear()
+}
+
+priv fn test_drive(bench: Bench, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } fails { Setback } {
+    check_sectors(bench.drive, bench.sector, bench.is_install_stick)?
+    gauge.enter(.Testing, 0, bench.desk)
+    let origin = "${bench.drive.path} ${bench.drive.serial} ${bench.drive.sequence} ${std.sys.Clock.wall().ns} ${std.sys.Clock.now()}"
+    let seed = std.bytes.load_u64_le(std.hash.blake3(std.bytes.of_str(origin)), 0)
+    let real = measure(bench, seed, mut gauge)?
+    if real < bench.drive.size { fail fake_of(bench.drive.size, real) }
+    for pass in 0..bench.passes {
+        let key = PatternKey { seed: std.hash.mix64(seed ^ (pass / 2 + 1)), is_inverted: pass % 2 == 1 }
+        fill_drive(bench, key, mut gauge)?
+        let list = Checklist { drive: bench.drive.clone(), expected: .Pattern { key }, written: bench.drive.size, next: Atomic.new(0), checked: Atomic.new(0) }
+        if read_back(bench.fd, move list, bench.readers, mut gauge, bench.desk)? is .Some(fault) {
+            fail explain(bench, pin_down(bench, fault, key, mut gauge)?, key, mut gauge)?
+        }
+    }
+    confront(bench.fd, bench.drive.sequence)?
+    gauge.enter(.Testing, gauge.total, bench.desk)
+}
+
+priv fn fill_drive(bench: Bench, key: PatternKey, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let pattern = Pattern.new(key)
+    let settling = Settling {}
+    let tuner = Tuner {}
+    let size = bench.drive.size
+    let at: u64 = 0
+    confront(bench.fd, bench.drive.sequence)?
+    while at < size {
+        let len = std.num.min(CHUNK_BYTES, size - at)
+        let is_kept: Result<(), Setback> = try write_body(bench.fd, bench.drive.sequence, at, pattern.expected(at, len), len, mut tuner, mut gauge, bench.desk)
+        if is_kept is .Err(.Broken { .. }) { fail refused_at(bench, at, key, mut gauge)? }
+        is_kept?
+        at += len
+        if !bench.is_direct { settle(bench.fd, mut settling, at)? }
+    }
+    flush(bench.fd, .Stable, size)?
+    bench.fd.with { fd => forget_cached(fd, 0, 0) }
+}
+
+/// Tells a block that takes no data from a drive that is gone, by whether the start of the drive still answers.
+priv fn refused_at(bench: Bench, at: u64, key: PatternKey, mut gauge: Gauge) -> Setback needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let probes = look_up(bench, [0], key, mut gauge)?
+    if at > 0 && probes[0].trace is .Kept { bad_block_at(at) } else { stopped_accepting(at) }
+}
+
+/// Finds the block that is really bad. Linux may join reads of neighbouring blocks, and then a good one fails together
+/// with the bad one after it, so the blocks from the fault on are read again one at a time.
+priv fn pin_down(bench: Bench, fault: Fault, key: PatternKey, mut gauge: Gauge) -> Fault needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let fitting = bench.fd.with { fd => ReadBuffer.fitting(fd) }
+    let .Some(buffer) = fitting else { return fault }
+    let pattern = Pattern.new(key)
+    for i in 0..READERS + 1 {
+        let at = fault.at + i * CHUNK_BYTES
+        if at >= bench.drive.size { break }
+        let len = std.num.min(CHUNK_BYTES, bench.drive.size - at)
+        let is_read = bench.fd.with { fd => buffer.load(fd, at, len) }
+        if !is_read || !pattern.fits(at, buffer.view_to(len)) { return Fault { at, is_unreadable: !is_read } }
+        gauge.tick(bench.desk)?
+    }
+    fault
+}
+
+/// Tells one bad block from a drive that is smaller than it says or gone. Nothing is written for it.
+priv fn explain(bench: Bench, fault: Fault, key: PatternKey, mut gauge: Gauge) -> Setback needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let claimed = bench.drive.size
+    if claimed < PROBE_BYTES { return bad_block_at(fault.at) }
+    let probes = look_up(bench, wide_net(fault.at, claimed), key, mut gauge)?
+    if is_silent(probes) { return unreadable_at(fault.at) }
+    let is_wrapping = probes.any { probe => probe.trace is .From { .. } }
+    let size = trusted_size(probes, claimed, false)
+    if is_wrapping && size < claimed { return fake_of(claimed, size) }
+    let after = [probe for probe in probes if probe.at >= fault.at]
+    let lost = after.filter { probe => probe.trace is .Lost }.len()
+    let is_hollow = fault.at > 0 && lost * 2 > after.len() && claimed - fault.at > claimed / SPREAD
+    if is_hollow { fake_of(claimed, fault.at) } else { bad_block_at(fault.at) }
+}
+
+priv fn fake_of(claimed: u64, real: u64) -> Setback {
+    .Broken { message: "This drive is a fake. It says it holds ${size_text(claimed)} but only keeps ${size_text(real)}. Do not trust it with your files. Return it and use another drive." }
+}
+
+priv fn bad_block_at(at: u64) -> Setback {
+    .Broken { message: "This drive is damaged. It does not keep data at ${at / MEBIBYTE} MB, so your files would not be safe on it. Use another drive." }
+}
+
+/// A size the way drive makers print it: "31.9 GB".
+priv fn size_text(bytes: u64) -> str {
+    let units = ["kB", "MB", "GB", "TB", "PB", "EB"]
+    let unit: u64 = 1000
+    let at: u64 = 0
+    while bytes / unit >= 1000 && at + 1 < units.len() {
+        unit *= 1000
+        at += 1
+    }
+    let tenths = bytes / (unit / 10)
+    if tenths % 10 == 0 { "${tenths / 10} ${units[at]}" } else { "${tenths / 10}.${tenths % 10} ${units[at]}" }
+}

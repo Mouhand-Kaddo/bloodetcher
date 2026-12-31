@@ -1,0 +1,136 @@
+namespace engine
+
+priv const PLAIN_SECTOR: u64 = 512
+priv const WIDE_SECTORS: str = "This drive stores data in a way that Windows install sticks cannot use. Pick another drive."
+priv const NEEDS_MBR: str = "Old BIOS computers cannot start from GPT. Set the partition table to automatic or MBR."
+priv const ONLY_NEW: str = "This Windows image has nothing that starts old BIOS computers. Set the computers it starts to automatic or UEFI."
+priv const ONLY_OLD: str = "This Windows image starts only old BIOS computers. Set the computers it starts and the partition table to automatic."
+priv const ODD_CLUSTER: str = "This cluster size does not work. Set it back to automatic."
+priv const CLUSTERS: [u64; 8] = [512, 1024, 2048, 4096, 8192, 16_384, 32_768, 65_536]
+priv const NO_FINISH: str = "The drive stopped working just before the end. Plug it in again and retry, or use another drive."
+priv const NOT_WINDOWS: str = "The Windows Setup options only work with a Windows image. Set them back, or pick a Windows ISO."
+priv const HAS_OWN_ANSWERS: str = "This Windows image already comes with its own answers for Windows Setup. Set the Windows Setup options back, or pick an ISO from Microsoft."
+
+/// Plans the stick for a Windows image, sized for the smallest drive. Nothing for images that are copied as they are.
+priv fn plan_stick(held: HeldImage, layout: etch.Layout, setup: etch.SetupAnswers, opened: [Opened]) -> Option<winstick.Stick> needs { std.sys.Fs } fails { Refused } {
+    if !held.described.windows {
+        if !setup.is_untouched() { fail Refused { message: NOT_WINDOWS } }
+        if !(layout == (etch.Layout {})) { fail Refused { message: NOT_YET } }
+        return .None
+    }
+    let found = winstick.recognise(held.fd, held.described.packed_size, !(layout.file_system is .Ntfs)) catch { winstick.Unusable { message } => fail Refused { message } }
+    let .Some(contents) = found else { fail Refused { message: IMAGE_CHANGED } }
+    let smallest: u64 = 0
+    for i in 0..opened.len() { smallest = if i == 0 { opened[i].drive.size } else { std.num.min(smallest, opened[i].drive.size) } }
+    let recipe = recipe_for(layout, contents, smallest)?
+    brand_stick(mut contents, layout) catch { winstick.Unusable { message } => fail Refused { message } }
+    add_answers(mut contents, setup)?
+    let capacity = if opened.is_empty() { contents.needed_bytes() } else { smallest }
+    .Some(winstick.Stick.plan(move contents, capacity, recipe) catch { winstick.Unusable { message } => fail Refused { message } })
+}
+
+/// Turns the user's choices into a layout that works, or says why it cannot. What was left automatic starts every
+/// computer that the image can start.
+priv fn recipe_for(layout: etch.Layout, contents: winstick.Contents, capacity: u64) -> winstick.Recipe fails { Refused } {
+    let is_carried_out = layout.windows_use is .Install && layout.file_system is .Automatic | .Fat32 | .Ntfs && layout.persistence_bytes == 0
+    if !is_carried_out { fail Refused { message: NOT_YET } }
+    let starts_bios = match layout.firmware {
+        .Automatic => contents.can_start_bios() && !(layout.table is .Gpt) && !(layout.table is .Automatic && layout.outgrows_mbr(capacity))
+        .Uefi => false
+        .Bios | .UefiAndBios => true
+    }
+    if starts_bios && layout.table is .Gpt { fail Refused { message: NEEDS_MBR } }
+    if starts_bios && !contents.can_start_bios() { fail Refused { message: ONLY_NEW } }
+    if !starts_bios && !contents.can_start_uefi() { fail Refused { message: ONLY_OLD } }
+    if layout.cluster_bytes != 0 && !(CLUSTERS.any { bytes => bytes == layout.cluster_bytes }) { fail Refused { message: ODD_CLUSTER } }
+    let name = if layout.label.is_empty() { contents.name.clone() } else { layout.label.clone() }
+    winstick.Recipe {
+        is_mbr: starts_bios || layout.table is .Mbr, starts_bios, cluster_bytes: layout.cluster_bytes
+        label: winstick.short_label(name), long_label: long_label(name), is_ntfs: layout.file_system is .Ntfs
+    }
+}
+
+/// Gives the drive its long name and our icon in Windows. Microsoft's own icon stays unless the user chose a name.
+priv fn brand_stick(mut contents: winstick.Contents, layout: etch.Layout) fails { winstick.Unusable } {
+    if !layout.branded || (layout.label.is_empty() && contents.holds("autorun.inf")) { return }
+    let name = long_label(if layout.label.is_empty() { contents.name } else { layout.label })
+    contents.put_file(winstick.ExtraFile { name: "autorun.inf", bytes: blank.autorun_file(name) })?
+    contents.put_file(winstick.ExtraFile { name: "DRIVE.ICO", bytes: blank.icon_file() })?
+}
+
+/// `name` as NTFS can hold it: at most 32 letters and no hidden ones.
+priv fn long_label(name: str) -> str {
+    let kept = ""
+    let len: u64 = 0
+    for c in drives.readable(name).chars() {
+        let code: u32 = c
+        len += if code > 0xffff { 2 } else { 1 }
+        if len > 32 { break }
+        if code >= 0x20 { std.text.push_scalar(mut kept, code) }
+    }
+    kept.trim().clone()
+}
+
+priv fn add_answers(mut contents: winstick.Contents, setup: etch.SetupAnswers) fails { Refused } {
+    let written = setupanswers.answer_file(setup) catch { setupanswers.Refused { message } => fail Refused { message } }
+    let .Some(answers) = written else { return }
+    if contents.holds(setupanswers.FILE_NAME) { fail Refused { message: HAS_OWN_ANSWERS } }
+    let file = winstick.ExtraFile { name: setupanswers.FILE_NAME, bytes: std.bytes.of_str(answers) }
+    contents.put_file(move file) catch { winstick.Unusable { message } => fail Refused { message } }
+}
+
+priv fn stream_stick(stick: winstick.Stick, held: HeldImage, sink: |[u8]| -> bool from {}) -> u64 needs { std.sys.Fs } fails { source.Unreadable } {
+    stick.stream(held.fd, sink) catch { winstick.Unusable { message } => fail source.Unreadable { message } }
+    stick.len()
+}
+
+/// Turns away the rare drive with 4096-byte sectors, which computers cannot start an install stick from.
+priv fn check_sectors(drive: etch.Drive, sector: Option<u64>, is_install_stick: bool) needs { std.sys.Fs } fails { Setback } {
+    if drive.practice || !is_install_stick { return }
+    if (sector ?? kernel_sector(drive.path)) != PLAIN_SECTOR { fail Setback.Broken { message: WIDE_SECTORS } }
+}
+
+/// What Linux says about the drive, or the usual size where it says nothing.
+priv fn kernel_sector(path: str) -> u64 needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? ""
+    let size = std.sys.Fs.read_text("/sys/class/block/$name/queue/logical_block_size") catch { std.sys.IoError { .. } | std.Malformed { .. } => return PLAIN_SECTOR }
+    std.num.parse_u64(size.trim()) ?? 0
+}
+
+/// Gives a Windows install stick its partition table once its files are written, then checks it as a computer would read it.
+priv fn finish_stick(lane: Lane) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let outcome: Result<(), Setback> = lane.stick.with { planned => if planned is .Some(stick) { try seal_and_audit(lane, stick) } else { .Ok(()) } }
+    outcome?
+}
+
+priv fn seal_and_audit(lane: Lane, stick: winstick.Stick) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    if lane.desk.is_stopped() { fail Setback.Stopped }
+    let seed = "${lane.drive.path} ${lane.drive.serial} ${lane.drive.sequence} ${std.sys.Clock.wall().ns}"
+    let touches = stick.finishing_touches(lane.drive.size, std.bytes.of_str(seed))
+    confront(lane.fd, lane.drive.sequence)?
+    write_and_audit(lane, stick, touches)?
+}
+
+priv fn put_patch(lane: Lane, buffer: Buffer, patch: winstick.Patch) needs { std.sys.Fs, Media } fails { Setback } {
+    (lane.fd.with { fd => try write_at(fd, lane.drive.sequence, patch.at, buffer.view_to(patch.bytes.len())) }) catch {
+        Setback.Broken { .. } => fail Setback.Broken { message: NO_FINISH }
+        _ => ?
+    }
+}
+
+priv fn write_and_audit(lane: Lane, stick: winstick.Stick, touches: [winstick.Patch]) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let capacity = lane.drive.size
+    let buffer = Buffer.new()
+    for patch in touches {
+        buffer.fill(0, patch.bytes)
+        put_patch(lane, buffer, patch)?
+    }
+    flush(lane.fd, .Stable, capacity)?
+    lane.fd.with { fd => forget_cached(fd, 0, 0) }
+    if !lane.plan.verify { return }
+    let fitting = lane.fd.with { fd => ReadBuffer.fitting(fd) }
+    let .Some(reading) = fitting else { fail unreadable_at(0) }
+    stick.audit(capacity, { (at: u64, len: u64) -> Option<Vec<u8>> =>
+        if lane.desk.is_stopped() { .None } else { lane.fd.with { fd => reading.fetch(fd, at, len, capacity) } }
+    }) catch { winstick.Unusable { message } => fail if lane.desk.is_stopped() { Setback.Stopped } else { Setback.Broken { message } } }
+}

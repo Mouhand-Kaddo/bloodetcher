@@ -1,0 +1,150 @@
+/// The words that change an option in the terminal.
+namespace command
+
+priv const FROM_HERE: str = "here"
+
+priv const FLAGS: [(str, Topic); 18] = [
+    ("--run-from-stick", .Use), ("--computers", .Computers), ("--table", .Table), ("--file-system", .FileSystem), ("--cluster-size", .Cluster)
+    ("--name", .Name), ("--short-name-only", .LongName), ("--full-format", .FullFormat), ("--keep-files", .KeepFiles), ("--test", .Test)
+    ("--skip-checks", .Requirements), ("--no-online-account", .OnlineAccount), ("--account", .Account), ("--language", .ThisRegion), ("--time-zone", .ThisRegion)
+    ("--less-data", .Data), ("--no-encryption", .Encryption), ("--no-extras", .Extras)
+]
+
+priv fn is_setting_flag(name: str) -> bool {
+    for known in FLAGS { if known.0 == name { return known.1.is_offered() } }
+    false
+}
+
+/// The option that changes `topic`, for sentences that name it.
+priv fn flag_for(topic: Topic) -> str {
+    for known in FLAGS { if known.1 == topic { return known.0.clone() } }
+    ""
+}
+
+/// What a flag without a value sets.
+priv fn switch_named(name: str) -> Option<Setting> {
+    match name {
+        "--run-from-stick" => .Some(.Use(.Portable))
+        "--short-name-only" => .Some(.LongName(false))
+        "--full-format" => .Some(.FullFormat(true))
+        "--skip-checks" => .Some(.Requirements(true))
+        "--no-online-account" => .Some(.OnlineAccount(true))
+        "--less-data" => .Some(.Data(true))
+        "--no-encryption" => .Some(.Encryption(true))
+        "--no-extras" => .Some(.Extras(true))
+        _ => .None
+    }
+}
+
+priv fn set_setting(mut wishes: Wishes, name: str, value: str) fails { Failure } {
+    let word = std.text.ascii_lower_str(value)
+    let setting: Setting = match name {
+        "--computers" => match word {
+            "auto" => .Computers(.Automatic)
+            "uefi" => .Computers(.Uefi)
+            "bios" => .Computers(.Bios)
+            "both" => .Computers(.UefiAndBios)
+            _ => fail unknown(name, value, "auto, uefi, bios or both")
+        }
+        "--table" => match word {
+            "auto" => .Table(.Automatic)
+            "gpt" => .Table(.Gpt)
+            "mbr" => .Table(.Mbr)
+            _ => fail unknown(name, value, "auto, gpt or mbr")
+        }
+        "--file-system" => match word {
+            "auto" => .FileSystem(.Automatic)
+            "fat32" => .FileSystem(.Fat32)
+            "exfat" => .FileSystem(.ExFat)
+            "ntfs" => .FileSystem(.Ntfs)
+            "udf" => .FileSystem(.Udf)
+            "ext4" => .FileSystem(.Ext4)
+            "refs" => .FileSystem(.ReFs)
+            _ => fail unknown(name, value, "auto, fat32, exfat, ntfs, udf, ext4 or refs")
+        }
+        "--cluster-size" => {
+            let bytes = if word == "auto" { 0u64 } else { size_named(word, KIB) ?? 0 }
+            if (bytes == 0 && word != "auto") || !CLUSTERS.to_vec().contains(bytes) { fail unknown(name, value, "auto, 512, 1K, 2K, 4K, 8K, 16K, 32K, 64K or 128K") }
+            .Cluster(bytes)
+        }
+        "--keep-files" => {
+            let bytes = size_named(word, 1000) ?? 0
+            if bytes < GB { fail unknown(name, value, "a size of 1GB or more, such as 8GB") }
+            .KeepFiles(bytes)
+        }
+        "--test" => {
+            let passes = std.num.parse_u64(word) ?? 0
+            if passes == 0 || passes > etch.MAX_SURFACE_PASSES { fail unknown(name, value, "1, 2, 3 or 4, the number of times") }
+            .Test(passes)
+        }
+        "--name" => .Name(value.clone())
+        "--account" => .Account(value.clone())
+        _ => {
+            set_place(mut wishes, name, value)?
+            return
+        }
+    }
+    let topic = setting.topic()
+    let untouched = Wishes {}
+    if wishes.get(topic) != untouched.get(topic) { fail usage("$name was given twice. Keep one.") }
+    wishes.set(setting)
+}
+
+priv fn unknown(name: str, value: str, choices: str) -> Failure { usage("$name cannot be ${shown(value)}. Use $choices.") }
+
+priv fn set_place(mut wishes: Wishes, name: str, value: str) fails { Failure } {
+    let is_language = name == "--language"
+    let before: str = if is_language { wishes.setup.locale.clone() } else { wishes.setup.time_zone.clone() }
+    if !before.is_empty() { fail usage("$name was given twice. Keep one.") }
+    if is_language {
+        if value != FROM_HERE && !is_locale(value) { fail unknown(name, value, "here for this computer's language, or one such as en-GB") }
+        wishes.setup.locale = value.clone()
+        return
+    }
+    let zone = if value == FROM_HERE { value.clone() } else { known_windows_zone(value) ?? windows_zone(value) }
+    if zone.is_empty() { fail unknown(name, value, "here for this computer's time zone, or one such as Europe/London") }
+    wishes.setup.time_zone = zone
+}
+
+/// Puts this computer's language and time zone where the request says `here`.
+priv fn with_region(request: Request) -> Request needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let ready = request.clone()
+    let own = this_region()
+    if ready.wishes.setup.locale == FROM_HERE {
+        if own.locale.is_empty() { fail failure(EXIT_FAILED, "region_unknown", "This computer does not say which language it uses. Name one, such as --language en-GB.") }
+        ready.wishes.setup.locale = own.locale.clone()
+    }
+    if ready.wishes.setup.time_zone == FROM_HERE {
+        if own.time_zone.is_empty() { fail failure(EXIT_FAILED, "region_unknown", "This computer's time zone has no Windows name. Name one, such as --time-zone Europe/London.") }
+        ready.wishes.setup.time_zone = own.time_zone.clone()
+    }
+    ready
+}
+
+/// Bytes in `4k`, `8gb` or `512`, with `step` between one unit and the next.
+priv fn size_named(word: str, step: u64) -> Option<u64> {
+    let units = [("k", step), ("m", step * step), ("g", step * step * step)]
+    let end = if word.ends_with("ib") { word.len() - 2 } else if word.ends_with("b") { word.len() - 1 } else { word.len() }
+    let text = word[0..end].clone()
+    for unit in units {
+        if text.ends_with(unit.0) {
+            let count = std.num.parse_u64(text[0..text.len() - unit.0.len()].trim()) ?? 0
+            return if count == 0 || count > 1_000_000 { .None } else { .Some(count * unit.1) }
+        }
+    }
+    let plain = std.num.parse_u64(text) ?? 0
+    if plain == 0 { .None } else { .Some(plain) }
+}
+
+/// Refuses options that mean nothing for this image, or that do not go together.
+priv fn check_wishes(wishes: Wishes, subject: Subject) fails { Failure } {
+    let topics = subject.topics(wishes)
+    for setting in wishes.changed() {
+        if topics.contains(setting.topic()) { continue }
+        let flag = flag_for(setting.topic())
+        let what = if subject.task is .Format { "formatting a drive" } else if setting.topic() is .Requirements { "Windows that runs from the stick" } else { "this image" }
+        fail usage("$flag has no meaning for $what. Leave it out.")
+    }
+    let problem = wishes.problem(subject)
+    if !problem.is_empty() { fail usage(problem) }
+}

@@ -1,0 +1,144 @@
+namespace source
+
+/// Unpacks with the decoders of this program, also where the tools exist.
+priv fn drain_unaided(image: etch.Image) -> std.bytes.Bytes needs { std.sys.Fs } fails { Unreadable } {
+    let fd = open_image(image.path, image.name)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let collected = std.bytes.Bytes.new()
+    let delivery = Delivery { name: image.name.clone(), packed: true, expected: image.unpacked_size, handed_over: 0, stopped: false }
+    if image.packing is .Bzip2 {
+        stream_bzip2(fd, image.packed_size, mut delivery, { chunk => { collected.push_bytes(chunk); true } })?
+    } else {
+        stream_xz(fd, image.packed_size, mut delivery, { chunk => { collected.push_bytes(chunk); true } })?
+    }
+    let _ = delivery.finish()?
+    collected
+}
+
+priv fn unaided_refusal(image: etch.Image) -> str needs { std.sys.Fs } {
+    try {
+        let _ = drain_unaided(image)?
+        "accepted"
+    } catch { Unreadable { message } => message }
+}
+
+test "xz and bzip2 files unpack without any tool" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-unaided")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        let sample = sample_image()
+        for check in [xz.Check.None, .Crc32, .Crc64, .Sha256] {
+            let packed = xz.compress_with(sample[0..700_000], xz.EncodeOptions { check })
+            std.sys.Fs.write(dir.join("own.xz")?, packed)?
+            assert drain_unaided(inspect(dir.join("own.xz")?)?)?.view_of() == sample.view_of()[0..700_000]
+        }
+        for file in ["image.xz", "blocks.xz", "two.xz", "image.bz2"] {
+            assert drain_unaided(inspect(dir.join(file)?)?)?.view_of() == sample.view_of()
+        }
+        for file in ["image.xz", "two.xz"] {
+            let path = dir.join(file)?
+            let padded = std.sys.Fs.read(path)?
+            for _ in 0..8 { padded.push(0) }
+            std.sys.Fs.write(path, padded)?
+            assert drain_unaided(inspect(path)?)?.view_of() == sample.view_of()
+        }
+    }
+}
+
+test "only xz files with rare features are left to the xz tool" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-tool")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        run_tool(dir.path(), "largest.xz", "xz", ["-9c", IMAGE_NAME])?
+        run_tool(dir.path(), "jumps.xz", "xz", ["--x86", "--lzma2", "-c", IMAGE_NAME])?
+        run_tool(dir.path(), "delta.xz", "xz", ["--delta", "--lzma2", "-c", IMAGE_NAME])?
+        run_tool(dir.path(), "huge.xz", "xz", ["--lzma2=preset=0,dict=128MiB", "-c", IMAGE_NAME])?
+        for file in ["image.xz", "blocks.xz", "largest.xz", "jumps.xz"] { assert is_unpacked_here(dir.join(file)?)? }
+        for file in ["two.xz", "delta.xz", "huge.xz"] { assert !is_unpacked_here(dir.join(file)?)? }
+        let sample = sample_image()
+        for file in ["largest.xz", "jumps.xz", "delta.xz", "huge.xz"] { assert drain(inspect(dir.join(file)?)?)?.view_of() == sample.view_of() }
+    }
+}
+
+priv fn is_unpacked_here(path: str) -> bool needs { std.sys.Fs } fails { Unreadable } {
+    let fd = open_image(path, "image")?
+    defer std.sys.Fs.close_quiet(move fd)
+    can_unpack_xz(fd, size_of(fd, "image")?, "image")?
+}
+
+test "runs of every length survive bzip2" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-runs")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let runs: Vec<u8> = [0xaa]
+        for len in 1..600 { for _ in 0..len { runs.push((len * 7 % 256).to_u8()) } }
+        std.sys.Fs.write(dir.join("runs.img")?, runs)?
+        run_tool(dir.path(), "runs.bz2", "bzip2", ["-1c", "runs.img"])?
+        run_tool(dir.path(), "twice.bz2", "bzip2", ["-1c", "runs.img", "runs.img"])?
+        let once = drain_unaided(inspect(dir.join("runs.bz2")?)?)?
+        assert once.view_of() == runs.view_of()
+        assert drain_unaided(inspect(dir.join("twice.bz2")?)?)?.len() == 2 * runs.len()
+    }
+}
+
+priv fn damage_everywhere(dir: str, seed: u64, packing: etch.Packing) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, Unreadable } {
+    let text = std.bytes.of_str("a small image, a small image with some words in it. ".repeat(12))
+    std.sys.Fs.write("$dir/a.img", text)?
+    let packed = if packing is .Xz { "$dir/a.xz" } else { "$dir/a.bz2" }
+    if packing is .Xz { run_tool(dir, "a.xz", "xz", ["-0c", "a.img"])? } else { run_tool(dir, "a.bz2", "bzip2", ["-1c", "a.img"])? }
+    let whole = std.sys.Fs.read(packed)?
+    let image = inspect(packed)?
+    assert drain_unaided(image)?.view_of() == text
+    let path = "$dir/mangled"
+    let state = seed * 104_729 + 7
+    for at in 0..whole.len() {
+        state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+        let mangled = whole.clone()
+        mangled[at] = mangled[at] ^ (state / 65_536 % 255 + 1).to_u8()
+        std.sys.Fs.write(path, mangled)?
+        let broken = etch.Image { path: path.clone(), packing, unpacked_size: .None, ..image.clone() }
+        if (try drain_unaided(broken)) is .Ok(bytes) { assert bytes.view_of() == text }
+        std.sys.Fs.write(path, whole.slice(0, at))?
+        if at > 0 { assert unaided_refusal(etch.Image { packed_size: at, ..broken }) != "accepted" }
+    }
+}
+
+test "damage anywhere in an xz file is noticed without a trap" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-mangled")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        damage_everywhere(dir.path(), seed, .Xz)?
+    }
+}
+
+test "damage anywhere in a bzip2 file is noticed without a trap" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-mangled")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        damage_everywhere(dir.path(), seed, .Bzip2)?
+    }
+}
+@target(os: "linux")
+test "an xz file with the x86 filter gives back every jump" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-jumps")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = seed * 7_919 + 3
+        let code: Vec<u8> = []
+        for _ in 0..1_400_000 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let roll = state / 65_536
+            code.push(match roll % 8 { 0 => 0xe8u8, 1 => 0xe9, 2 | 3 => 0, 4 => 0xff, _ => (roll / 8 % 256).to_u8() })
+        }
+        std.sys.Fs.write(dir.join("code.img")?, code)?
+        for (name, filter) in [("plain.xz", "--x86"), ("moved.xz", "--x86=start=4294900000")] {
+            run_tool(dir.path(), name, "xz", ["-c", filter.clone(), "--lzma2=preset=0", "code.img"])?
+            assert drain_unaided(inspect(dir.join(name)?)?)?.view_of() == code.view_of()
+        }
+        run_tool(dir.path(), "arm.xz", "xz", ["-c", "--arm", "--lzma2=preset=0", "code.img"])?
+        assert unaided_refusal(inspect(dir.join("arm.xz")?)?).contains("filter that is not supported")
+    }
+}

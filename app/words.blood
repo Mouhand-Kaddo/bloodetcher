@@ -1,0 +1,352 @@
+namespace app
+
+/// Text from outside the app, made safe to show. The window has no emoji font, so each emoji
+/// becomes one plain mark instead of an empty box.
+pub fn plain(raw: str) -> str {
+    let shown = ""
+    let after_joiner = false
+    let after_letter = false
+    for c in drives.readable(raw).chars() {
+        let u: u32 = c
+        let joins = u == 0x200d
+        let modifies = (u >= 0xfe00 && u <= 0xfe0f) || (u >= 0x1f3fb && u <= 0x1f3ff) || (u >= 0xe0000 && u <= 0xe01ef)
+        let pictorial = u >= 0x2190
+        if modifies || (after_joiner && pictorial) || (joins && !after_letter) {
+            after_joiner = joins
+            continue
+        }
+        after_joiner = false
+        after_letter = !pictorial
+        if u >= 0x1f000 && u <= 0x1faff { shown.push(EMOJI_MARK) } else { shown.push_char(c) }
+    }
+    shown
+}
+
+priv const EMOJI_MARK: str = "◆"
+
+/// Whether `text` has Chinese, Japanese or Korean letters, which need their own font.
+pub fn is_east_asian(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if (u >= 0x1100 && u <= 0x11ff) || (u >= 0x2e80 && u <= 0xd7af) || (u >= 0xf900 && u <= 0xfaff)
+            || (u >= 0xff00 && u <= 0xffef) || (u >= 0x20000 && u <= 0x3ffff) { return true }
+    }
+    false
+}
+
+priv const FILE_LINK: str = "file:\u{2f}\u{2f}"
+
+pub fn is_file_link(text: str) -> bool { text.starts_with(FILE_LINK) }
+
+/// The path inside whatever was pasted: quotes, outer spaces and a file link prefix are taken off.
+pub fn clean_path(typed: str) -> str {
+    let text: str = typed.trim().clone()
+    if text.len() >= 2 && ((text.starts_with("'") && text.ends_with("'")) || (text.starts_with("\"") && text.ends_with("\""))) {
+        text = text[1..text.len() - 1].clone()
+    }
+    if !is_file_link(text) { return text }
+    let decoded = ""
+    try { std.url.decode_segment(text[FILE_LINK.len()..text.len()], mut decoded)?; decoded } catch { std.Malformed { .. } => text }
+}
+
+/// "Vendor Model", or a plain stand-in when the drive reports neither.
+pub fn drive_name(d: etch.Drive) -> str {
+    let vendor = plain(d.vendor)
+    let model = plain(d.model)
+    let v: str = vendor.trim().clone()
+    let m: str = model.trim().clone()
+    if m.is_empty() && v.is_empty() { return "Unnamed drive" }
+    if m.is_empty() { return v }
+    if v.is_empty() || m.starts_with(v) { return m }
+    "$v $m"
+}
+
+pub fn is_easy_to_type(name: str) -> bool {
+    for c in name.chars() { if c < 0x20 || c > 0x7e { return false } }
+    true
+}
+
+/// Whether two texts have the same words, ignoring capitals and extra spaces.
+pub fn same_words(a: str, b: str) -> bool {
+    let left: Vec<str> = [w.lower() for w in a.split(" ") if !w.is_empty()]
+    let right: Vec<str> = [w.lower() for w in b.split(" ") if !w.is_empty()]
+    left == right
+}
+
+priv fn letters_of(d: etch.Drive) -> Vec<str> {
+    [mount[0..2].clone() for mount in d.mounts if mount.len() == 3 && mount.ends_with(r#":\"#)]
+}
+
+/// The name of a volume without the drive letter behind it, which `place_text` already says.
+priv fn without_letter(name: str, letters: [str]) -> str {
+    for letter in letters { if name.ends_with(" ($letter)") { return name[0..name.len() - letter.len() - 3].clone() } }
+    name.clone()
+}
+
+/// Where a drive is, in few words. Windows knows drives by their letters.
+pub fn place_text(d: etch.Drive) -> str {
+    if d.practice { return "Practice file" }
+    let .Some(number) = drives.disk_number(d.path) else { return plain(d.path) }
+    let letters = letters_of(d)
+    if letters.is_empty() { "Disk $number" } else { std.text.join(letters, " ") }
+}
+
+/// The names of what is on a drive, or empty.
+pub fn contents_text(d: etch.Drive) -> str {
+    let letters = letters_of(d)
+    let names = [apart(plain(without_letter(name, letters))) for name in d.volumes if !plain(name).trim().is_empty()]
+    if names.is_empty() { return "" }
+    let more = if names.len() > 3 { " +${names.len() - 3}" } else { "" }
+    "${std.text.join(names[0..std.num.min(names.len(), 3)].to_vec(), ", ")}$more"
+}
+
+priv fn one_decimal(value: u64, unit: u64) -> str {
+    let tenths = (value / (unit / 10) + (if value % (unit / 10) >= unit / 20 { 1u64 } else { 0u64 }))
+    if tenths >= 1000 || tenths % 10 == 0 { return "${(tenths + 5) / 10}" }
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// A size as drive makers print it: 15.6 GB, 512 MB.
+pub fn size_text(bytes: u64) -> str {
+    if bytes >= 999950000000 { return "${one_decimal(bytes, 1000000000000)} TB" }
+    if bytes >= 999950000 { return "${one_decimal(bytes, 1000000000)} GB" }
+    if bytes >= 999950 { return "${one_decimal(bytes, 1000000)} MB" }
+    if bytes >= 1000 { return "${one_decimal(bytes, 1000)} KB" }
+    "$bytes bytes"
+}
+
+pub fn speed_text(bytes_per_second: u64) -> str { "${size_text(bytes_per_second)}/s" }
+
+pub fn duration_text(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    if seconds < 3600 {
+        let rest = seconds % 60
+        return if rest == 0 { "${seconds / 60} min" } else { "${seconds / 60} min $rest s" }
+    }
+    "${seconds / 3600} h ${(seconds % 3600) / 60} min"
+}
+
+/// Time left for the pass a drive is in, rounded so it does not flicker.
+pub fn left_text(bytes: u64, total: u64, bytes_per_second: u64) -> str {
+    if total <= bytes || bytes_per_second == 0 { return "" }
+    let seconds = (total - bytes) / bytes_per_second + 1
+    if seconds < 60 { return "$seconds s left" }
+    if seconds < 3600 { return "${(seconds + 30) / 60} min left" }
+    "${seconds / 3600} h ${(seconds % 3600) / 60} min left"
+}
+
+pub fn percent(bytes: u64, total: u64) -> u64 {
+    if total == 0 { return 0 }
+    if bytes >= total { return 100 }
+    (bytes.to_f64() / total.to_f64() * 100.0).to_u64()
+}
+
+pub fn packing_text(p: etch.Packing) -> str {
+    match p {
+        .Raw => "Not packed"
+        .Gzip => "Gzip"
+        .Xz => "XZ"
+        .Zstd => "Zstandard"
+        .Bzip2 => "Bzip2"
+        .Zip => "Zip"
+    }
+}
+
+pub fn why_blocked(c: etch.Concern) -> str {
+    match c {
+        .System => "This computer runs from it."
+        .ReadOnly => "It is locked against writing."
+        .TooSmall => "It is too small for this image."
+        .NoMedia => "No card is inserted."
+        .HoldsImage => "The file is on this drive."
+        .NotRemovable => "It is not a removable drive."
+        .VeryLarge => "It is unusually large for a USB stick."
+    }
+}
+
+pub fn warning(c: etch.Concern) -> str {
+    match c {
+        .NotRemovable => "Built in or fixed drive"
+        .VeryLarge => "Very large, may be a backup drive"
+        _ => why_blocked(c)
+    }
+}
+
+/// `, holds “HOLIDAY”`, in quotes so that a name never reads as something the app says, or empty.
+pub fn holds_text(contents: str) -> str { if contents.is_empty() { "" } else { ", holds “$contents”" } }
+
+/// The warning in two words, for where the whole one leaves no room to say what is on the drive.
+pub fn short_warning(c: etch.Concern) -> str {
+    match c {
+        .NotRemovable => "Built in"
+        .VeryLarge => "Very large"
+        _ => why_blocked(c)
+    }
+}
+
+/// The button that opens or closes the drives that belong to this computer.
+pub fn tucked_label(tucked: Vec<etch.Drive>, open: bool) -> str {
+    let system = tucked.count { d => d.system }
+    let fixed = tucked.count { d => !d.removable }
+    let kind = if system == tucked.len() { "system" } else if fixed == tucked.len() { "built-in" } else { "built-in and system" }
+    if open { "Hide $kind drives" } else { "Show ${tucked.len()} $kind ${if tucked.len() == 1 { "drive" } else { "drives" }}" }
+}
+
+/// "SanDisk Ultra", "SanDisk Ultra and 1 more drive", "SanDisk Ultra and 2 more drives".
+pub fn names_text(names: [str]) -> str {
+    if names.len() == 0 { return "no drives" }
+    let first = apart(shorten(names[0], 40, .Middle))
+    match names.len() {
+        1 => first
+        2 => "$first and 1 more drive"
+        n => "$first and ${n - 1} more drives"
+    }
+}
+
+pub fn drives_count(n: u64) -> str { if n == 1 { "1 drive" } else { "$n drives" } }
+
+/// What to do about a drive that did not finish.
+pub fn next_try(task: etch.Task) -> str {
+    match task {
+        .Write => "Write it again before you use it."
+        .Format => "Format it again before you use it."
+        .Save => "Save the drive again."
+    }
+}
+
+pub fn nothing_done(task: etch.Task) -> str {
+    match task {
+        .Write => "Nothing was written."
+        .Format => "Nothing was erased."
+        .Save => "Nothing was saved."
+    }
+}
+
+/// The question before the window closes on running work: its title, what stopping means, and the button that goes on.
+pub fn close_words(s: State) -> (str, str, str) {
+    let open = [l.stage for l in s.lanes if !is_final(l.stage)]
+    let is_testing = !open.is_empty() && open.all { stage => stage is .Testing }
+    let (doing, again) = match s.task {
+        .Write => ("writing", "write")
+        .Format => ("formatting", "format")
+        .Save => ("saving", "save")
+    }
+    let act = if is_testing { "testing" } else { doing }
+    let is_one = s.lanes.len() == 1
+    let what = if !s.writer_spoke {
+        nothing_done(s.task)
+    } else if s.task is .Save {
+        "The new file is not finished and will not be kept. The drive stays as it is."
+    } else if is_testing {
+        if is_one { "The test already erased the drive. You will have to $again it before you use it." } else { "The test already erased the drives. You will have to $again them before you use them." }
+    } else if is_one {
+        "The drive is not finished. You will have to $again it again before you use it."
+    } else {
+        "Drives that are not finished will have to be ${if s.task is .Format { "formatted" } else { "written" }} again before you use them."
+    }
+    ("Stop $act and close?", what, "Keep $act")
+}
+
+/// A file name to suggest for a copy of the drive called `name`.
+pub fn file_name_for(name: str) -> str {
+    let kept = ""
+    for c in name.chars() { if c == '/' || c < 0x20 { kept.push("-") } else { kept.push_char(c) } }
+    "${shorten(kept, 60, .End)}.img"
+}
+
+/// What the task is: in a word, in two, and in a sentence for a screen reader.
+pub fn task_label(task: etch.Task) -> (str, str, str) {
+    match task {
+        .Write => ("Write", "Write image", "Write an image to drives")
+        .Format => ("Format", "Format drive", "Format a drive")
+        .Save => ("Save", "Save drive", "Save a drive to a file")
+    }
+}
+
+/// What the drives become when `img` is written to them, and whether that is doubtful.
+pub fn makes_text(img: etch.Image, subject: command.Subject, wishes: command.Wishes) -> (str, bool) {
+    if !img.windows { return if img.bootable { ("Bootable drive", false) } else { ("May not start a computer", true) } }
+    let kind = if wishes.layout.windows_use is .Portable { "Runs Windows." } else { "Installs Windows." }
+    ("$kind ${subject.starts(wishes.layout)}".trim(), false)
+}
+
+/// The size of an image, and of what is in it when it is packed.
+pub fn image_size_text(img: etch.Image) -> str {
+    if img.packing is .Raw { return size_text(img.packed_size) }
+    let unpacked = if img.unpacked_size is .Some(size) { ", ${size_text(size)} unpacked" } else { "" }
+    "${size_text(img.packed_size)} ${packing_text(img.packing)}$unpacked"
+}
+
+/// The folder of `path`, with the user's own folder as "~".
+pub fn folder_text(path: str, home: str) -> str {
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? "/"
+    let is_own = !home.is_empty() && (folder == home || folder.starts_with(if std.os.target() is .Windows { "$home\\" } else { "$home/" }))
+    if is_own { "~${plain(folder[home.len()..folder.len()])}" } else { plain(folder) }
+}
+
+/// The one sentence in the bottom bar.
+pub fn sentence(s: State) -> str {
+    match s.phase {
+        .Choosing if s.task is .Save => {
+            if s.picked.is_empty() { return "Pick the drive to save." }
+            if s.place.is_empty() { return "Choose where to save ${names_text([drive_name(d) for d in s.picked_drives()])}." }
+            "Saves ${names_text([drive_name(d) for d in s.picked_drives()])} to a file."
+        }
+        .Choosing if s.task is .Format && s.picked.is_empty() => "Pick one or more drives to format."
+        .Choosing => {
+            if s.task is .Format { return "This erases ${names_text([drive_name(d) for d in s.picked_drives()])}." }
+            if !s.reading.is_empty() { return "Reading the image." }
+            if s.image.is_none() { return "Choose an image to write." }
+            if s.is_held_back() { return held_back_words(s).0 }
+            if s.picked.is_empty() { return "Pick one or more drives to write to." }
+            "This erases ${names_text([drive_name(d) for d in s.picked_drives()])}."
+        }
+        .Confirming => "This erases ${names_text([drive_name(d) for d in s.picked_drives()])}."
+        .Writing => {
+            if s.stopping { return "Stopping." }
+            if s.lanes.any({ lane => lane.stage is .Unpacking }) { return "Unpacking the image." }
+            if !s.writer_spoke {
+                return if s.is_practice() { "Starting." } else if std.os.target() is .Windows { "Waiting for your permission." } else { "Waiting for your password." }
+            }
+            let them = if s.lanes.len() == 1 { "it" } else { "them" }
+            match s.task {
+                .Write => "Writing to ${drives_count(s.lanes.len())}. Keep $them plugged in."
+                .Format => "Formatting ${drives_count(s.lanes.len())}. Keep $them plugged in."
+                .Save => "Saving the drive. Keep it plugged in."
+            }
+        }
+        .Finished => finished_sentence(s)
+    }
+}
+
+/// Why the pasted checksum keeps the image from being written, and what to do about it.
+pub fn held_back_words(s: State) -> (str, str) {
+    match s.comparison() {
+        .NotAsked | .Matches(_) => ("", "")
+        .Malformed => ("Not a whole checksum.", "Paste it again, or clear it.")
+        .Reading => ("Comparing checksum.", if s.image is .Some(img) { "${percent(s.checksums_bytes, img.packed_size)}% of the image read." } else { "" })
+        .Unreadable(_) => ("Image not readable.", "Choose another image, or clear the checksum.")
+        .Differs => ("Checksum differs.", "Choose another image, or clear the checksum.")
+    }
+}
+
+priv fn finished_sentence(s: State) -> str {
+    if s.writer_live { return if s.closing { "Finishing up. The window closes by itself." } else { "Finishing up. Do not unplug anything yet." } }
+    let total = s.lanes.len()
+    let done = s.count_lanes(.Done)
+    if s.outcome.cancelled && s.task is .Save && done == 0 { return "Stopped. The drive was not saved." }
+    if s.outcome.cancelled { return "Stopped. $done of ${drives_count(total)} finished." }
+    if done == total {
+        let took = if s.outcome.seconds > 0 { " in ${duration_text(s.outcome.seconds)}" } else { "" }
+        let verb = match s.task {
+            .Write => if s.verify { "written and verified" } else { "written" }
+            .Format => "formatted"
+            .Save => if s.verify { "saved and compared" } else { "saved" }
+        }
+        return "${drives_count(total)} $verb$took."
+    }
+    if s.task is .Save { return "The drive was not saved." }
+    if s.task is .Format { return if done == 0 { "No drive was formatted." } else { "$done of ${drives_count(total)} formatted. ${s.count_lanes(.Failed)} failed." } }
+    if done == 0 { return if total == 1 { "The drive was not written." } else { "None of the drives were written." } }
+    "$done of ${drives_count(total)} written. ${s.count_lanes(.Failed)} failed."
+}

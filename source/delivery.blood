@@ -1,0 +1,35 @@
+namespace source
+
+/// Counts what reaches the sink and holds it against what the image promised.
+struct Delivery {
+    name: str
+    packed: bool
+    expected: Option<u64>
+    handed_over: u64
+    stopped: bool
+}
+
+/// Hands one chunk over. Answers false once the sink wants no more.
+fn Delivery.hand_over(mut d: Delivery, chunk: [u8], sink: |[u8]| -> bool from {}) -> bool fails { Unreadable } {
+    if chunk.len() == 0 { return true }
+    if d.packed && d.handed_over == 0 { refuse_packed_non_image(d.name, chunk)? }
+    d.handed_over += chunk.len()
+    if d.expected is .Some(expected) && d.handed_over > expected { fail damaged(d.name) }
+    d.stopped = !sink(chunk)
+    !d.stopped
+}
+
+fn Delivery.finish(d: Delivery) -> u64 fails { Unreadable } {
+    if d.stopped { return d.handed_over }
+    if d.expected is .Some(expected) && d.handed_over != expected { fail damaged(d.name) }
+    if d.handed_over == 0 { fail Unreadable { message: "${d.name} has nothing inside. Download it again or pick another image." } }
+    d.handed_over
+}
+
+priv fn refuse_packed_non_image(name: str, start: [u8]) fails { Unreadable } {
+    match recognise(start, []) {
+        .Plain => {}
+        .Packed(packing) => fail holds_no_image(name, packing_label(packing))
+        .Foreign(format) => fail holds_no_image(name, format.label())
+    }
+}

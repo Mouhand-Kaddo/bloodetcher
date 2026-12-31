@@ -1,0 +1,135 @@
+namespace winstick
+
+priv const ODD_BYTES: [u8; 8] = [0, 1, 2, 0x20, 0x7f, 0x80, 0xfe, 0xff]
+
+struct Dice { state: u64 }
+
+/// The next number below `limit`.
+fn Dice.below(mut dice: Dice, limit: u64) -> u64 {
+    dice.state += 1
+    std.hash.mix64(dice.state) % limit
+}
+
+/// Damages a few places of the parts that say how a disc is laid out, and makes the check bytes there right again so
+/// that the reader goes on to what follows.
+priv fn shake(image: [u8], blocks: [u64], mut dice: Dice) -> Vec<u8> {
+    let hurt = std.bytes.Bytes.from_vec(image.to_vec())
+    for _ in 0..1 + dice.below(5) {
+        let start = blocks[dice.below(blocks.len())] * BLOCK
+        let has_tag = tag_of(hurt.view_of()[start..start + BLOCK]) != 0
+        let used = BLOCK
+        while used > 64 && hurt.view_of()[start + used - 1] == 0 { used -= 1 }
+        let at = start + dice.below(used)
+        for step in 0..[1u64, 1, 2, 4][dice.below(4)] {
+            if at + step < start + BLOCK { put(mut hurt, at + step, [if dice.below(3) == 0 { dice.below(256).to_u8() } else { ODD_BYTES[dice.below(8)] }]) }
+        }
+        if has_tag { reseal(mut hurt, start) }
+    }
+    hurt.into_vec()
+}
+
+/// The blocks that hold lists and not the noise inside files.
+priv fn listed_blocks(image: [u8]) -> Vec<u64> {
+    [block for block in 16..image.len() / BLOCK if is_listed(image[block * BLOCK..(block + 1) * BLOCK])]
+}
+
+priv fn is_listed(block: [u8]) -> bool {
+    let zeros: u64 = 0
+    for byte in block { if byte == 0 { zeros += 1 } }
+    zeros > BLOCK / 8 && zeros < BLOCK
+}
+
+priv fn small_windows_files() -> Vec<windisc.File> {
+    [
+        windisc.File { path: "bootmgr", bytes: windisc.noise(3_000, 1) }
+        windisc.File { path: "efi/boot/bootx64.efi", bytes: windisc.noise(3_000, 2) }
+        windisc.File { path: "sources/boot.wim", bytes: windisc.noise(100, 3) }
+        windisc.File { path: "sources/install.wim", bytes: windisc.wim([windisc.noise(900, i) for i in 0..12u64], 1_048_576) }
+        windisc.File { path: "sources/a rather long name, with ünïcode 💿.dll", bytes: [] }
+    ]
+}
+
+/// Takes a disc all the way to a planned stick with either file system. Only a crash counts as a failure.
+priv fn try_everything(fd: std.os.Fd, size: u64) needs { std.sys.Fs } {
+    let divided = (try recognise_within(fd, size, Limits { whole: 6_000, part: 5_000 })).ok()
+    if move divided is .Some(.Some(contents)) {
+        let needed = contents.needed_bytes()
+        let _ = try Stick.plan(move contents, needed)
+    }
+    let whole = (try recognise_within(fd, size, Limits { whole: MAX_CONTENTS })).ok()
+    if move whole is .Some(.Some(contents)) { let _ = try Stick.plan(move contents, 2 * DRIVE_BYTES, Recipe { is_ntfs: true }) }
+}
+
+test "no damage to the lists of a disc crashes the reader" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let files = small_windows_files()
+        let image = match seed % 4 {
+            0 => windisc.iso(files, .Plain)
+            1 => windisc.iso(files, .FoldersApart)
+            2 => windisc.rebuilt_iso(files, .RockRidge)
+            _ => windisc.rebuilt_iso(files, .Joliet)
+        }
+        let blocks = listed_blocks(image)
+        let dice = Dice { state: seed.wrapping_mul(1_000_003) >> 1 }
+        for _ in 0..25u64 {
+            let fd = save(dir.path(), shake(image, blocks, mut dice))?
+            defer std.sys.Fs.close_quiet(move fd)
+            try_everything(fd, image.len())
+        }
+    }
+}
+
+test "no random record crashes the readers of names and lists" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dice = Dice { state: seed.wrapping_mul(1_000_003) >> 1 }
+        let noise = windisc.noise(4 * BLOCK, seed >> 1)
+        let fd = save(dir.path(), noise)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let disc = Disc { size: noise.len(), zones: [Zone { start: 0, inner: .None }, Zone { start: 0, inner: .Some([Run { at: .Some(BLOCK), len: 5_000 }, Run { at: .None, len: 100 }]) }] }
+        for _ in 0..100u64 {
+            let name_len = dice.below(20)
+            let record = [if dice.below(2) == 0 { ODD_BYTES[dice.below(8)] } else { dice.below(256).to_u8() } for _ in 0..RECORD_HEAD + name_len + dice.below(60)]
+            record[0] = record.len().to_u8()
+            record[32] = name_len.to_u8()
+            for mark in [b"NM\x07\x01", b"CE\x1c\x01"] {
+                let at = RECORD_HEAD + name_len + name_len % 2 + dice.below(8)
+                if at + 4 <= record.len() { let _ = std.slice.copy_bytes(mut record[at..at + 4], mark) }
+            }
+            for one in (try records_of(record)).ok() ?? [] {
+                for spelling in [Spelling.Joliet, .RockRidge, .Plain] { let _ = try spell_name(fd, noise.len(), one, spelling, mut Allowance {}) }
+                let _ = (is_self_or_parent(one), record_stamp(one).ticks(), record_run(one))
+            }
+            let _ = decode_name(record)
+            let entry = std.bytes.Bytes.from_vec(record.clone())
+            entry.put_u16_le(0, NAME_ENTRY.to_u16())
+            reseal(mut entry, 0)
+            let nodes: Vec<Node> = []
+            let _ = try read_folder(fd, disc, entry.view_of(), 0, mut nodes, mut Allowance {})
+            for is_long in [false, true] { let _ = try read_run_table(fd, disc, dice.below(3), record, is_long, dice.below(20_000), mut Allowance {}) }
+        }
+    }
+}
+
+test "no damage to the head or the lists of a WIM crashes what divides it" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let dice = Dice { state: seed.wrapping_mul(1_000_003) >> 1 }
+        let image = windisc.wim([windisc.noise(300, i) for i in 0..12u64], if seed % 2 == 0 { 0 } else { 1_048_576 })
+        let lists_at = Slot.read(image, WIM_HEAD_TABLE).at
+        for _ in 0..50u64 {
+            let hurt = image.clone()
+            for _ in 0..1 + dice.below(4) {
+                let at = if dice.below(2) == 0 { 8 + dice.below(WIM_HEADER - 8) } else { lists_at + dice.below(image.len() - lists_at) }
+                hurt[at] = ODD_BYTES[dice.below(8)]
+            }
+            let fd = save(dir.path(), hurt)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = try split_wim(fd, [Run { at: .Some(0), len: hurt.len() }], hurt.len(), Limits { whole: 3_000, part: 2_500 }, mut wim_allowance())
+        }
+    }
+}

@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.28.0.schema.json
+PackageIdentifier: Mouhand-Kaddo.BloodEtcher
+PackageVersion: @VERSION@
+PackageLocale: en-US
+Publisher: Mouhand-Kaddo
+PublisherUrl: https://github.com/Mouhand-Kaddo
+PublisherSupportUrl: https://github.com/Mouhand-Kaddo/bloodetcher/issues
+PackageName: BloodEtcher
+PackageUrl: https://github.com/Mouhand-Kaddo/bloodetcher
+License: MIT
+LicenseUrl: https://github.com/Mouhand-Kaddo/bloodetcher/blob/v@VERSION@/LICENSE
+ShortDescription: Write OS images to USB sticks and SD cards
+Description: BloodEtcher writes OS images to one or more USB sticks and SD cards and compares every drive with the image afterwards. Writing erases the whole drive. It is new, and written in a pre-alpha language.
+Tags:
+  - bootable
+  - iso
+  - sd-card
+  - usb
+ReleaseNotesUrl: https://github.com/Mouhand-Kaddo/bloodetcher/releases/tag/v@VERSION@
+ManifestType: defaultLocale
+ManifestVersion: 1.28.0

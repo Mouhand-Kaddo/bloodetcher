@@ -1,0 +1,140 @@
+namespace drives
+
+priv const DISK_PREFIX: str = r#"\\.\PhysicalDrive"#
+priv const LIST_NS: u64 = 20 * NS_PER_SECOND
+priv const EJECT_NS: u64 = 60 * NS_PER_SECOND
+
+/// The hidden options with which this program answers for the tools that Linux has.
+pub const LIST_OPTION: str = "--list-disks"
+pub const EJECT_OPTION: str = "--eject-disk"
+
+/// One whole disk as Windows describes it, before anything is decided about it.
+@derive(std.Json, Eq, Show)
+pub struct Disk {
+    pub number: u32
+    pub bus: u32
+    pub vendor: str
+    pub product: str
+    pub serial: str
+    pub size: u64
+    pub removable_media: bool
+    pub read_only: bool
+    pub system: bool
+    pub mounts: Vec<str>
+    /// The names of the file systems on it, or their kinds when they have no name, with a letter as in "HOLIDAY (E:)".
+    pub volumes: Vec<str> = []
+    /// When Windows last saw the device arrive, which changes on every re-plug.
+    pub arrival: u64
+    /// How often the card in the reader was changed.
+    pub media_changes: u32
+    /// The size in bytes of the smallest piece that the disk reads or writes.
+    pub sector: u32
+}
+
+@derive(std.Json)
+priv struct DiskListing { disks: Vec<Disk> }
+
+/// The text that `parse_disks` reads.
+pub fn encode_disks(move disks: Vec<Disk>) -> str { std.json.encode(DiskListing { disks: move disks }) }
+
+/// The drives in the text that `LIST_OPTION` printed.
+pub fn parse_disks(text: str) -> Vec<etch.Drive> fails { Unavailable } {
+    let listing = std.json.decode<DiskListing>(text) catch {
+        std.json.Bad { .. } => fail Unavailable { message: "The list of drives could not be understood. Install BloodEtcher again." }
+    }
+    let found: Vec<etch.Drive> = []
+    for disk in listing.disks {
+        let drive = to_windows_drive(disk)
+        if drive.size > 0 || drive.removable { found.push(drive) }
+    }
+    found
+}
+
+/// The drive that `disk` is, with the same fields Linux fills in.
+pub fn to_windows_drive(disk: Disk) -> etch.Drive {
+    let transport = bus_name(disk.bus)
+    let is_pluggable = transport == "usb" || transport == "sd" || transport == "firewire" || (transport == "mmc" && disk.removable_media)
+    etch.Drive {
+        path: disk_path(disk.number)
+        model: readable(disk.product)
+        vendor: readable(disk.vendor)
+        serial: disk.serial.trim()
+        transport
+        size: disk.size
+        removable: is_pluggable && !is_internal_bus(transport)
+        read_only: disk.read_only
+        system: disk.system
+        practice: false
+        mounts: disk.mounts.clone()
+        volumes: disk.volumes.clone()
+        sector: disk.sector.to_u64()
+        sequence: sequence_of(disk.arrival, disk.media_changes)
+    }
+}
+
+/// The count that changes on every re-plug and with every card.
+pub fn sequence_of(arrival: u64, media_changes: u32) -> u64 { arrival + media_changes.to_u64() }
+
+priv fn bus_name(bus: u32) -> str {
+    match bus {
+        1 => "scsi"
+        2 | 3 => "ata"
+        4 => "firewire"
+        6 => "fc"
+        7 => "usb"
+        8 => "raid"
+        9 => "iscsi"
+        10 => "sas"
+        11 => "sata"
+        12 => "sd"
+        13 => "mmc"
+        14 | 15 => "virtual"
+        16 => "spaces"
+        17 => "nvme"
+        19 => "ufs"
+        _ => ""
+    }
+}
+
+/// Whether Windows takes `name` for a file as it is. Every name will do on other systems.
+pub fn is_file_name(name: str) -> bool {
+    if !(std.os.target() is .Windows) { return true }
+    let has_banned = false
+    for c in name.chars() { if c < 0x20 || "<>:\"/\\|?*".contains(std.text.from_scalar(c)) { has_banned = true } }
+    let stem = std.text.ascii_upper_str(name[0..name.find(".") ?? name.len()].trim())
+    let is_port = stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+    !has_banned && !is_port && !(stem is "CON" | "PRN" | "AUX" | "NUL") && !name.ends_with(".") && !name.ends_with(" ")
+}
+
+/// The path that opens a whole disk.
+pub fn disk_path(number: u32) -> str { "$DISK_PREFIX$number" }
+
+/// The number in a path that `disk_path` made. `.None` for every other path.
+pub fn disk_number(path: str) -> Option<u32> {
+    let digits = path.strip_prefix(DISK_PREFIX) ?? ""
+    let number = std.num.parse_u64(digits) ?? std.u64.MAX
+    if number > 999_999 || disk_path(number.to_u32()) != path { .None } else { .Some(number.to_u32()) }
+}
+
+priv fn ask_self(option: str, operand: Option<str>, timeout_ns: u64) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command(std.sys.Process.self_path()?)
+    command.args = [option.clone()]
+    if operand is .Some(word) { command.args.push(word.clone()) }
+    command.timeout_ns = timeout_ns
+    std.sys.Process.run(command)?
+}
+
+priv fn list_windows() -> Vec<etch.Drive> needs { std.sys.Process } fails { Unavailable } {
+    let output = ask_self(LIST_OPTION, .None, LIST_NS) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail Unavailable { message: "A drive is not answering. Unplug it and try again." }
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail Unavailable { message: "The drives could not be listed. Unplug the drive you added last and try again." }
+    }
+    parse_disks(output.stdout)?
+}
+
+priv fn eject_windows(drive: etch.Drive) needs { std.sys.Process } fails { Unavailable } {
+    if drive.system || !drive.removable || disk_number(drive.path).is_none() { fail Unavailable { message: BUILT_IN } }
+    let _ = ask_self(EJECT_OPTION, .Some(drive.path.clone()), EJECT_NS) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail Unavailable { message: "The drive is still in use. Close any files and windows using it, then eject it from the taskbar." }
+    }
+}

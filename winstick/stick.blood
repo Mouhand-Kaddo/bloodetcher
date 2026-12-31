@@ -1,0 +1,121 @@
+namespace winstick
+
+priv const BUFFER_BYTES: u64 = 1_048_576
+priv const UNREADABLE_IMAGE: str = "The Windows image could not be read to the end. Copy it to another disk and try again."
+priv const ODD_CLUSTER: str = "This cluster size does not suit the drive. Set it back to automatic, or pick another one."
+priv const MBR_REACH: u64 = 2_199_023_255_552
+priv const MBR_TOO_SHORT: str = "An MBR partition table reaches only the first 2.2 TB of a drive. Set the partition table and the computers it starts to automatic."
+priv const NO_ROOM: str = "The Windows image does not fit on this drive. Pick a larger drive."
+
+/// A Windows install stick, planned to the last byte: one FAT32 partition that computers start from.
+pub struct Stick { priv contents: Contents, priv layout: Layout, priv recipe: Recipe, priv annex: Option<Annex> = .None }
+
+/// Plans a stick that fits every drive of at least `capacity` bytes.
+pub fn Stick.plan(move contents: Contents, capacity: u64, recipe: Recipe = Recipe {}) -> Stick fails { Unusable } {
+    if recipe.is_ntfs { return plan_pair(move contents, capacity, recipe)? }
+    let .Some(layout) = lay_out(contents, capacity, recipe.cluster_bytes) else {
+        fail Unusable { message: if recipe.cluster_bytes != 0 && lay_out(contents, capacity).is_some() { ODD_CLUSTER } else { NO_ROOM } }
+    }
+    Stick { contents: move contents, layout: move layout, recipe: recipe.clone() }
+}
+
+priv fn plan_pair(move contents: Contents, capacity: u64, recipe: Recipe) -> Stick fails { Unusable } {
+    let starters = contents.only_starters()
+    let .Some(layout) = lay_out(starters, starters.needed_bytes()) else { fail Unusable { message: NO_ROOM } }
+    let first_sector = PARTITION_AT / SECTOR + layout.sectors
+    if recipe.is_mbr && capacity > MBR_REACH { fail Unusable { message: MBR_TOO_SHORT } }
+    let .Some(annex) = plan_annex(move contents, first_sector, capacity, recipe)? else { fail Unusable { message: if recipe.cluster_bytes == 0 { NO_ROOM } else { ODD_CLUSTER } } }
+    Stick { contents: move starters, layout: move layout, recipe: recipe.clone(), annex: .Some(move annex) }
+}
+
+/// How many bytes `stream` hands over.
+pub fn Stick.len(stick: Stick) -> u64 { if stick.annex is .Some(annex) { annex.end() } else { stick.layout.end() } }
+
+/// Hands the stick over from its first byte to the end of its last file, reading files from the image `fd`.
+/// The partition table is left empty: `finishing_touches` brings it once everything else is known to be good.
+/// `sink` answers false to stop early.
+pub fn Stick.stream(stick: Stick, fd: std.os.Fd, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unusable } {
+    let pump = Pump { buffer: std.bytes.Bytes.with_capacity(BUFFER_BYTES), zeros: Vec.filled(BUFFER_BYTES, 0u8), handed_over: 0, is_wanted: true }
+    let untallied = Tally.new(0)
+    let layout = stick.layout
+    let listings = list_folders(stick.contents, layout, stick.recipe.label)
+    pump.fill_to(PARTITION_AT, sink)
+    let serial = std.hash.crc32(std.bytes.of_str(std.text.join(["${item.name}:${item.size}" for item in stick.contents.items], "\n")))
+    pump.hand_over(reserved_area(layout, serial, stick.recipe.label, if stick.recipe.starts_bios { find_loader(stick.contents, layout) } else { Option<Loader>.None }).view_of(), sink)
+    let table = chain_table(layout)
+    for copy in 1..=2u64 {
+        pump.hand_over(table.view_of(), sink)
+        pump.fill_to(PARTITION_AT + (layout.reserved + copy * layout.table) * SECTOR, sink)
+    }
+    for wants_folders in [true, false] {
+        for i in 0..stick.contents.items.len() {
+            let item = stick.contents.items[i]
+            if !pump.is_wanted { return }
+            if item.is_folder() != wants_folders || layout.extents[i].count == 0 { continue }
+            pump.fill_to(layout.place_of(layout.extents[i].first), sink)
+            match item.body {
+                .Folder => if listings.get_view(i) is .Some(listing) { pump.hand_over(listing.view_of(), sink) }
+                .Copied(runs) => pump.pour(fd, runs, mut untallied, sink)?
+                .Piece { split, part } => pump.write_part(fd, stick.contents.splits[split].parts[part], sink)?
+                .Extra(bytes) => pump.hand_over(bytes, sink)
+            }
+        }
+    }
+    if stick.annex is .Some(annex) { pump.write_annex(fd, annex, sink)? }
+    pump.fill_to(stick.len(), sink)
+}
+
+/// The partition table for a drive of `capacity` bytes, to be written last. `seed` must differ from drive to drive.
+pub fn Stick.finishing_touches(stick: Stick, capacity: u64, seed: [u8]) -> Vec<Patch> {
+    let patches: Vec<Patch> = []
+    if stick.annex is .Some(annex) { patches.push(Patch { at: (annex.first_sector + annex.sectors - 1) * SECTOR, bytes: annex.volume.spare.clone() }) }
+    let table = if stick.recipe.is_mbr { old_partition_table(stick, capacity, seed) } else { partition_table(partition_list(stick, seed), capacity, seed) }
+    for patch in table { patches.push(patch.clone()) }
+    patches
+}
+
+struct Pump { buffer: std.bytes.Bytes, zeros: Vec<u8>, handed_over: u64, is_wanted: bool }
+
+fn Pump.hand_over(mut pump: Pump, bytes: [u8], sink: |[u8]| -> bool from {}) {
+    if !pump.is_wanted || bytes.is_empty() { return }
+    pump.is_wanted = sink(bytes)
+    pump.handed_over += bytes.len()
+}
+
+fn Pump.fill_to(mut pump: Pump, end: u64, sink: |[u8]| -> bool from {}) {
+    while pump.is_wanted && pump.handed_over < end {
+        let len = std.num.min(end - pump.handed_over, BUFFER_BYTES)
+        pump.is_wanted = sink(pump.zeros[..len])
+        pump.handed_over += len
+    }
+}
+
+fn Pump.write_part(mut pump: Pump, fd: std.os.Fd, part: Part, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unusable } {
+    let tally = Tally.new(part.span)
+    pump.hand_over(part.header, sink)
+    pump.pour(fd, part.content, mut tally, sink)?
+    tally.add(part.table)
+    pump.hand_over(part.table, sink)
+    pump.hand_over(part.xml, sink)
+    pump.hand_over(tally.finish(), sink)
+}
+
+fn Pump.pour(mut pump: Pump, fd: std.os.Fd, runs: [Run], mut tally: Tally, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unusable } {
+    for run in runs {
+        let done: u64 = 0
+        while pump.is_wanted && done < run.len {
+            pump.buffer.clear()
+            let len = std.num.min(run.len - done, BUFFER_BYTES)
+            if run.at is .Some(at) {
+                let got = std.sys.Fs.read_at(fd, at + done, len, mut pump.buffer) catch { std.sys.IoError { .. } => 0 }
+                if got == 0 { fail Unusable { message: UNREADABLE_IMAGE } }
+            } else {
+                pump.buffer.resize(len, 0)
+            }
+            tally.add(pump.buffer.view_of())
+            pump.is_wanted = sink(pump.buffer.view_of())
+            pump.handed_over += pump.buffer.len()
+            done += pump.buffer.len()
+        }
+    }
+}

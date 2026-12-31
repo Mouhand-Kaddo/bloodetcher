@@ -1,0 +1,63 @@
+/// Whether an open drive still holds the disk or card that was confirmed.
+namespace engine
+
+priv const ASK_DISK_SEQUENCE: u64 = 0x8008_1280
+
+/// The count that the system keeps of the disks and cards it has seen in a drive.
+pub shareable service Media {
+    /// The count for what the open drive holds now. Nothing where nobody counts.
+    fn sequence(fd: std.os.Fd) -> Option<u64>
+    /// Has the system ask the drive for a new card at once, instead of when it next gets round to it.
+    fn look(fd: std.os.Fd)
+}
+
+/// Linux counts since 5.15. It notices a new card when it polls the drive, every two seconds, and whenever the drive is opened.
+pub layer LinuxMedia: Media needs { std.sys.Fs, std.os.Libc } {
+    fn sequence(fd: std.os.Fd) -> Option<u64> {
+        let answer = std.os.SockValue { bytes: [0; 128] }
+        if (try std.os.Libc.ioctl(fd.borrow().raw_fd(), ASK_DISK_SEQUENCE, mut answer)).is_ok() { return .Some(std.bytes.load_u64_le(answer.bytes, 0)) }
+        let place = (try std.sys.Fs.resolve(own_link(fd))).ok()
+        let name = std.path.file_name(place ?? "") ?? ""
+        let text: Option<str> = try std.sys.Fs.read_text("/sys/class/block/$name/diskseq")
+        let counted: Option<u64> = try std.text.parse_u64((text ?? "").trim())
+        counted
+    }
+    fn look(fd: std.os.Fd) {
+        if (try std.os.open(own_link(fd), std.os.O_RDONLY, 0)) is .Ok(glance) { std.sys.Fs.close_quiet(move glance) }
+    }
+}
+
+priv fn own_link(fd: std.os.Fd) -> str { "/proc/self/fd/${fd.borrow().raw_fd()}" }
+
+/// Windows asks the drive each time, so there is no need to look first.
+pub layer WindowsMedia: Media needs { win.Win32 } {
+    fn sequence(fd: std.os.Fd) -> Option<u64> { win.disk_sequence(fd) }
+    fn look(_fd: std.os.Fd) {}
+}
+
+/// For the files of the practice mode, which nobody can swap.
+pub layer Uncounted: Media {
+    fn sequence(_fd: std.os.Fd) -> Option<u64> { .None }
+    fn look(_fd: std.os.Fd) {}
+}
+
+/// Whether nothing says that the open drive holds another disk than the one counted as `sequence`.
+priv fn is_same_disk(fd: std.os.Fd, sequence: u64) -> bool needs { Media } {
+    sequence == 0 || (Media.sequence(fd) ?? sequence) == sequence
+}
+
+/// `is_same_disk` after a fresh look, for the moments before a new phase and before success is reported.
+priv fn is_still_there(fd: std.os.Fd, sequence: u64) -> bool needs { Media } {
+    if sequence == 0 { return true }
+    Media.look(fd)
+    is_same_disk(fd, sequence)
+}
+
+priv fn confront(shared: Shared<std.os.Fd>, sequence: u64) needs { Media } fails { Setback } {
+    if !(shared.with { fd => is_still_there(fd, sequence) }) { fail Setback.Swapped }
+}
+
+/// What really stopped the work: a swapped card shows up as a fault of the drive first.
+priv fn cause_of(setback: Setback, shared: Shared<std.os.Fd>, sequence: u64) -> Setback needs { Media } {
+    if setback is .Broken { .. } && !(shared.with { fd => is_still_there(fd, sequence) }) { .Swapped } else { setback.clone() }
+}

@@ -1,0 +1,137 @@
+namespace winstick
+
+priv const GPT_HEADER: u64 = 92
+priv const GPT_ENTRY: u64 = 128
+priv const GPT_ENTRIES: u64 = 128
+priv const GPT_SIGNATURE: [u8; 8] = b"EFI PART"
+pub const BASIC_DATA: [u8; 16] = b"\xa2\xa0\xd0\xeb\xe5\xb9\x33\x44\x87\xc0\x68\xb6\xb7\x26\x99\xc7"
+priv const SHOW_NOTICE: [u8; 31] = b"\xfa\x31\xc0\x8e\xd8\x8e\xd0\xbc\x00\x7c\xfc\xbe\x1f\x7c\xac\x84\xc0\x74\x09\xb4\x0e\xbb\x07\x00\xcd\x10\xeb\xf2\xf4\xeb\xfd"
+priv const DISK_ID_AT: u64 = 440
+priv const ENTRIES_AT: u64 = 446
+priv const FAT32_KIND: u8 = 0x0c
+priv const BIOS_NOTICE: str = "\r\nThis Windows install stick needs a computer that starts with UEFI.\r\nIf this one can, turn UEFI on in its firmware settings and try again.\r\n"
+priv const PARTITION_NAME: str = "Windows install stick"
+
+/// Bytes that finish one drive, and where they go.
+pub struct Patch { pub at: u64, pub bytes: Vec<u8> }
+
+/// The list of a GPT: the FAT32 partition, or the NTFS one before it.
+priv fn partition_list(stick: Stick, seed: [u8]) -> Vec<u8> {
+    let entries = partition_entries(stick.layout.sectors, unique_id(seed, "partition"))
+    let .Some(annex) = stick.annex else { return entries }
+    let first = std.bytes.Bytes.from_vec(partition_entries(annex.sectors, unique_id(seed, "files"), BASIC_DATA, NTFS_NAME))
+    first.put_u64_le(32, annex.first_sector)
+    first.put_u64_le(40, annex.first_sector + annex.sectors - 1)
+    put(mut first, GPT_ENTRY, entries[..GPT_ENTRY])
+    first.into_vec()
+}
+
+/// The partition table for a drive of `capacity` bytes, its spare copy first. `seed` makes its ids unlike any other drive's.
+priv fn partition_table(entries: [u8], capacity: u64, seed: [u8]) -> Vec<Patch> {
+    let last = capacity / SECTOR - 1
+    let spare = entries.to_vec()
+    let disk = unique_id(seed, "disk")
+    spare.push_bytes(table_header(last, 1, last, entries, disk))
+    let front = std.bytes.Bytes.from_vec(notice_sector(last))
+    front.push_bytes(table_header(1, last, last, entries, disk))
+    front.push_bytes(entries)
+    [Patch { at: (last - TABLE_SECTORS + 1) * SECTOR, bytes: move spare }, Patch { at: 0, bytes: front.into_vec() }]
+}
+
+/// An MBR for a drive of `capacity` bytes, after wiping what an earlier GPT left at the end.
+priv fn old_partition_table(stick: Stick, capacity: u64, seed: [u8]) -> Vec<Patch> {
+    let sector = std.bytes.Bytes.zeroed(SECTOR)
+    if stick.recipe.starts_bios {
+        put(mut sector, 0, DISK_CODE)
+    } else {
+        put(mut sector, 0, SHOW_NOTICE)
+        put(mut sector, SHOW_NOTICE.len(), BIOS_NOTICE)
+    }
+    put(mut sector, DISK_ID_AT, unique_id(seed, "disk")[..4])
+    put(mut sector, ENTRIES_AT, old_partition_list(stick))
+    sector.put_u16_le(510, 0xaa55)
+    let front = std.bytes.Bytes.zeroed((TABLE_SECTORS + 1) * SECTOR)
+    put(mut front, 0, sector.view_of())
+    [Patch { at: (capacity / SECTOR - TABLE_SECTORS) * SECTOR, bytes: Vec.filled(TABLE_SECTORS * SECTOR, 0u8) }, Patch { at: 0, bytes: front.into_vec() }]
+}
+
+/// The four places of an MBR: the FAT32 partition, or the NTFS one before it.
+priv fn old_partition_list(stick: Stick) -> Vec<u8> {
+    let list = std.bytes.Bytes.zeroed(64)
+    let starters = old_partition_entry(PARTITION_AT / SECTOR, stick.layout.sectors, FAT32_KIND, stick.recipe.starts_bios)
+    if stick.annex is .Some(annex) {
+        put(mut list, 0, old_partition_entry(annex.first_sector, annex.sectors, NTFS_KIND, false))
+        put(mut list, 16, starters)
+    } else {
+        put(mut list, 0, starters)
+    }
+    list.into_vec()
+}
+
+/// Everything past the first megabyte is out of reach for tools that count cylinders, heads and sectors. That megabyte
+/// itself ends at cylinder 0, head 32, sector 33.
+priv fn old_partition_entry(first: u64, sectors: u64, kind: u8, is_active: bool) -> Vec<u8> {
+    let entry = std.bytes.Bytes.zeroed(16)
+    put(mut entry, 0, if first == PARTITION_AT / SECTOR { [0u8, 32, 33, 0] } else { [0u8, 0xfe, 0xff, 0xff] })
+    put(mut entry, 4, [kind, 0xfe, 0xff, 0xff])
+    entry.put_u32_le(8, first.to_u32())
+    entry.put_u32_le(12, sectors.to_u32())
+    if is_active { put(mut entry, 0, [0x80u8]) }
+    entry.into_vec()
+}
+
+/// A random-looking id made from `seed`, another one for every `purpose`.
+pub fn unique_id(seed: [u8], purpose: str) -> Vec<u8> {
+    let hasher = std.hash.Blake3.new()
+    hasher.update(seed)
+    hasher.update(std.bytes.of_str(purpose))
+    let id = hasher.finish()[..16].to_vec()
+    id[7] = (id[7] & 0x0f) | 0x40
+    id[8] = (id[8] & 0x3f) | 0x80
+    id
+}
+
+/// The list of a GPT disk with one partition of `sectors` sectors, which starts after the first megabyte.
+pub fn partition_entries(sectors: u64, id: [u8], kind: [u8] = BASIC_DATA, name: str = PARTITION_NAME, sector: u64 = SECTOR) -> Vec<u8> {
+    let first = PARTITION_AT / sector
+    let entry = std.bytes.Bytes.new()
+    entry.push_bytes(kind)
+    entry.push_bytes(id)
+    entry.push_u64_le(first)
+    entry.push_u64_le(first + sectors - 1)
+    entry.push_u64_le(0)
+    for unit in to_units(name) { entry.push_u16_le(unit) }
+    entry.resize(GPT_ENTRY * GPT_ENTRIES, 0)
+    entry.into_vec()
+}
+
+/// The GPT header in sector `own`, whose copy is in sector `other`.
+pub fn table_header(own: u64, other: u64, last: u64, entries: [u8], disk: [u8], sector: u64 = SECTOR) -> Vec<u8> {
+    let span = 1 + entries.len() / sector
+    let header = std.bytes.Bytes.zeroed(sector)
+    put(mut header, 0, GPT_SIGNATURE)
+    header.put_u32_le(8, 0x0001_0000)
+    header.put_u32_le(12, GPT_HEADER.to_u32())
+    header.put_u64_le(24, own)
+    header.put_u64_le(32, other)
+    header.put_u64_le(40, span + 1)
+    header.put_u64_le(48, last - span)
+    put(mut header, 56, disk)
+    header.put_u64_le(72, if own == 1 { 2 } else { last - span + 1 })
+    header.put_u32_le(80, GPT_ENTRIES.to_u32())
+    header.put_u32_le(84, GPT_ENTRY.to_u32())
+    header.put_u32_le(88, std.hash.crc32(entries))
+    header.put_u32_le(16, std.hash.crc32(header.view_range(0, GPT_HEADER)))
+    header.into_vec()
+}
+
+/// The first sector: it guards the partition table from old tools, and shows `notice` on a computer that starts from it the old way.
+pub fn notice_sector(last: u64, notice: str = BIOS_NOTICE) -> Vec<u8> {
+    let sector = std.bytes.Bytes.zeroed(SECTOR)
+    put(mut sector, 0, SHOW_NOTICE)
+    put(mut sector, SHOW_NOTICE.len(), notice)
+    put(mut sector, 446, b"\x00\x00\x02\x00\xee\xff\xff\xff\x01\x00\x00\x00")
+    sector.put_u32_le(458, std.num.min(last, 0xffff_ffff).to_u32())
+    sector.put_u16_le(510, 0xaa55)
+    sector.into_vec()
+}

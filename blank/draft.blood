@@ -1,0 +1,85 @@
+namespace blank
+
+priv const NOTICE: str = "\r\nThis drive has nothing to start a computer with.\r\nTake it out and restart the computer.\r\n"
+priv const LINUX_DATA: [u8; 16] = b"\xaf\x3d\xc6\x0f\x83\x84\x72\x47\x8e\x79\x3d\x69\xd8\x47\x7d\xe4"
+priv const PARTITION_NAME: str = "Data"
+priv const SPREAD_CHS: [u8; 3] = b"\xfe\xff\xff"
+priv const ERASED_EDGE: u64 = 2 * MEBIBYTE
+priv const HIDDEN_FILE: u8 = 0x26
+priv const MADE_AT: winstick.Stamp = winstick.Stamp { year: 1980, month: 1, day: 1, hour: 0, minute: 0, second: 0 }
+
+/// `len` bytes that belong at `at` on the drive: `bytes`, and zeros after them.
+pub struct Stretch { pub at: u64, pub len: u64, pub bytes: Vec<u8> }
+
+priv struct Resident { name: str, bytes: Vec<u8> }
+
+/// Zeros over both ends of the drive, where partition tables and most signs of earlier contents are.
+pub fn Shape.erasure(shape: Shape) -> Vec<Stretch> {
+    let end = shape.capacity / shape.sector * shape.sector
+    [Stretch { at: 0, len: ERASED_EDGE, bytes: [] }, Stretch { at: end - ERASED_EDGE, len: ERASED_EDGE, bytes: [] }]
+}
+
+/// The empty file system, for the two that need no tool. `seed` must differ from drive to drive.
+pub fn Shape.file_system_stretches(shape: Shape, seed: [u8]) -> Vec<Stretch> {
+    let serial = std.bytes.load_u32_le(winstick.unique_id(seed, "volume"), 0)
+    match shape.file_system {
+        .Fat32 => fat_stretches(shape, serial)
+        .ExFat => exfat_stretches(shape, serial)
+        .Automatic | .Ntfs | .Udf | .Ext4 | .ReFs => []
+    }
+}
+
+/// The partition table, to be written last. A GPT drive has its spare copy first.
+pub fn Shape.table_stretches(shape: Shape, seed: [u8]) -> Vec<Stretch> {
+    let sector = shape.sector
+    let last = shape.capacity / sector - 1
+    let sectors = partition_len(shape.capacity) / sector
+    let front = std.bytes.Bytes.from_vec(winstick.notice_sector(last, NOTICE))
+    if !shape.is_gpt {
+        winstick.put(mut front, 440, winstick.unique_id(seed, "disk")[..4])
+        let is_linux = shape.file_system is .Ext4
+        let kind: [u8; 1] = [if shape.file_system is .Fat32 { 0x0c } else if is_linux { 0x83 } else { 0x07 }]
+        winstick.put(mut front, 446, b"\x00")
+        winstick.put(mut front, 447, SPREAD_CHS)
+        winstick.put(mut front, 450, kind)
+        winstick.put(mut front, 451, SPREAD_CHS)
+        front.put_u32_le(454, (PARTITION_AT / sector).to_u32())
+        front.put_u32_le(458, sectors.to_u32())
+        return [Stretch { at: 0, len: sector, bytes: front.into_vec() }]
+    }
+    let kind: [u8] = if shape.file_system is .Ext4 { LINUX_DATA } else { winstick.BASIC_DATA }
+    let entries = winstick.partition_entries(sectors, winstick.unique_id(seed, "partition"), kind, PARTITION_NAME, sector)
+    let disk = winstick.unique_id(seed, "disk")
+    let spare = entries.clone()
+    spare.push_bytes(winstick.table_header(last, 1, last, entries, disk, sector))
+    front.resize(sector, 0)
+    front.push_bytes(winstick.table_header(1, last, last, entries, disk, sector))
+    front.push_bytes(entries)
+    let spare_len = spare.len()
+    let front_len = front.len()
+    [Stretch { at: (last + 1) * sector - spare_len, len: spare_len, bytes: move spare }, Stretch { at: 0, len: front_len, bytes: front.into_vec() }]
+}
+
+/// The files that give the drive its long name and icon in Windows.
+priv fn residents_of(shape: Shape) -> Vec<Resident> {
+    if !shape.is_branded { return [] }
+    [Resident { name: "AUTORUN.INF", bytes: shape.autorun() }, Resident { name: "DRIVE.ICO", bytes: drive_icon() }]
+}
+
+/// The file Windows takes the name and icon of a drive from.
+pub fn Shape.autorun(shape: Shape) -> Vec<u8> { autorun_file(shape.shown_name) }
+
+/// The same for any drive called `shown_name` that has our icon.
+pub fn autorun_file(shown_name: str) -> Vec<u8> {
+    let text = "[autorun]\r\nicon=DRIVE.ICO\r\n${if shown_name.is_empty() { "" } else { "label=$shown_name\r\n" }}"
+    let is_plain = std.bytes.of_str(text).all { byte => byte < 0x80 }
+    if is_plain { return std.bytes.of_str(text) }
+    let wide = std.bytes.Bytes.from_vec(b"\xff\xfe")
+    for unit in winstick.to_units(text) { wide.push_u16_le(unit) }
+    wide.into_vec()
+}
+
+/// The icon as a file.
+pub fn icon_file() -> Vec<u8> { drive_icon() }
+
+priv fn round_up(value: u64, step: u64) -> u64 { (value + step - 1) / step * step }

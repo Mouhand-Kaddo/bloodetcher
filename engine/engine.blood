@@ -1,0 +1,154 @@
+namespace engine
+
+/// Runs the privileged half: reads one `etch.Job` line from standard input, writes `etch.Event`
+/// lines to standard output, and returns the exit status. On Windows it needs the `win.Disks` layer.
+pub fn worker() -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Threads, std.sys.Env, std.os.Libc, win.Win32, Rights }
+{
+    std.sys.Process.ignore_sigpipe()
+    let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+    let stop = Flag.new()
+    let over = Flag.new()
+    let desk = Desk.new(events.sink(), stop.share())
+    let heard = std.bytes.Bytes.new()
+    let request = try read_job(mut heard)
+    let helpers: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    send_announcer(mut helpers, Announcer { events: move events, stop: stop.share() })
+    send_listener(mut helpers, Listener { heard: move heard, stop: move stop, over: over.share() })
+    let is_success = match request {
+        .Ok(job) => obey(job, desk)
+        .Err(refusal) => {
+            desk.emit(.JobFailed { message: refusal.message })
+            desk.finish("", std.sys.Clock.now())
+            false
+        }
+    }
+    over.raise()
+    over.release()
+    desk.release()
+    Vec.drain_with(move helpers) { move thread => std.sys.Thread.join(move thread) }
+    if is_success { 0 } else { 1 }
+}
+
+priv fn obey(job: etch.Job, desk: Desk) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Env, std.os.Libc, win.Win32, Rights }
+{
+    if std.os.target() is .Windows {
+        provide { WindowsMedia } {
+            if job.practice_dir.is_empty() {
+                conduct(job, desk, find_caller(), { fd => pin_image(fd) }, { drive => open_windows_disk(drive, job.task) })
+            } else {
+                conduct(job, desk, find_caller(), { fd => pin_image(fd) }, { drive => open_practice(drive, job.task) })
+            }
+        }
+    } else if job.practice_dir.is_empty() {
+        if job.task is .Save { obey_disk_quotas() }
+        provide { LinuxMedia } { conduct(job, desk, find_caller(), { _ => .Ok(.None) }, { drive => open_device(drive, job.task) }) }
+    } else {
+        provide { Uncounted } { run(job, desk) }
+    }
+}
+
+/// Runs a practice job, sending its events to `desk`, and answers whether every drive succeeded.
+pub fn run(job: etch.Job, desk: Desk) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media }
+{
+    conduct(job, desk, .None, { _ => .Ok(.None) }, { drive => open_practice(drive, job.task) })
+}
+
+priv fn conduct(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.Fd -> Result<Option<Grip>, str>, open: etch.Drive -> Result<Handle, str>) -> bool
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media }
+{
+    let started_ns = std.sys.Clock.now()
+    let done = Flag.new()
+    let targets = job.targets.len()
+    let chaperones = send_chaperone(desk, done, targets, started_ns)
+    let digest = try {
+        check_request(job)?
+        if caller.is_some() && !job.practice_dir.is_empty() { fail Refused { message: NO_ROOT_PRACTICE } }
+        match job.task {
+            .Write => write_job(job, desk, caller, keep, open)?
+            .Format => format_job(job, desk, caller, open)?
+            .Save => save_job(job, desk, caller, open)?
+        }
+    } catch {
+        Refused { message } => {
+            if !desk.is_stopped() {
+                for target in 0..targets { desk.settle(target, .Failed) }
+                desk.emit(.JobFailed { message })
+            }
+            ""
+        }
+    }
+    done.raise()
+    if desk.is_stopped() { desk.cancel_rest(targets) }
+    let tally = desk.count()
+    desk.finish(digest, started_ns)
+    done.release()
+    Vec.drain_with(move chaperones) { move thread => std.sys.Thread.join(move thread) }
+    tally.count(.Succeeded) == targets
+}
+
+priv fn send_chaperone(desk: Desk, done: Flag, targets: u64, started_ns: u64) -> Vec<std.sys.Thread<()>> needs { std.sys.Clock, std.sys.Threads } {
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    match std.sys.Thread.spawn(Errand { desk: desk.share(), done: done.share(), targets, started_ns }, { move own => chaperone(move own) }) {
+        .Ok(thread) => threads.push_linear(move thread)
+        .Err(refusal) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refusal
+            arg.dismiss()
+        }
+    }
+    threads
+}
+
+priv fn write_job(job: etch.Job, desk: Desk, caller: Option<str>, keep: std.os.Fd -> Result<Option<Grip>, str>, open: etch.Drive -> Result<Handle, str>) -> str
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.os.Libc, Media } fails { Refused }
+{
+    let Admitted { held, opened } = admit(job, desk, caller, keep, open)?
+    let stick = match try plan_stick(held, job.layout, job.setup, opened.view_linear()) {
+        .Ok(planned) => Shared.new(move planned)
+        .Err(refusal) => {
+            Vec.drain_with(move opened) { move one => one.dismiss() }
+            held.release()
+            fail refusal
+        }
+    }
+    let total = stick.with { planned => if planned is .Some(known) { known.len() } else { held.described.unpacked_size ?? 0 } }
+    let tested = test_surfaces(move opened, job, stick.with { planned => planned.is_some() }, desk)
+    let pipeline = Pipeline.start(move tested, job, total, stick, desk)
+    let reading = stick.with { planned => match planned {
+        .Some(known) => try stream_stick(known, held, { bytes => pipeline.pour(bytes) })
+        .None => try source.stream_fast(held.as_open(), { bytes => pipeline.pour(bytes) })
+    } }
+    Shared.release(move stick)
+    let confirmed: Result<(), Refused> = if reading.is_ok() && pipeline.ring.is_flowing { try held.confirm(desk) } else { .Ok(()) }
+    held.release()
+    let digest = pipeline.finish(reading.is_ok() && confirmed.is_ok())
+    match reading {
+        .Ok(_) => {
+            confirmed?
+            digest ?? ""
+        }
+        .Err(source.Unreadable { message }) => fail Refused { message }
+    }
+}
+
+priv fn send_announcer(mut helpers: Vec<std.sys.Thread<()>>, move announcer: Announcer) needs { std.sys.Stdio, std.sys.Threads } {
+    match std.sys.Thread.spawn(move announcer, { move own => announce(move own) }) {
+        .Ok(thread) => helpers.push_linear(move thread)
+        .Err(refusal) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refusal
+            arg.dismiss()
+        }
+    }
+}
+
+priv fn send_listener(mut helpers: Vec<std.sys.Thread<()>>, move listener: Listener) needs { std.sys.Stdio, std.sys.Poll, std.sys.Threads, win.Win32 } {
+    match std.sys.Thread.spawn(move listener, { move own => listen(move own) }) {
+        .Ok(thread) => helpers.push_linear(move thread)
+        .Err(refusal) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move refusal
+            arg.dismiss()
+        }
+    }
+}

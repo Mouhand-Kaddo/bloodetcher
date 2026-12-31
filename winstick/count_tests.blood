@@ -1,0 +1,158 @@
+namespace winstick
+
+/// A WIM of `count` resources in a file of single bytes, `gap` apart, so that every byte is a run of its own.
+priv struct Shredded { image: Vec<u8>, runs: Vec<Run>, size: u64 }
+
+/// `place` answers where resource `i` lies among the shredded bytes, how long it is, and whether it is metadata.
+priv fn shred(bytes: u64, count: u64, xml_len: u64, place: (u64) -> (u64, u64, bool) from {}) -> Shredded {
+    let head = std.bytes.Bytes.zeroed(WIM_HEADER)
+    put(mut head, 0, b"MSWIM\0\0\0")
+    head.put_u32_le(8, WIM_HEADER.to_u32())
+    head.put_u32_le(12, WIM_VERSION.to_u32())
+    head.put_u16_le(WIM_HEAD_PARTS, 1)
+    let table = std.bytes.Bytes.zeroed(count * WIM_RESOURCE)
+    for i in 0..count {
+        let (at, len, is_metadata) = place(i)
+        table.put_u64_le(i * WIM_RESOURCE, len | if is_metadata { WIM_IS_METADATA.to_u64() << 56 } else { 0 })
+        table.put_u64_le(i * WIM_RESOURCE + 8, WIM_HEADER + at)
+        table.put_u16_le(i * WIM_RESOURCE + 24, 1)
+    }
+    put_slot(mut head, WIM_HEAD_TABLE, table.len(), WIM_HEADER + bytes)
+    put_slot(mut head, WIM_HEAD_XML, xml_len, WIM_HEADER + bytes + table.len())
+    let runs: Vec<Run> = [Run { at: .Some(0), len: WIM_HEADER }]
+    for i in 0..bytes { runs.push(Run { at: .Some(WIM_HEADER + i * 2 + 1), len: 1 }) }
+    let image = std.bytes.Bytes.from_vec(head.into_vec())
+    image.push_bytes(Vec.filled(bytes * 2 + 2, 0u8))
+    let rest = table.len() + xml_len
+    runs.push(Run { at: .Some(image.len()), len: rest })
+    image.push_bytes(table.view_of())
+    image.push_bytes(Vec.filled(xml_len, 0u8))
+    Shredded { image: image.into_vec(), runs, size: WIM_HEADER + bytes + rest }
+}
+
+/// How many runs all parts together have, or nothing when the WIM is refused.
+priv fn runs_after_split(shredded: Shredded, limits: Limits = Limits {}) -> Option<u64> needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("winstick")?
+    defer std.r#test.TempDir.close(move dir)?
+    let fd = save(dir.path(), shredded.image)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let split = split_wim(fd, shredded.runs, shredded.size, limits, mut wim_allowance()) catch { Unusable { .. } => return .None }
+    let total: u64 = 0
+    for part in split.parts { total += part.content.len() }
+    .Some(total)
+}
+
+test "resources that all point at the same thousands of runs are refused" {
+    provide { std.sys.Host } {
+        assert runs_after_split(shred(30_000, 10, 8, { _ => (0, 30_000, false) }))? == .Some(300_000)
+        assert runs_after_split(shred(30_000, 1_000, 8, { _ => (0, 30_000, false) }))?.is_none()
+    }
+}
+
+test "metadata listed out of order may not send the reader back to the start again and again" {
+    provide { std.sys.Host } {
+        assert runs_after_split(shred(30_000, 100, 8, { i => (if i % 2 == 0 { 29_999 } else { 0 }, 1, true) }))? == .Some(100)
+        assert runs_after_split(shred(30_000, 2_000, 8, { i => (if i % 2 == 0 { 29_999 } else { 0 }, 1, true) }))?.is_none()
+    }
+}
+
+test "a long description is not copied into every one of many parts" {
+    provide { std.sys.Host } {
+        for (xml_len, fits) in [(100_000u64, true), (2_000_000, false)] {
+            let shredded = shred(1_000, 60, xml_len, { _ => (0, 1_000, false) })
+            assert runs_after_split(shredded, Limits { whole: 4_000_000, part: WIM_HEADER + xml_len + 1_100 })?.is_some() == fits
+        }
+    }
+}
+
+test "many files that share one WIM share what dividing it may take" {
+    provide { std.sys.Host } {
+        let shredded = shred(1_000, 20_000, 8, { _ => (0, 1, false) })
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let fd = save(dir.path(), shredded.image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for (copies, fits) in [(3u64, true), (80, false)] {
+            let top = Node { name: "", parent: 0, is_folder: true, size: 0, stamp: LABEL_DATE, runs: [] }
+            let nodes: Vec<Node> = [top.clone()]
+            for i in 0..copies {
+                nodes.push(Node { name: "$i", ..top.clone() })
+                nodes.push(Node { name: "install.wim", parent: nodes.len() - 1, is_folder: false, size: shredded.size, runs: shredded.runs.clone(), ..top.clone() })
+            }
+            assert (try gather(fd, nodes, Limits { whole: 900_000, part: 890_000 })).is_ok() == fits
+        }
+    }
+}
+
+test "files whose place is looked up in a folder area of thousands of pieces are refused" {
+    let pieces = [Run { at: .Some(i * 2), len: 1 } for i in 0..60_000u64]
+    let disc = Disc { size: 200_000, zones: [Zone { start: 0, inner: .Some(pieces) }] }
+    let left = Allowance {}
+    let refused_at: u64 = 0
+    for round in 1..=20u64 {
+        if (try locate(disc, Place { partition: 0, block: 28 }, BLOCK, mut left)).is_ok() { continue }
+        refused_at = round
+        break
+    }
+    assert refused_at == 9
+}
+
+priv fn listed_record(name: str, block: u64, len: u64, is_folder: bool) -> Vec<u8> {
+    let record = std.bytes.Bytes.zeroed(RECORD_HEAD)
+    record.put_u32_le(2, block.to_u32())
+    record.put_u32_le(10, len.to_u32())
+    record.push_bytes(std.bytes.of_str(name))
+    let bytes = record.into_vec()
+    bytes[0] = bytes.len().to_u8()
+    bytes[25] = if is_folder { IS_FOLDER } else { 0 }
+    bytes[32] = name.len().to_u8()
+    bytes
+}
+
+test "tens of thousands of names under one long path are refused" {
+    provide { std.sys.Host } {
+        for (count, fits) in [(60_000u64, true), (70_000, false)] {
+            let leaves: Vec<u8> = []
+            for i in 0..count { leaves.push_bytes(listed_record("$i", 0, 0, false)) }
+            let image = std.bytes.Bytes.zeroed(5 * BLOCK)
+            for i in 0..5u64 { put(mut image, i * BLOCK, listed_record("d".repeat(195), i + 1, if i == 4 { leaves.len() } else { BLOCK }, true)) }
+            image.push_bytes(leaves)
+            let dir = std.r#test.TempDir.with_prefix("winstick")?
+            defer std.r#test.TempDir.close(move dir)?
+            let fd = save(dir.path(), image.view_of())?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert (try walk_rebuilt(fd, image.len(), Run { at: .Some(0), len: BLOCK }, .Plain)).is_ok() == fits
+        }
+    }
+}
+
+test "a WIM with the same resource many times over is checked in one pass" {
+    provide { std.sys.Host } {
+        let files = windisc.windows_files(windisc.wim([windisc.noise(8, 1) for _ in 0..160_000u64], 0))
+        let begun = std.sys.Clock.now()
+        assert build(windisc.iso(files, .Plain), Limits { whole: 2_000_000, part: 1_900_000 }, DRIVE_BYTES)?.is_some()
+        assert std.sys.Clock.now() - begun < 4_000_000_000
+    }
+}
+
+test "however the counts of a WIM multiply, what comes out stays bounded" (seed: u64) {
+    provide { std.sys.Host } {
+        let dice = Dice { state: seed.wrapping_mul(1_000_003) >> 1 }
+        for _ in 0..4u64 {
+            let bytes = 1u64 << dice.below(15)
+            let count = 1u64 << dice.below(13)
+            let shape = dice.below(4)
+            let odds = 1 + dice.below(9)
+            let begun = std.sys.Clock.now()
+            let found = runs_after_split(shred(bytes, count, 8, { i =>
+                match shape {
+                    0 => (0, bytes, i % odds == 0)
+                    1 => (i * 7_919 % bytes, 1, true)
+                    2 => (i % bytes, bytes - i % bytes, false)
+                    _ => (bytes / 2, bytes - bytes / 2, i % odds == 0)
+                }
+            }), Limits { part: 1u64 << (12 + dice.below(12)), ..Limits {} })?
+            assert (found ?? 0) <= MOST_WIM_STEPS && std.sys.Clock.now() - begun < 5_000_000_000
+        }
+    }
+}

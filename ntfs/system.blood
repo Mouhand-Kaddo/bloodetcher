@@ -1,0 +1,125 @@
+namespace ntfs
+
+priv const SECURITY_ID: u32 = 0x100
+priv const SECURITY_COPY_AT: u64 = 0x4_0000
+priv const EVERYONE: [u8; 12] = b"\x01\x01\0\0\0\0\0\x01\0\0\0\0"
+priv const ADMINISTRATORS: [u8; 16] = b"\x01\x02\0\0\0\0\0\x05\x20\0\0\0\x20\x02\0\0"
+priv const ATTRIBUTE_KINDS: [(str, u32, u32, u64, u64); 15] = [
+    ("$$STANDARD_INFORMATION", 0x10, 0x40, 48, 72)
+    ("$$ATTRIBUTE_LIST", 0x20, 0x80, 0, 0xffff_ffff_ffff_ffff)
+    ("$$FILE_NAME", 0x30, 0x42, 68, 578)
+    ("$$OBJECT_ID", 0x40, 0x40, 0, 256)
+    ("$$SECURITY_DESCRIPTOR", 0x50, 0x80, 0, 0xffff_ffff_ffff_ffff)
+    ("$$VOLUME_NAME", 0x60, 0x40, 2, 256)
+    ("$$VOLUME_INFORMATION", 0x70, 0x40, 12, 12)
+    ("$$DATA", 0x80, 0, 0, 0xffff_ffff_ffff_ffff)
+    ("$$INDEX_ROOT", 0x90, 0x40, 0, 0xffff_ffff_ffff_ffff)
+    ("$$INDEX_ALLOCATION", 0xa0, 0x80, 0, 0xffff_ffff_ffff_ffff)
+    ("$$BITMAP", 0xb0, 0x80, 0, 0xffff_ffff_ffff_ffff)
+    ("$$REPARSE_POINT", 0xc0, 0x80, 0, 16_384)
+    ("$$EA_INFORMATION", 0xd0, 0x40, 8, 8)
+    ("$$EA", 0xe0, 0, 0, 65_536)
+    ("$$LOGGED_UTILITY_STREAM", 0x100, 0x80, 0, 65_536)
+]
+
+/// The list of attribute kinds that every NTFS volume carries.
+priv fn attribute_list() -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(160 * 16)
+    for i in 0..ATTRIBUTE_KINDS.len() {
+        let (name, kind, flags, least, most) = ATTRIBUTE_KINDS[i]
+        let at = i * 160
+        let units = units_of(name)
+        for u in 0..units.len() { out.put_u16_le(at + u * 2, units[u]) }
+        out.put_u32_le(at + 128, kind)
+        out.put_u32_le(at + 140, flags)
+        out.put_u64_le(at + 144, least)
+        out.put_u64_le(at + 152, most)
+    }
+    out.into_vec()
+}
+
+/// Lets everyone do everything, as Windows sets up a removable drive.
+priv fn descriptor() -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(20)
+    out.put_u16_le(0, 1)
+    out.put_u16_le(2, 0x8004)
+    out.put_u32_le(4, 48)
+    out.put_u32_le(8, 64)
+    out.put_u32_le(16, 20)
+    out.push_bytes(b"\x02\0\x1c\0\x01\0\0\0\0\x03\x14\0\xff\x01\x1f\0")
+    out.push_bytes(EVERYONE)
+    out.push_bytes(ADMINISTRATORS)
+    out.push_bytes(ADMINISTRATORS)
+    out.into_vec()
+}
+
+priv fn descriptor_header(body: [u8]) -> Vec<u8> {
+    let sum: u32 = 0
+    for i in 0..body.len() / 4 { sum = std.bytes.load_u32_le(body, i * 4).wrapping_add((sum << 3) | (sum >> 29)) }
+    let out = std.bytes.Bytes.zeroed(20)
+    out.put_u32_le(0, sum)
+    out.put_u32_le(4, SECURITY_ID)
+    out.put_u32_le(16, (20 + body.len()).to_u32())
+    out.into_vec()
+}
+
+/// The stream of every permission set, with its copy a quarter megabyte later.
+priv fn descriptor_stream() -> Vec<u8> {
+    let body = descriptor()
+    let one = descriptor_header(body)
+    one.push_bytes(body)
+    let out = std.bytes.Bytes.zeroed(SECURITY_COPY_AT + one.len())
+    put(mut out, 0, one)
+    put(mut out, SECURITY_COPY_AT, one)
+    out.into_vec()
+}
+
+/// An entry of an index that is not a folder: a key and its data.
+priv fn view_entry(key: [u8], data: [u8], len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(len)
+    out.put_u16_le(0, (16 + key.len()).to_u16())
+    out.put_u16_le(2, data.len().to_u16())
+    out.put_u16_le(8, len.to_u16())
+    out.put_u16_le(10, key.len().to_u16())
+    put(mut out, 16, key)
+    put(mut out, 16 + key.len(), data)
+    out.into_vec()
+}
+
+priv fn security_attributes(stream: Run, cluster: u64) -> Vec<Vec<u8>> {
+    let header = descriptor_header(descriptor())
+    let by_hash = view_entry(header[..8], header, 48)
+    put_marks(mut by_hash)
+    let by_id = view_entry(header[4..8], header, 40)
+    [
+        nonresident(0x80, "$$SDS", outside(stream, SECURITY_COPY_AT + 20 + descriptor().len()), cluster)
+        resident(0x90, "$$SDH", index_root([by_hash, last_entry(.None)], false, cluster, 0, 0x12))
+        resident(0x90, "$$SII", index_root([by_id, last_entry(.None)], false, cluster, 0, 0x10))
+    ]
+}
+
+/// Windows fills the four spare bytes of these entries with the letters II.
+priv fn put_marks(mut entry: Vec<u8>) {
+    entry[44] = 0x49
+    entry[46] = 0x49
+}
+
+/// The capital of every UTF-16 unit, from the table that exFAT publishes in a shorter form.
+priv fn capitals() -> Vec<u16> {
+    let packed = upcase_table()
+    let table: Vec<u16> = Vec.with_capacity(65_536)
+    let i: u64 = 0
+    while i < packed.len() / 2 {
+        let unit = std.bytes.load_u16_le(packed, i * 2)
+        if unit == 0xffff && i + 1 < packed.len() / 2 && table.len() < 0xffff {
+            let same = std.bytes.load_u16_le(packed, i * 2 + 2).to_u64()
+            for _ in 0..same { table.push(table.len().to_u16()) }
+            i += 2
+        } else {
+            table.push(unit)
+            i += 1
+        }
+    }
+    while table.len() < 65_536 { table.push(table.len().to_u16()) }
+    table
+}

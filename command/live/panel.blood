@@ -1,0 +1,200 @@
+/// What the choosing screens share: the steps, the frame around them and the loop that runs them.
+namespace command
+
+priv const TICK_WAIT_NS: u64 = 100_000_000
+priv const RENEW_NS: u64 = 1_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum Step { Image, Drives, File, Review, Work }
+
+/// The way to a side screen and back is `Options` and `Checksum`; the rest go along the steps.
+/// `Swapped` goes back to the drives, because a chosen one is no longer the same.
+@derive(Copy, Eq, Show)
+priv enum Move { Next, Back, Leave, Options, Checksum, Swapped }
+
+/// The steps in the order a person takes them. A new one needs a name below and a panel in `walk_through`.
+priv fn steps_of(task: etch.Task) -> Vec<Step> {
+    match task {
+        .Write => [.Image, .Drives, .Review, .Work]
+        .Format => [.Drives, .Review, .Work]
+        .Save => [.Drives, .File, .Review, .Work]
+    }
+}
+
+/// One screen that a person answers.
+priv trait Panel {
+    fn lines(panel: Self, columns: u64, rows: u64, look: Look) -> Vec<Line>
+    fn press(mut panel: Self, press: Press) -> Option<Move>
+}
+
+priv fn step_name(step: Step, task: etch.Task) -> str {
+    match step {
+        .Image => "Image"
+        .Drives => if task is .Save { "Drive" } else { "Drives" }
+        .File => "File"
+        .Review => "Review"
+        .Work => match task {
+            .Write => "Write"
+            .Format => "Format"
+            .Save => "Save"
+        }
+    }
+}
+
+/// Shows `panel` until it answers. `after` runs after every press, and with `true` about once a second.
+priv fn run_panel<P: Panel>(mut screen: Screen, watcher: std.sys.SignalWatcher, mut panel: P, after: |mut P, bool| -> ()) -> Move
+    needs { std.sys.Stdio, std.sys.Clock, std.sys.Signals, Terminal } fails { Failure }
+{
+    let renewed_ns = std.sys.Clock.now()
+    after(mut panel, false)
+    while true {
+        screen.measure()
+        screen.show(panel.lines(screen.columns, screen.rows, screen.look))
+        if is_asked_to_stop(watcher) { fail walked_away() }
+        let wants_renewal = has_waited(.Some(renewed_ns), std.sys.Clock.now(), RENEW_NS)
+        for press in screen.presses(TICK_WAIT_NS) {
+            screen.heed(press)
+            if press is .Refresh { wants_renewal = true }
+            if press is .Interrupt { fail walked_away() }
+            if panel.press(press) is .Some(answer) {
+                screen.unread.forget()
+                return answer
+            }
+            if !(press is .Idle) { after(mut panel, false) }
+        }
+        if screen.is_deaf { fail walked_away() }
+        if wants_renewal {
+            after(mut panel, true)
+            renewed_ns = std.sys.Clock.now()
+        }
+    }
+    fail walked_away()
+}
+
+priv fn walked_away() -> Failure { failure(EXIT_CANCELLED, "cancelled", "Stopped. Nothing was changed.") }
+
+/// The rows above every panel: the title with the steps, what this step is, and one line of help when there is more to say.
+priv fn panel_head(task: etch.Task, step: Step, title: str, help: str, columns: u64, rows: u64) -> Vec<Line> {
+    let lines: Vec<Line> = []
+    if rows >= 22 { lines.push(Line {}) }
+    if rows >= 14 {
+        lines.push(steps_line(task, step, columns))
+        lines.push(Line {})
+    }
+    let heading = indented(columns)
+    heading.add_foreign(title, columns - 2 * margin_for(columns), STRONG)
+    lines.push(heading)
+    if rows >= 10 && !help.is_empty() {
+        for text in wrap(help, columns - 2 * margin_for(columns)) {
+            let line = indented(columns)
+            line.add(text, QUIET)
+            lines.push(line)
+        }
+    }
+    if rows >= 12 { lines.push(Line {}) }
+    lines
+}
+
+priv fn steps_line(task: etch.Task, now: Step, columns: u64) -> Line {
+    let line = title_line(columns, "")
+    let rail = Line {}
+    let has_passed = true
+    for step in steps_of(task) {
+        if rail.width > 0 { rail.add(" ─ ", FAINT) }
+        if step == now {
+            has_passed = false
+            rail.add("● ${step_name(step, task)}", ACCENT)
+        } else {
+            rail.add(step_name(step, task), if has_passed { TEXT } else { QUIET })
+        }
+    }
+    let end = columns - margin_for(columns)
+    if line.width + 3 + rail.width <= end {
+        line.to(end - rail.width)
+        line.append(rail)
+    } else {
+        let steps = steps_of(task)
+        line.add_ending_at(end, "step ${(steps.find_index({ step => step == now }) ?? 0) + 1} of ${steps.len()}", QUIET)
+    }
+    line
+}
+
+/// Fills up with empty rows and puts `foot` at the very bottom.
+priv fn panel_page(move lines: Vec<Line>, foot: [Line], rows: u64) -> Vec<Line> {
+    if foot.len() >= rows { return [foot[i].clone() for i in 0..rows] }
+    let page = move lines
+    let room = rows - foot.len()
+    page.truncate(room)
+    while page.len() < room { page.push(Line {}) }
+    for line in foot { page.push(line.clone()) }
+    page
+}
+
+/// A box to type in, with the cursor drawn at its end so that long text stays visible.
+priv fn field_lines(typed: str, hint: str, columns: u64, is_boxed: bool) -> Vec<Line> {
+    let start = margin_for(columns)
+    let inner = columns - 2 * start
+    let row = indented(columns)
+    if is_boxed { row.add("│ ", FAINT) }
+    row.add("› ", ACCENT)
+    let room = start + inner - row.width - (if is_boxed { 3u64 } else { 1 })
+    if typed.is_empty() {
+        row.add("█", QUIET)
+        row.add(clip(" $hint", room - 1), QUIET)
+    } else {
+        row.add_foreign(tail_of(tame(typed), room), room, STRONG)
+        row.add("█", QUIET)
+    }
+    if !is_boxed { return [row] }
+    row.add_ending_at(start + inner, "│", FAINT)
+    let edge = std.text.repeat("─", inner - 2)
+    let top = indented(columns)
+    top.add("╭$edge╮", FAINT)
+    let bottom = indented(columns)
+    bottom.add("╰$edge╯", FAINT)
+    [top, row, bottom]
+}
+
+/// The last `limit` columns of `text`.
+priv fn tail_of(text: str, limit: u64) -> str {
+    let extra = cells(text).saturating_sub(limit)
+    let tail = ""
+    let passed: u64 = 0
+    for c in text.chars() {
+        if passed >= extra { tail.push_char(c) }
+        passed += std.text.char_width(c)
+    }
+    tail
+}
+
+/// The first row to show so that `at` stays in view.
+priv fn first_shown(at: u64, count: u64, fits: u64) -> u64 {
+    if count <= fits { return 0 }
+    std.num.min(at.saturating_sub(fits / 2), count - fits)
+}
+
+/// Applies a press to a line of text, and answers whether it changed.
+priv fn edit_text(mut text: str, press: Press) -> bool {
+    match press {
+        .Char { c } => if std.text.Char.check(c) is .Some(letter) { text.push_char(letter) }
+        .Paste { text: pasted } => text.push(pasted.replace("\r", "").replace("\n", ""))
+        .Backspace => {
+            if text.is_empty() { return false }
+            text = text[0..text.floor_char_boundary(text.len() - 1)].clone()
+        }
+        .ClearLine => text = ""
+        .ClearWord => {
+            let trimmed: str = text.trim_end()
+            let end = last_break(trimmed)
+            text = trimmed[0..end].clone()
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn last_break(text: str) -> u64 {
+    let space = text.rfind(" ") ?? 0
+    let slash = last_slash(text) ?? 0
+    std.num.max(space, slash)
+}

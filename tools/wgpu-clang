@@ -1,0 +1,12 @@
+#!/bin/sh
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+prefix="$here/.."
+[ -d "$prefix/include/webgpu" ] || prefix="$here/../.toolchain/wgpu"
+prefix=$(CDPATH='' cd -- "$prefix" && pwd)
+case "$(clang -dumpversion)" in
+  23.1.[0-7]) set -- -fno-vectorize "$@" ;;
+esac
+case "$0" in
+  */wgpu-test-clang) set -- -Wl,-rpath,"$prefix/lib" "$@" ;;
+esac
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"\$ORIGIN/../lib/bloodetcher" "$@"

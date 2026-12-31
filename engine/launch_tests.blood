@@ -1,0 +1,29 @@
+namespace engine
+
+priv const MOUNT: str = "/tmp/.mount_BloodE1x2y3"
+priv const PROGRAM: str = "/tmp/.mount_BloodE1x2y3/usr/bin/bloodetcher"
+priv const FILE: str = "/home/ada/My Apps/BloodEtcher.AppImage"
+
+priv fn root_path(own_path: str, mount: str, file: str) -> str fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("APPDIR", mount.clone()), ("APPIMAGE", file.clone())])?) } { path_for_root(own_path) }
+}
+
+test "root starts the AppImage file, because it cannot read the user's mount" {
+    assert root_path(PROGRAM, MOUNT, FILE)? == FILE
+}
+
+test "an installed program that another AppImage started stays itself" {
+    assert root_path("/usr/bin/bloodetcher", "/tmp/.mount_FilesA1", "/opt/Files.AppImage")? == "/usr/bin/bloodetcher"
+    assert root_path("/tmp/.mount_BloodE1x2y34/usr/bin/bloodetcher", MOUNT, FILE)? == "/tmp/.mount_BloodE1x2y34/usr/bin/bloodetcher"
+}
+
+test "an unpacked AppImage starts its unpacked program" {
+    let unpacked = "/tmp/appimage_extracted_12ab/usr/bin/bloodetcher"
+    assert root_path(unpacked, "/tmp/appimage_extracted_12ab", FILE)? == unpacked
+}
+
+test "a program without AppImage variables stays itself" {
+    assert root_path(PROGRAM, "", "")? == PROGRAM
+    assert root_path(PROGRAM, MOUNT, "")? == PROGRAM
+    assert root_path(PROGRAM, MOUNT, "BloodEtcher.AppImage")? == PROGRAM
+}

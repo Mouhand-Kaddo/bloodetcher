@@ -1,0 +1,280 @@
+/// Unpacks bzip2 files without the bzip2 tool, for systems that have none.
+namespace source
+
+priv const BZIP2_BLOCK_UNIT: u64 = 100_000
+priv const BZIP2_MAX_PACKED: u64 = 2_621_440
+priv const BZIP2_BLOCK_MARK: u64 = 0x3141_5926_5359
+priv const BZIP2_END_MARK: u64 = 0x1772_4538_5090
+priv const BZIP2_GROUP: u64 = 50
+priv const BZIP2_MAX_CODE: u64 = 20
+
+/// Reads bits from the top of each byte down. Past the end it reads zeros and `is_short` turns true.
+@derive(Copy)
+priv struct BitReader { at: u64, is_short: bool }
+
+@inline
+@overflow(wrap)
+priv fn BitReader.peek(reader: BitReader, bytes: [u8], count: u64) -> u64 {
+    let first = reader.at >> 3
+    let word: u64 = 0
+    if first + 8 <= bytes.len() {
+        word = std.bytes.load_u64_be(bytes, first)
+    } else {
+        for i in 0..8 { word = (word << 8) | (if first + i < bytes.len() { bytes[first + i].to_u64() } else { 0 }) }
+    }
+    (word << (reader.at & 7)) >> (64 - count)
+}
+
+@inline
+@overflow(wrap)
+priv fn BitReader.take(mut reader: BitReader, bytes: [u8], count: u64) -> u64 {
+    let value = reader.peek(bytes, count)
+    reader.at += count
+    if reader.at > bytes.len() * 8 { reader.is_short = true }
+    value
+}
+
+/// One Huffman code: how many symbols each length has, and the symbols in order.
+priv struct Bzip2Code { limits: [u64; 22], offsets: [u64; 22], symbols: Vec<u16>, shortest: u64 }
+
+/// What is kept between blocks.
+priv struct Bzip2 { crcs: [u32; 256], links: Vec<u32>, unpacked: std.bytes.Bytes }
+
+priv fn Bzip2.new() -> Bzip2 {
+    let crcs: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let value = i.to_u32() << 24
+        for _ in 0..8 { value = if (value >> 31) == 1 { ((value & 0x7fff_ffff) << 1) ^ 0x04c1_1db7 } else { value << 1 } }
+        crcs[i] = value
+    }
+    Bzip2 { crcs, links: [], unpacked: std.bytes.Bytes.with_capacity(UNPACKED_CHUNK + 256) }
+}
+
+fn stream_bzip2(fd: std.os.Fd, size: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unreadable } {
+    let _ = hint_sequential(fd)
+    let name = delivery.name.clone()
+    let file = PackedFile.new(size)
+    let bzip2 = Bzip2.new()
+    while true {
+        file.need(fd, 4, name)?
+        let level = file.ready()[3].to_u64().saturating_sub(48)
+        if !has(file.ready(), 0, b"BZh") || level < 1 || level > 9 { fail damaged(name) }
+        file.pass(4)
+        if bzip2.links.len() < level * BZIP2_BLOCK_UNIT { bzip2.links = Vec.filled<u32>(level * BZIP2_BLOCK_UNIT, 0) }
+        if !bzip2.stream_file(mut file, fd, level * BZIP2_BLOCK_UNIT, mut delivery, sink)? { return }
+        file.prepare(fd, 4, name)?
+        if file.is_over() { return }
+    }
+}
+
+/// Unpacks one of the files that may follow each other. Answers false once the sink wants no more.
+priv fn Bzip2.stream_file(mut bzip2: Bzip2, mut file: PackedFile, fd: std.os.Fd, capacity: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) -> bool
+    needs { std.sys.Fs } fails { Unreadable }
+{
+    let reader = BitReader { at: 0, is_short: false }
+    let total: u32 = 0
+    while true {
+        file.pass(reader.at / 8)
+        reader.at %= 8
+        file.prepare(fd, BZIP2_MAX_PACKED, delivery.name)?
+        let mark = reader.take(file.ready(), 48)
+        let expected = reader.take(file.ready(), 32).to_u32()
+        if reader.is_short { fail damaged(delivery.name) }
+        if mark == BZIP2_END_MARK {
+            if expected != total { fail damaged(delivery.name) }
+            file.pass((reader.at + 7) / 8)
+            return true
+        }
+        if mark != BZIP2_BLOCK_MARK { fail damaged(delivery.name) }
+        let .Some((start, len)) = bzip2.read_block(file.ready(), mut reader, capacity) else { fail damaged(delivery.name) }
+        let .Some(crc) = bzip2.hand_over(start, len, mut delivery, sink)? else { return false }
+        if crc != expected { fail damaged(delivery.name) }
+        total = ((total & 0x7fff_ffff) << 1 | total >> 31) ^ crc
+    }
+    false
+}
+
+/// Reads one block into `links`, ready to be walked. Returns where to start and how many bytes there are.
+@overflow(wrap)
+priv fn Bzip2.read_block(mut bzip2: Bzip2, packed: [u8], mut reader: BitReader, capacity: u64) -> Option<(u64, u64)> {
+    let is_scrambled = reader.take(packed, 1) == 1
+    let origin = reader.take(packed, 24)
+    let alphabet = read_alphabet(packed, mut reader)
+    if is_scrambled || alphabet.is_empty() { return .None }
+    let symbols = alphabet.len() + 2
+    let selectors = read_selectors(packed, mut reader)?
+    let codes: Vec<Bzip2Code> = []
+    for _ in 0..selectors.codes { codes.push(read_code(packed, mut reader, symbols)?) }
+    let counts: [u64; 256] = [0; 256]
+    let at: u64 = 0
+    let run: u64 = 0
+    let run_step: u64 = 1
+    let read: u64 = 0
+    let code: u64 = 0
+    let last = symbols - 1
+    while true {
+        if read % BZIP2_GROUP == 0 {
+            if read / BZIP2_GROUP >= selectors.order.len() || reader.is_short { return .None }
+            code = selectors.order[read / BZIP2_GROUP].to_u64()
+        }
+        read += 1
+        let symbol = codes[code].symbol(packed, mut reader)?
+        if symbol < 2 {
+            if run_step > capacity { return .None }
+            run += run_step << symbol
+            run_step = run_step << 1
+            continue
+        }
+        if run > 0 {
+            if run > capacity - at { return .None }
+            let byte = alphabet[0]
+            counts[byte.to_u64()] += run
+            for i in at..at + run { bzip2.links[i] = byte.to_u32() }
+            at += run
+            run = 0
+            run_step = 1
+        }
+        if symbol == last { break }
+        if at >= capacity { return .None }
+        let place = symbol - 1
+        let byte = alphabet[place]
+        while place > 0 {
+            alphabet[place] = alphabet[place - 1]
+            place -= 1
+        }
+        alphabet[0] = byte
+        counts[byte.to_u64()] += 1
+        bzip2.links[at] = byte.to_u32()
+        at += 1
+    }
+    if reader.is_short || origin >= at { return .None }
+    let sum: u64 = 0
+    for byte in 0..256 {
+        let own = counts[byte]
+        counts[byte] = sum
+        sum += own
+    }
+    for i in 0..at {
+        let byte = (bzip2.links[i] & 255).to_u64()
+        let slot = counts[byte]
+        bzip2.links[slot] = bzip2.links[slot] | (i.to_u32() << 8)
+        counts[byte] = slot + 1
+    }
+    .Some(((bzip2.links[origin] >> 8).to_u64(), at))
+}
+
+/// Walks the block that `read_block` left behind and undoes its runs. Returns its checksum, or `.None` once the sink wants no more.
+@overflow(wrap)
+priv fn Bzip2.hand_over(mut bzip2: Bzip2, start: u64, len: u64, mut delivery: Delivery, sink: |[u8]| -> bool from {}) -> Option<u32> fails { Unreadable } {
+    let crc: u32 = 0xffff_ffff
+    let slot = start
+    let alike: u64 = 0
+    let before: u8 = 0
+    bzip2.unpacked.clear()
+    for _ in 0..len {
+        let link = bzip2.links[slot]
+        let byte = (link & 255).to_u8()
+        slot = (link >> 8).to_u64()
+        let copies: u64 = 1
+        if alike == 4 {
+            copies = byte.to_u64()
+            byte = before
+            alike = 0
+        } else {
+            alike = if byte == before && alike > 0 { alike + 1 } else { 1 }
+            before = byte
+        }
+        for _ in 0..copies {
+            bzip2.unpacked.push_byte(byte)
+            crc = (crc << 8) ^ bzip2.crcs[((crc >> 24) ^ byte.to_u32()).to_u64()]
+        }
+        if bzip2.unpacked.len() >= UNPACKED_CHUNK {
+            if !delivery.hand_over(bzip2.unpacked.view_of(), sink)? { return .None }
+            bzip2.unpacked.clear()
+        }
+    }
+    if !delivery.hand_over(bzip2.unpacked.view_of(), sink)? { return .None }
+    .Some(crc ^ 0xffff_ffff)
+}
+
+/// The bytes that occur in the block, in order.
+priv fn read_alphabet(packed: [u8], mut reader: BitReader) -> Vec<u8> {
+    let rows = reader.take(packed, 16)
+    let found: Vec<u8> = []
+    for row in 0..16 {
+        if (rows >> (15 - row)) & 1 == 0 { continue }
+        let marks = reader.take(packed, 16)
+        for column in 0..16 {
+            if (marks >> (15 - column)) & 1 == 1 { found.push((row * 16 + column).to_u8()) }
+        }
+    }
+    found
+}
+
+priv struct Bzip2Selectors { codes: u64, order: Vec<u8> }
+
+/// Which code each group of symbols uses.
+priv fn read_selectors(packed: [u8], mut reader: BitReader) -> Option<Bzip2Selectors> {
+    let codes = reader.take(packed, 3)
+    let count = reader.take(packed, 15)
+    if codes < 2 || codes > 6 || count == 0 { return .None }
+    let recent: Vec<u8> = [0, 1, 2, 3, 4, 5]
+    let order: Vec<u8> = Vec.with_capacity<u8>(count)
+    for _ in 0..count {
+        let place: u64 = 0
+        while reader.take(packed, 1) == 1 {
+            place += 1
+            if place >= codes { return .None }
+        }
+        let chosen = recent[place]
+        while place > 0 {
+            recent[place] = recent[place - 1]
+            place -= 1
+        }
+        recent[0] = chosen
+        order.push(chosen)
+    }
+    .Some(Bzip2Selectors { codes, order })
+}
+
+priv fn read_code(packed: [u8], mut reader: BitReader, symbols: u64) -> Option<Bzip2Code> {
+    let lengths: Vec<u64> = []
+    let length = reader.take(packed, 5)
+    for _ in 0..symbols {
+        while true {
+            if length < 1 || length > BZIP2_MAX_CODE || reader.is_short { return .None }
+            if reader.take(packed, 1) == 0 { break }
+            if reader.take(packed, 1) == 0 { length += 1 } else { length -= 1 }
+        }
+        lengths.push(length)
+    }
+    let code = Bzip2Code { limits: [0; 22], offsets: [0; 22], symbols: [], shortest: BZIP2_MAX_CODE }
+    let next: u64 = 0
+    for bits in 1..=BZIP2_MAX_CODE {
+        next *= 2
+        code.offsets[bits] = next
+        let first = code.symbols.len()
+        for i in 0..symbols { if lengths[i] == bits { code.symbols.push(i.to_u16()) } }
+        let own = code.symbols.len() - first
+        if own > 0 { code.shortest = std.num.min(code.shortest, bits) }
+        next += own
+        if next > 1 << bits { return .None }
+        code.limits[bits] = next << (BZIP2_MAX_CODE - bits)
+        code.offsets[bits] = first + (1 << BZIP2_MAX_CODE) - code.offsets[bits]
+    }
+    .Some(code)
+}
+
+@inline
+@overflow(wrap)
+priv fn Bzip2Code.symbol(code: Bzip2Code, packed: [u8], mut reader: BitReader) -> Option<u64> {
+    let bits = reader.peek(packed, BZIP2_MAX_CODE)
+    for length in code.shortest..=BZIP2_MAX_CODE {
+        if bits < code.limits[length] {
+            reader.at += length
+            if reader.at > packed.len() * 8 { reader.is_short = true }
+            return .Some(code.symbols[(bits >> (BZIP2_MAX_CODE - length)) + code.offsets[length] - (1 << BZIP2_MAX_CODE)].to_u64())
+        }
+    }
+    .None
+}

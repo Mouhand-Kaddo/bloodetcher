@@ -1,0 +1,172 @@
+namespace engine
+
+priv const CALLER_NAME: str = "BLOODETCHER_CALLER"
+priv const IN_USE: str = "Another program is using this drive. Close any files and windows using it and try again."
+
+priv const IMAGE_IN_USE: str = "Another program is changing this image. Wait until it is done, then try again."
+priv const NEEDS_RIGHTS: str = "Using a whole drive needs administrator rights. Try again and let Windows ask for them."
+
+/// The hidden options with which this program answers for the tools that Linux has.
+pub const PROBE_OPTION: str = "--probe-file"
+pub const DIGEST_OPTION: str = "--digest"
+pub const FORMAT_OPTION: str = "--format-disk"
+pub const NEW_FILE_OPTION: str = "--new-file"
+priv const FORMAT_NS: u64 = 900 * NS_PER_SECOND
+priv const UNDO_NS: u64 = 60 * NS_PER_SECOND
+priv const NOT_FORMATTED: str = "Windows could not finish the file system. Close any windows showing this drive and format it again, or pick exFAT."
+
+/// Everything the program needs to know to have Windows format one disk.
+@derive(std.Json)
+priv struct FormatOrder { target: etch.Target, is_ntfs: bool, cluster: u64, label: str, autorun: Vec<u8>, is_undo: bool = false }
+
+/// Opens the disk past every cache, checks that it is the confirmed one, and locks its volumes until it is closed.
+priv fn open_windows_disk(drive: etch.Drive, task: etch.Task) -> Result<Handle, str> needs { std.sys.Fs, win.Win32 } {
+    let (fd, disk) = win.open_disk(drive.path, task is .Save) catch { std.sys.IoError { kind, .. } => return .Err(if win.is_elevated() { open_problem(kind) } else { NEEDS_RIGHTS }) }
+    let expected = etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
+    let found = [drives.to_windows_drive(disk)]
+    let checked = if task is .Save { try drives.confirm_reading(expected, found, "") } else { try drives.confirm(expected, found) }
+    if checked is .Err(refusal) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(refusal.message)
+    }
+    if (try win.hold_volumes(fd)) is .Err(std.sys.IoError { kind, .. }) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err(if kind is .TimedOut { drives.TOO_SLOW } else { IN_USE })
+    }
+    .Ok(Handle { fd: move fd, is_direct: true, sector: .Some(disk.sector.to_u64()) })
+}
+
+/// Pins the image so that its path keeps meaning the very file that was checked.
+/// An image that the window or terminal unpacked goes away with that program, so it can only be held loosely.
+priv fn pin_image(fd: std.os.Fd) -> Result<Option<Grip>, str> needs { win.Win32 } {
+    match try win.pin(fd, false) {
+        .Ok(pinned) => return .Ok(.Some(Grip { fd: move pinned, is_loose: false }))
+        .Err(_) => {}
+    }
+    match try win.pin(fd, true) {
+        .Ok(pinned) => .Ok(.Some(Grip { fd: move pinned, is_loose: true }))
+        .Err(_) => .Err(IMAGE_IN_USE)
+    }
+}
+
+/// Answers `files_opened_by` for one file: opens `path` with the rights of `process` alone and names the file it got.
+pub fn probe_file(process: str, path: str) -> Option<str> needs { std.sys.Fs, win.Win32 } {
+    let number = std.num.parse_u64(process) ?? 0
+    if number == 0 || number > std.u32.MAX.to_u64() || !win.act_as(number.to_u32()) { return .None }
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlock) else { return .None }
+    let sample = std.bytes.Bytes.new()
+    let is_read = (try std.sys.Fs.read_at(fd, 0, 1, mut sample)).is_ok()
+    let id = identity(fd)
+    std.sys.Fs.close_quiet(move fd)
+    if !is_read { return .None }
+    let .Some(found) = id else { return .None }
+    .Some("${found.dev} ${found.low} ${found.high}")
+}
+
+/// Whether `process` gets the very file `stat` describes when it opens `path`.
+priv fn is_open_to(process: str, path: str, stat: std.sys.Stat) -> bool needs { std.sys.Process } {
+    let opened = files_probed_for(process, path) catch { Refused { .. } => return false }
+    stat.file_id() is .Some(id) && opened.contains(id)
+}
+
+priv fn files_probed_for(process: str, path: str) -> Vec<std.sys.FileId> needs { std.sys.Process } fails { Refused } {
+    let own_path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail Refused { message: NOT_YOURS } }
+    let ask = std.sys.command(own_path)
+    ask.args = [PROBE_OPTION.clone(), process.clone(), path.clone()]
+    ask.timeout_ns = PROBE_NS
+    let answer = std.sys.Process.run(ask) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => fail Refused { message: NOT_YOURS } }
+    let words = answer.stdout.trim().split(" ")
+    if words.len() != 3 { fail Refused { message: NOT_YOURS } }
+    let numbers = [std.num.parse_u64(word) catch { std.Malformed { .. } | std.Overflow { .. } => fail Refused { message: NOT_YOURS } } for word in words]
+    [std.sys.FileId { dev: numbers[0], low: numbers[1], high: numbers[2] }]
+}
+
+/// Has a second copy of this program do the formatting, so that Windows taking forever cannot hold up the writer.
+priv fn have_windows_format(drive: etch.Drive, shape: blank.Shape) needs { std.sys.Process, std.sys.Fs } fails { Setback } {
+    let order = FormatOrder {
+        target: etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
+        is_ntfs: shape.file_system is .Ntfs, cluster: if shape.file_system is .Ntfs { shape.cluster } else { 0 }, label: shape.label.clone()
+        autorun: if shape.is_branded { shape.autorun() } else { [] }
+    }
+    if is_carried_out(order, FORMAT_NS) { return }
+    if !is_still_listed(order.target) { fail Setback.Swapped }
+    let failure = Setback.Broken { message: NOT_FORMATTED }
+    fail if is_carried_out(FormatOrder { is_undo: true, ..order }, UNDO_NS) { failure } else { left_unsafe(failure) }
+}
+
+/// Whether the disk is still plugged in with the same card, or cannot be looked up.
+priv fn is_still_listed(target: etch.Target) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let listed = drives.list() catch { drives.Unavailable { .. } => return true }
+    (try drives.confirm_reading(target, listed, "")).is_ok()
+}
+
+priv fn is_carried_out(order: FormatOrder, longest_ns: u64) -> bool needs { std.sys.Process } {
+    let own_path = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return false }
+    let ask = std.sys.command(own_path)
+    ask.args = [FORMAT_OPTION.clone(), std.json.encode(order)]
+    ask.timeout_ns = longest_ns
+    let output: Option<std.sys.Output> = try std.sys.Process.run(ask)
+    output.is_some()
+}
+
+/// Blanks a disk that Windows did not finish formatting.
+priv fn blank_disk(drive: etch.Drive) -> bool needs { std.sys.Fs, win.Win32 } {
+    match open_windows_disk(drive, .Format) {
+        .Ok(handle) => {
+            let Handle { fd, .. } = move handle
+            let is_blank = provide { WindowsMedia } { blank_ends(fd, drive.sequence, drive.size) }
+            std.sys.Fs.close_quiet(move fd)
+            is_blank
+        }
+        .Err(_) => false
+    }
+}
+
+/// Carries out a `FormatOrder`, unless another disk has taken the place of the one it names.
+pub fn format_disk(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
+    provide { win.Disks } { carry_out(order_text) }
+}
+
+/// Whether the disk open as `fd` says for certain that it is the one counted as `sequence`.
+priv fn still_holds(fd: std.os.Fd, sequence: u64) -> bool needs { win.Win32 } { win.disk_sequence(fd) == .Some(sequence) }
+
+/// The disk stays open from before it is confirmed until the end. Once it is gone the descriptor fails, also when another disk has its number by then.
+priv fn carry_out(order_text: str) -> bool needs { std.sys.Fs, win.Win32 } {
+    try {
+        let order = std.json.decode<FormatOrder>(order_text)?
+        let (fd, disk) = win.open_disk(order.target.path, false)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let drive = drives.confirm(order.target, [drives.to_windows_drive(disk)])?
+        let sequence = order.target.sequence
+        if order.is_undo { return still_holds(fd, sequence) && blank_disk(drive) }
+        let folder = win.format_volume(fd, sequence, order.is_ntfs, order.cluster, order.label)?
+        if !order.autorun.is_empty() {
+            if !still_holds(fd, sequence) { return false }
+            std.sys.Fs.write("${folder}autorun.inf", order.autorun)?
+            if !still_holds(fd, sequence) { return false }
+            std.sys.Fs.write("${folder}DRIVE.ICO", blank.icon_file())?
+        }
+        win.flush_volume(fd, sequence) && still_holds(fd, sequence)
+    } catch { std.json.Bad { .. } | std.sys.IoError { .. } | drives.Unavailable { .. } => false }
+}
+
+/// Handles the new file of `NewFile` with the rights of `process` alone, or with its own for "0".
+pub fn tend_new_file(words: [str]) -> Option<str> needs { win.Win32 } {
+    if words.len() < 3 { return .None }
+    let number = std.num.parse_u64(words[1]) ?? std.u64.MAX
+    if number > std.u32.MAX.to_u64() || (number != 0 && !win.act_as(number.to_u32())) { return .None }
+    let is_done = match words[0] {
+        "make" => return win.new_file(words[2])
+        "room" => return win.free_space(words[2]).map { move found => "${found.0} ${if found.1 { FAT_KIND } else { "0" }}" }
+        "keep" => words.len() == 4 && win.keep_file(words[2], words[3])
+        "remove" => win.remove_file(words[2])
+        _ => false
+    }
+    if is_done { .Some("done") } else { .None }
+}
+
+/// The words that ask this program to handle a new file for `owner`.
+priv fn new_file_words(owner: Option<Account>, verb: str, path: str) -> Vec<str> needs { std.sys.Process } {
+    let who: str = if owner is .Some(account) { account.user.clone() } else { "0" }
+    [std.sys.Process.self_path() ?? "", NEW_FILE_OPTION.clone(), verb.clone(), who, path.clone()]
+}

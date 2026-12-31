@@ -1,0 +1,148 @@
+namespace engine
+
+priv const PACKERS: u64 = 8
+priv const FOREIGN_ENDINGS: [str; 11] = [".vhdx", ".vmdk", ".qcow2", ".vdi", ".zip", ".bz2", ".7z", ".rar", ".dmg", ".tar", ".lz4"]
+
+/// How a saved drive is kept in its file.
+@derive(Copy, Eq, Show)
+pub enum Wrapping { Raw, Vhd, Gzip, Zstd, Xz }
+
+/// The wrapping that the name of a new file asks for.
+pub fn wrapping_for(name: str) -> Wrapping fails { Refused } {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".gz") { return .Gzip }
+    if lower.ends_with(".zst") { return .Zstd }
+    if lower.ends_with(".xz") { return .Xz }
+    if lower.ends_with(".vhd") { return .Vhd }
+    for ending in FOREIGN_ENDINGS {
+        if lower.ends_with(ending) { fail Refused { message: "Drives cannot be saved as $ending files. End the name in .img, .img.zst, .img.gz, .img.xz or .vhd." } }
+    }
+    .Raw
+}
+
+/// Whether the file is exactly as long as the drive, apart from an ending.
+pub fn Wrapping.is_packed(wrapping: Wrapping) -> bool { wrapping is .Gzip | .Zstd | .Xz }
+
+/// One piece of the drive on its way in or out of the file.
+pub enum Piecework { Pack(Vec<u8>), Check { packed: Vec<u8>, len: u64 } }
+
+/// What came of a piece: the bytes for the file, and the digest of the bytes of the drive. No digest when it is damaged.
+pub struct Packed { bytes: Vec<u8>, digest: Option<u64> }
+
+priv linear struct PackerPost { wrapping: Wrapping, inbox: std.sync.Channel<Piecework>, outbox: std.sync.Sink<Packed> }
+
+/// Threads that pack or check pieces side by side, and hand them back in the order they came.
+pub linear struct Packers {
+    inboxes: Vec<std.sync.Sink<Piecework>>
+    outboxes: Vec<std.sync.Channel<Packed>>
+    threads: Vec<std.sys.Thread<()>>
+    given: u64
+    taken: u64
+}
+
+/// Fails when this computer has no thread to spare.
+pub fn Packers.start(wrapping: Wrapping) -> Packers needs { std.sys.Threads, std.os.Libc } fails { Setback } {
+    let crew = Packers { inboxes: Vec.new_linear(), outboxes: Vec.new_linear(), threads: Vec.new_linear(), given: 0, taken: 0 }
+    let wanted = if wrapping.is_packed() { std.num.clamp(std.os.cpu_count(), 1, PACKERS) } else { 2 }
+    for _ in 0..wanted {
+        let inbox: std.sync.Channel<Piecework> = std.sync.Channel.new(0)
+        let outbox: std.sync.Channel<Packed> = std.sync.Channel.new(0)
+        let into = inbox.sink()
+        match std.sys.Thread.spawn(PackerPost { wrapping, inbox: move inbox, outbox: outbox.sink() }, { move own => man_post(move own) }) {
+            .Ok(thread) => {
+                crew.threads.push_linear(move thread)
+                crew.inboxes.push_linear(move into)
+                crew.outboxes.push_linear(move outbox)
+            }
+            .Err(refusal) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refusal
+                arg.leave()
+                std.sync.Sink.release(move into)
+                std.sync.Channel.release(move outbox)
+                break
+            }
+        }
+    }
+    if crew.threads.is_empty_linear() {
+        crew.dismiss()
+        fail Setback.Broken { message: NO_THREAD }
+    }
+    crew
+}
+
+/// Whether as many pieces are out as the threads can use.
+pub fn Packers.is_busy(crew: Packers) -> bool { crew.given - crew.taken >= 2 * crew.inboxes.len_linear() }
+
+/// Whether every piece has come back.
+pub fn Packers.is_idle(crew: Packers) -> bool { crew.given == crew.taken }
+
+/// Hands out the next piece.
+pub fn Packers.give(mut crew: Packers, move errand: Piecework) {
+    let _lost = crew.inboxes.view_linear()[crew.given % crew.inboxes.len_linear()].send(move errand)
+    crew.given += 1
+}
+
+/// The oldest piece that is still out.
+pub fn Packers.take(mut crew: Packers) -> Packed {
+    let next = (try crew.outboxes.view_linear()[crew.taken % crew.outboxes.len_linear()].recv()).ok()
+    crew.taken += 1
+    next ?? Packed { bytes: [], digest: .None }
+}
+
+/// Lets the threads finish what they have and ends them.
+pub fn Packers.dismiss(move crew: Packers) {
+    let Packers { inboxes, outboxes, threads, .. } = move crew
+    Vec.drain_with(move inboxes) { move inbox =>
+        inbox.close()
+        std.sync.Sink.release(move inbox)
+    }
+    Vec.drain_with(move threads) { move thread => std.sys.Thread.join(move thread) }
+    Vec.drain_with(move outboxes) { move outbox => std.sync.Channel.release(move outbox) }
+}
+
+priv fn PackerPost.leave(move post: PackerPost) {
+    let PackerPost { inbox, outbox, .. } = move post
+    std.sync.Channel.release(move inbox)
+    std.sync.Sink.release(move outbox)
+}
+
+priv fn man_post(move post: PackerPost) {
+    let gzip = std.compress.deflate.CompressScratch.new()
+    let zstd = std.compress.zstd.CompressScratch.new()
+    while (try post.inbox.recv()).ok() is .Some(errand) {
+        let done = match move errand {
+            .Pack(plain) => {
+                let digest: Option<u64> = .Some(std.hash.xxh64(plain, 0))
+                let bytes = match post.wrapping {
+                    .Raw | .Vhd => move plain
+                    .Gzip => {
+                        let out: Vec<u8> = []
+                        let _ = std.compress.gzip.compress_level_with_scratch_into(plain, 1, mut gzip, mut out)
+                        out
+                    }
+                    .Zstd => {
+                        let out: Vec<u8> = []
+                        let options = std.compress.zstd.EncodeOptions { content_size: .Some(plain.len()) }
+                        let _ = std.compress.zstd.compress_options_with_scratch_into(plain, options, mut zstd, mut out)
+                        out
+                    }
+                    .Xz => xz.compress(plain)
+                }
+                Packed { bytes: move bytes, digest }
+            }
+            .Check { packed, len } => Packed { bytes: [], digest: unpacked_digest(post.wrapping, packed, len) }
+        }
+        if !post.outbox.send(move done).is_ok() { break }
+    }
+    post.leave()
+}
+
+priv fn unpacked_digest(wrapping: Wrapping, packed: [u8], len: u64) -> Option<u64> {
+    let plain: Option<Vec<u8>> = match wrapping {
+        .Raw | .Vhd => return if packed.len() == len { .Some(std.hash.xxh64(packed, 0)) } else { .None }
+        .Gzip => (try std.compress.gzip.decompress(packed, len)).ok()
+        .Zstd => (try std.compress.zstd.decompress(packed, len)).ok()
+        .Xz => (try xz.decompress(packed, len)).ok()
+    }
+    if plain is .Some(bytes) && bytes.len() == len { .Some(std.hash.xxh64(bytes, 0)) } else { .None }
+}

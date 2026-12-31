@@ -1,0 +1,190 @@
+/// Choosing the drives, kept up to date while sticks come and go.
+namespace command
+
+priv const GAUGE_CELLS: u64 = 18
+
+pub struct DriveRow { drive: etch.Drive, name: str, key: str, port: str, concerns: Vec<etch.Concern> }
+
+priv struct DrivesPanel {
+    task: etch.Task
+    image: Option<etch.Image>
+    rows: Vec<DriveRow>
+    ticked: Vec<str> = []
+    at: u64 = 0
+    message: str = ""
+}
+
+priv fn drive_rows(task: etch.Task, image: Option<etch.Image>, practice: Option<str>) -> Vec<DriveRow> needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    [DriveRow {
+        name: drive_name(drive), key: std.json.encode(target_of(drive)), port: port_of(drive)
+        concerns: concerns_for(task, drive, image, ""), drive: drive.clone()
+    } for drive in fresh_drives(practice)? if !drive.system]
+}
+
+pub fn DriveRow.is_open(row: DriveRow) -> bool { !is_blocked(row.concerns) }
+
+/// Where the drive is and what is on it, or why it cannot be used.
+pub fn DriveRow.about(row: DriveRow) -> str {
+    let place = if row.port.is_empty() { node_name(row.drive) } else { "${node_name(row.drive)}, USB port ${row.port}" }
+    if row.concerns.is_empty() { return "$place, ${contents_text(row.drive)}" }
+    "$place, ${std.text.join([concern_words(concern) for concern in row.concerns], ", ")}"
+}
+
+/// Swaps in a newer list. What is gone or can no longer be used loses its tick.
+priv fn renew(mut panel: DrivesPanel, move rows: Vec<DriveRow>) {
+    let highlighted: str = if panel.at < panel.rows.len() { panel.rows[panel.at].key.clone() } else { "" }
+    panel.rows = move rows
+    panel.at = std.num.min(panel.at, panel.rows.len().saturating_sub(1))
+    for i in 0..panel.rows.len() { if panel.rows[i].key == highlighted { panel.at = i } }
+    let open_keys = [row.key.clone() for row in panel.rows if row.is_open()]
+    panel.ticked = [key.clone() for key in panel.ticked if open_keys.contains(key)]
+}
+
+priv fn picked(panel: DrivesPanel) -> Vec<etch.Target> { [target_of(row.drive) for row in panel.rows if panel.ticked.contains(row.key)] }
+
+priv fn tick(mut panel: DrivesPanel) {
+    if panel.rows.is_empty() { return }
+    if !panel.rows[panel.at].is_open() {
+        panel.message = "This drive cannot be used."
+        return
+    }
+    let key = panel.rows[panel.at].key.clone()
+    if panel.ticked.contains(key) {
+        panel.ticked = [other.clone() for other in panel.ticked if other != key]
+    } else {
+        panel.ticked.push(key)
+    }
+}
+
+impl Panel for DrivesPanel {
+    fn press(mut panel: DrivesPanel, press: Press) -> Option<Move> {
+        let last = panel.rows.len().saturating_sub(1)
+        if !(press is .Idle | .Backdrop { .. }) { panel.message = "" }
+        match press {
+            .Up => panel.at = panel.at.saturating_sub(1)
+            .Down => panel.at = std.num.min(panel.at + 1, last)
+            .Home | .PageUp => panel.at = 0
+            .End | .PageDown => panel.at = last
+            .Enter => {
+                if panel.task is .Save && !panel.rows.is_empty() {
+                    panel.ticked = []
+                    tick(mut panel)
+                }
+                if !panel.ticked.is_empty() { return .Some(.Next) }
+                if !panel.message.is_empty() { return .None }
+                panel.message = if panel.rows.is_empty() { "Plug in a drive first." } else { "Press space to select a drive first." }
+            }
+            .Escape | .Left | .Backspace => return .Some(.Back)
+            .Char { c } => match c {
+                0x20 => if !(panel.task is .Save) { tick(mut panel) }
+                0x61 => if !(panel.task is .Save) { panel.ticked = [row.key.clone() for row in panel.rows if row.concerns.is_empty()] }
+                0x6a => panel.at = std.num.min(panel.at + 1, last)
+                0x6b => panel.at = panel.at.saturating_sub(1)
+                0x71 => return .Some(.Leave)
+                _ => {}
+            }
+            _ => {}
+        }
+        .None
+    }
+
+    fn lines(panel: DrivesPanel, columns: u64, rows: u64, look: Look) -> Vec<Line> {
+        let need = panel.need()
+        let (title, help): (str, str) = match panel.task {
+            .Write => ("Choose the drives for ${if panel.image is .Some(image) { clip_middle(tame(image.name), 48) } else { "the image" }}", "Needs ${size_text(need)}")
+            .Format => ("Choose the drives to format", "")
+            .Save => ("Choose the drive to save", "")
+        }
+        let lines = panel_head(panel.task, .Drives, title, help, columns, rows)
+        let keys: Vec<Pair> = if panel.task is .Save { [Pair { keys: "enter", what: "choose" }] } else { [Pair { keys: "space", what: "select" }, Pair { keys: "enter", what: "continue" }] }
+        keys.push(Pair { keys: "esc", what: if panel.task is .Write { "back" } else { "leave" } })
+        keys.push(Pair { keys: "↑ ↓", what: "move" })
+        if !(panel.task is .Save) { keys.push(Pair { keys: "a", what: "all" }) }
+        let foot: Vec<Line> = []
+        if rows >= 10 { foot.push(panel.status_line(columns)) }
+        if rows >= 16 { foot.push(Line {}) }
+        foot.push(keys_line(columns, keys))
+        let room = std.num.max(rows.saturating_sub(lines.len() + foot.len()), 1)
+        panel.add_rows(mut lines, columns, room, look, need)
+        panel_page(move lines, foot, rows)
+    }
+}
+
+priv fn DrivesPanel.need(panel: DrivesPanel) -> u64 { if panel.image is .Some(image) { image.unpacked_size ?? image.packed_size } else { 0 } }
+
+priv fn DrivesPanel.status_line(panel: DrivesPanel, columns: u64) -> Line {
+    let line = indented(columns)
+    let room = columns - 2 * margin_for(columns)
+    if !panel.message.is_empty() {
+        line.add(clip(panel.message, room), CAUTION)
+    } else if !panel.ticked.is_empty() {
+        line.add(clip("${drives_count(panel.ticked.len())} selected", room), STRONG)
+    }
+    line
+}
+
+priv fn DrivesPanel.add_rows(panel: DrivesPanel, mut lines: Vec<Line>, columns: u64, room: u64, look: Look, need: u64) {
+    if panel.rows.is_empty() {
+        let line = indented(columns)
+        line.add(clip("No drives yet. Plug in a USB stick or insert an SD card.", columns - line.width), QUIET)
+        lines.push(line)
+        return
+    }
+    let count = panel.rows.len()
+    let each: u64 = if count * 3 <= room { 3 } else if room >= 6 { 2 } else { 1 }
+    let is_cut = count * each > room
+    let fits = std.num.max((if is_cut { room.saturating_sub(1) } else { room }) / each, 1)
+    let first = first_shown(panel.at, count, fits)
+    for i in first..std.num.min(first + fits, count) {
+        for line in panel.row_lines(i, columns, each, look, need) { lines.push(line.clone()) }
+    }
+    if is_cut && room > each {
+        let line = indented(columns)
+        line.add(clip("${panel.at + 1} of $count", columns - 2), QUIET)
+        lines.push(line)
+    }
+}
+
+priv fn DrivesPanel.row_lines(panel: DrivesPanel, i: u64, columns: u64, each: u64, look: Look, need: u64) -> Vec<Line> {
+    let row = panel.rows[i]
+    let is_current = i == panel.at
+    let is_ticked = panel.ticked.contains(row.key)
+    let start = margin_for(columns)
+    let end = columns - start
+    let first = Line {}
+    first.to(start - 1)
+    first.add(if is_current { "┃" } else { " " }, ACCENT)
+    first.to(start + 1)
+    if !row.is_open() { first.add("×", QUIET) } else if panel.task is .Save { first.add(if is_current { "●" } else { "○" }, if is_current { ACCENT } else { QUIET }) } else if is_ticked { first.add("●", ACCENT) } else { first.add("○", QUIET) }
+    first.to(start + 4)
+    let name_paint = if !row.is_open() { QUIET } else if is_current || is_ticked { STRONG } else { TEXT }
+    let note: u64 = if each == 1 { (end - start) / 3 } else { 0 }
+    first.add_foreign(row.name, end - first.width - 11 - note, name_paint)
+    if each == 1 {
+        first.to(end - 11 - note + 1)
+        first.add_foreign(row.about(), note - 1, QUIET)
+    }
+    first.add_ending_at(end - 1, if row.drive.size == 0 { "" } else { size_text(row.drive.size) }, name_paint)
+    let second = Line {}
+    second.to(start - 1)
+    second.add(if is_current { "┃" } else { " " }, ACCENT)
+    second.to(start + 4)
+    let has_gauge = columns >= 80 && row.is_open() && need > 0 && need <= row.drive.size
+    let is_odd = row.is_open() && !row.concerns.is_empty()
+    second.add_foreign(row.about(), end - second.width - 1 - (if has_gauge { GAUGE_CELLS + 14 } else { 0 }), if is_odd { CAUTION } else { QUIET })
+    if has_gauge {
+        let share = need / std.num.max(row.drive.size / WHOLE, 1)
+        second.add_ending_at(end - GAUGE_CELLS - 2, "${std.num.max(share / 100, 1)}% used", QUIET)
+        second.to(end - GAUGE_CELLS - 1)
+        second.add_bar(Fill { written: std.num.max(share, 120), is_settled: !is_ticked }, GAUGE_CELLS, look)
+    }
+    if is_current {
+        first.raise(end)
+        second.raise(end)
+    }
+    match each {
+        1 => [first]
+        2 => [first, second]
+        _ => [first, second, Line {}]
+    }
+}

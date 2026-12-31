@@ -1,0 +1,79 @@
+namespace command
+
+priv fn refusal_of(args: [str]) -> str {
+    try { let _ = parse(args)?; "accepted" } catch { why => { assert why.exit == EXIT_USAGE; why.message } }
+}
+
+test "a write keeps every option" {
+    let request = parse(["write", "a b.iso", "--to", "/dev/sdb", "--to=/dev/sdc", "--no-verify", "--no-eject", "--plan", "abc", "--elevate", "none", "--allow-unusual", "--json", "--practice", "dir"])?
+    assert request.verb == .Write && request.operand == "a b.iso"
+    assert request.to == ["/dev/sdb", "/dev/sdc"]
+    assert !request.verify && !request.eject && request.allow_unusual && request.json
+    assert request.plan == .Some("abc") && request.practice == .Some("dir")
+    assert request.elevate == .Never
+}
+
+test "wrong words are named" {
+    assert refusal_of(["plan", "a.iso", "--to", "/dev/sdb", "--force"]).contains("--force")
+    assert refusal_of(["write", "a.iso", "--to", "/dev/sdb", "--yes"]).contains("--yes")
+    assert refusal_of(["plan", "a.iso", "--to", "/dev/sdb", "--plan", "x"]).contains("--plan")
+    assert refusal_of(["drives", "extra"]).contains("extra")
+    assert refusal_of(["inspect", "a.iso", "b.iso"]).contains("b.iso")
+    assert refusal_of(["drives", "--all=yes"]).contains("--all")
+    assert refusal_of(["write", "a", "--to", "b", "--elevate", "su"]).contains("cannot be su")
+    assert refusal_of(["nonsense"]).contains("drives, inspect")
+    assert refusal_of([]).contains("drives, inspect")
+}
+
+test "missing and repeated values are refused" {
+    assert refusal_of(["plan", "a.iso", "--to"]).contains("--to needs a value")
+    assert refusal_of(["plan", "a.iso", "--to", "--no-verify"]).contains("--to needs a value")
+    assert refusal_of(["plan", "a.iso", "--to="]).contains("--to needs a value")
+    assert refusal_of(["plan", "a.iso"]).contains("--to PATH")
+    assert refusal_of(["plan", "--to", "/dev/sdb"]).contains("image")
+    assert refusal_of(["inspect", ""]).contains("image")
+    assert refusal_of(["write", "a", "--to", "b", "--plan", "1", "--plan", "2"]).contains("twice")
+}
+
+test "an empty practice folder never falls back to real drives" {
+    assert refusal_of(["drives", "--practice", ""]).contains("--practice needs a value")
+    assert refusal_of(["drives", "--practice="]).contains("--practice needs a value")
+}
+
+test "names that start with a dash work after the end of options" {
+    assert parse(["inspect", "--", "--json"])?.operand == "--json"
+    assert !parse(["inspect", "--", "--json"])?.json
+    assert !wants_json(["inspect", "--", "--json"])
+    assert parse(["plan", "--to=-odd", "--", "-image"])?.to == ["-odd"]
+}
+
+test "hostile words are kept whole but shown safely" {
+    let nasty = "a\n\u{202e}gpj.\u{1f4a3} <script>\u{1b}[2J"
+    assert parse(["inspect", nasty.clone()])?.operand == nasty
+    let message = refusal_of(["inspect", "ok", nasty.clone()])
+    assert !message.contains("\n") && !message.contains("\u{202e}") && !message.contains("\u{1b}")
+    assert message.contains("\u{1f4a3}")
+    let long = "--"
+    for _ in 0..50_000 { long.push("é") }
+    assert refusal_of(["inspect", "ok", long.clone()]).len() < 300
+    long = "x"
+    for _ in 0..50_000 { long.push("é") }
+    assert refusal_of(["inspect", "ok", long.clone()]).len() < 300
+    assert parse(["inspect", long.clone()])?.operand.len() == long.len()
+}
+
+test "help works for every verb without its arguments" {
+    for verb in VERBS {
+        let request = parse([verb.clone(), "--help"])?
+        assert request.help
+        assert help_for(request.verb).starts_with("bloodetcher $verb")
+        assert is_command([verb.clone()])
+    }
+    assert !is_command([]) && !is_command(["image.iso"]) && !is_command(["--help"])
+}
+
+test "a long path is shown whole so it can be copied" {
+    let path = "/practice/${std.text.repeat("folder/", 60)}Red Stick.drive"
+    assert shown_path(path) == path
+    assert shown(path).ends_with("…")
+}

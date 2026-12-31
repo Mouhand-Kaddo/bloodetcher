@@ -1,0 +1,53 @@
+namespace app
+
+priv fn seen(text: str) -> Vec<str> { [s.text.clone() for s in strands(text, starts_rtl(text))] }
+
+test "one script stays in one strand, whatever its marks" {
+    for name in ["ذاكرة فلاش عربية", "لا", "ذَاكِرَةٌ", "پارسی گفتگو", "זיכרון נייד"] {
+        let got = strands(name, starts_rtl(name))
+        assert got.len() == 1
+        assert got[0].text == name && got[0].rtl
+    }
+    assert strands("پ", true)[0].script == .Arabic
+    assert strands("ז", true)[0].script == .Hebrew
+}
+
+test "mixed names appear in reading order from the left" {
+    assert seen("USB 32 ذاكرة") == ["USB 32 ", "ذاكرة"]
+    assert seen("كينغستون 64 جيجابايت") == [" جيجابايت", "64", "كينغستون "]
+    assert seen("ذاكرة USB 32GB") == ["USB 32GB", "ذاكرة "]
+    assert seen("توزيعة لينكس العربية.iso") == ["iso", ".", "توزيعة لينكس العربية"]
+    assert seen("ذاكرة USB (3.0)") == ["USB (3.0)", "ذاكرة "]
+}
+
+test "marks between other scripts are turned around, and Arabic digits keep their order" {
+    assert seen("ذاكرة USB)") == ["(", "USB", "ذاكرة "]
+    assert seen("ذاكرة ٣٢") == ["٢٣", "ذاكرة "]
+    assert seen("حافظه ۶۴") == ["۴۶", "حافظه "]
+}
+
+test "a name inside a sentence keeps its own order" {
+    let said = "This erases ${apart("ذاكرة USB")} and 1 more drive."
+    assert !starts_rtl(said)
+    assert seen(said) == ["This erases ", "USB", "ذاكرة ", " and 1 more drive."]
+    assert !needs_order("This erases ${apart("SanDisk Ultra 3.0 (USB)")} and 1 more drive.")
+}
+
+test "cutting keeps connected letters connected, marks attached and lam-alef whole" {
+    assert shorten("ذاكرة", 4, .End) == "ذاك\u{200d}…"
+    assert shorten("سلام", 3, .End) == "س\u{200d}…"
+    assert shorten("بِبِبِبِ", 3, .End) == "بِبِ\u{200d}…"
+    let long = ""
+    for _ in 0..40 { long.push("مستندات") }
+    let lines = fold(long, 18, 3, .Middle)
+    assert lines.len() <= 3
+    for l in lines { assert l.str_width() <= 18 }
+    assert plain("می\u{200c}خواهم") == "می\u{200c}خواهم"
+}
+
+test "punctuation among right-to-left letters is mirrored and drawn in the interface font" {
+    assert seen("זיכרון (USB)") == ["(", "USB", ")", "זיכרון "]
+    for piece in strands("ملف (جديد)", true) {
+        if piece.text.contains("(") || piece.text.contains(")") { assert piece.script == .Other }
+    }
+}

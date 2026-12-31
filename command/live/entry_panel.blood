@@ -1,0 +1,80 @@
+/// Screens that ask for one line of text or a plain yes.
+namespace command
+
+/// Asks for a line of text. The caller checks it and sets `message` when it will not do.
+priv struct EntryPanel {
+    task: etch.Task
+    step: Step
+    title: str
+    help: str
+    hint: str
+    typed: str = ""
+    message: str = ""
+}
+
+impl Panel for EntryPanel {
+    fn press(mut panel: EntryPanel, press: Press) -> Option<Move> {
+        match press {
+            .Enter => .Some(.Next)
+            .Escape => .Some(.Back)
+            _ => {
+                if edit_text(mut panel.typed, press) { panel.message = "" }
+                .None
+            }
+        }
+    }
+
+    fn lines(panel: EntryPanel, columns: u64, rows: u64, _look: Look) -> Vec<Line> {
+        let lines = panel_head(panel.task, panel.step, panel.title, panel.help, columns, rows)
+        for line in field_lines(panel.typed, panel.hint, columns, rows >= 12) { lines.push(line.clone()) }
+        if rows >= 14 { lines.push(Line {}) }
+        for text in wrap(tame(panel.message), columns - 2 * margin_for(columns)) {
+            let line = indented(columns)
+            line.add_foreign(text, columns - 2 * margin_for(columns), CAUTION)
+            lines.push(line)
+        }
+        panel_page(move lines, [keys_line(columns, [Pair { keys: "enter", what: "continue" }, Pair { keys: "esc", what: "back" }])], rows)
+    }
+}
+
+/// Offers the checksum file that lies beside the image.
+priv struct OfferPanel { file: str, calm: u64 = 0 }
+
+impl Panel for OfferPanel {
+    fn press(mut panel: OfferPanel, press: Press) -> Option<Move> {
+        if press is .Idle { panel.calm += 1 }
+        if panel.calm < CALM_TICKS { return .None }
+        match press {
+            .Char { c } if c == 0x79 || c == 0x59 => .Some(.Checksum)
+            .Char { c } if c == 0x6e || c == 0x4e => .Some(.Next)
+            .Enter => .Some(.Next)
+            .Escape => .Some(.Back)
+            _ => .None
+        }
+    }
+
+    fn lines(panel: OfferPanel, columns: u64, rows: u64, _look: Look) -> Vec<Line> {
+        let lines = panel_head(.Write, .Image, "This image has a checksum file", "", columns, rows)
+        let line = indented(columns)
+        line.add_foreign(panel.file, columns - 2 * margin_for(columns), STRONG)
+        lines.push(line)
+        let question = indented(columns)
+        question.add(clip("Check the image against it? [y/N]", columns - 2), ACCENT)
+        panel_page(move lines, [question, Line {}, keys_line(columns, [Pair { keys: "y", what: "check it" }, Pair { keys: "enter", what: "no, skip" }, Pair { keys: "esc", what: "back" }])], rows)
+    }
+}
+
+/// The picture while the image is read and compared with its checksum.
+priv fn hashing_lines(name: str, at: u64, size: u64, columns: u64, rows: u64, look: Look) -> Vec<Line> {
+    let share = if size == 0 { 0 } else { (at.to_f64() * WHOLE.to_f64() / size.to_f64()).to_u64() }
+    let lines = panel_head(.Write, .Image, "Checking the image", "", columns, rows)
+    let what = indented(columns)
+    what.add_foreign(name, columns - 2 * margin_for(columns), TEXT)
+    lines.push(what)
+    let bar = indented(columns)
+    let end = columns - margin_for(columns)
+    bar.add_bar(Fill { written: 0, checked: share }, end - bar.width - 5, look)
+    bar.add_ending_at(end, "${share / 100}%", STRONG)
+    lines.push(bar)
+    panel_page(move lines, [keys_line(columns, [Pair { keys: "ctrl+c", what: "stop" }])], rows)
+}

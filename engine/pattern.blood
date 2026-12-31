@@ -1,0 +1,58 @@
+namespace engine
+
+priv const STAMP_SPACING: u64 = 512
+priv const STAMP_BYTES: u64 = 8
+
+/// Picks one random filling for a whole drive.
+@derive(Copy, Eq, Show)
+pub struct PatternKey { seed: u64, is_inverted: bool = false }
+
+/// Random bytes for a whole drive. Every 512 bytes start with a stamp of their own position, so data that
+/// turns up in the wrong place names the place it was written to.
+pub struct Pattern { priv key: PatternKey, priv body: Buffer }
+
+/// The filling that `key` picks.
+pub fn Pattern.new(key: PatternKey) -> Pattern {
+    let body = Buffer.new()
+    fill_randomly(mut body.slabs[0].bytes[0..CHUNK_BYTES], key)
+    Pattern { key, body: move body }
+}
+
+priv fn fill_randomly(mut bytes: [u8], key: PatternKey) {
+    let flip: u64 = if key.is_inverted { std.u64.MAX } else { 0 }
+    for i in 0..bytes.len() / STAMP_BYTES {
+        std.bytes.store_u64_le_slice(mut bytes, i * STAMP_BYTES, std.hash.mix64(key.seed.wrapping_add(i)) ^ flip)
+    }
+}
+
+priv fn stamp_blocks(mut bytes: [u8], at: u64, key: PatternKey) {
+    let done: u64 = 0
+    while done < bytes.len() {
+        std.bytes.store_u64_le_slice(mut bytes, done, key.stamp(at + done))
+        done += STAMP_SPACING
+    }
+}
+
+/// Reads a stamp back to the position in it, or turns a position into its stamp.
+priv fn PatternKey.stamp(key: PatternKey, word: u64) -> u64 {
+    let mask = std.hash.mix64(key.seed ^ std.u64.MAX)
+    if key.is_inverted { ~(word ^ mask) } else { word ^ mask }
+}
+
+/// What belongs at `at`, which starts a 512-byte block. The bytes must not cross a chunk edge.
+pub fn Pattern.expected(mut pattern: Pattern, at: u64, len: u64) -> [u8] from { pattern } {
+    let start = at % CHUNK_BYTES
+    stamp_blocks(mut pattern.body.slabs[0].bytes[start..round_to_sector(start + len)], at, pattern.key)
+    pattern.body.slabs[0].bytes[start..start + len]
+}
+
+/// Whether `bytes` are what belongs at `at`.
+pub fn Pattern.fits(mut pattern: Pattern, at: u64, bytes: [u8]) -> bool { pattern.expected(at, bytes.len()) == bytes }
+
+/// The position on a drive of `capacity` bytes that the 512-byte block `bytes` was written for.
+pub fn Pattern.origin(mut pattern: Pattern, bytes: [u8], capacity: u64) -> Option<u64> {
+    if bytes.len() < STAMP_SPACING { return .None }
+    let at = pattern.key.stamp(std.bytes.load_u64_le(bytes, 0))
+    if at % STAMP_SPACING != 0 || at >= capacity || !pattern.fits(at, bytes[0..STAMP_SPACING]) { return .None }
+    .Some(at)
+}

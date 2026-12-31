@@ -1,0 +1,342 @@
+namespace engine
+
+priv const SMALL_STICK: u64 = 48 * MEBIBYTE
+priv const LARGE_STICK: u64 = 61 * MEBIBYTE + 512
+priv const BENT_AT: u64 = 5 * MEBIBYTE
+
+priv layer BendsAByteOfAFile: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if how is .Stable && std.sys.Fs.size(fd)? == LARGE_STICK { bend(fd)? }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn bend(fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.sys.Fs.read_exact_at(fd, BENT_AT, 1)?
+    let _ = std.sys.Fs.write_at(fd, BENT_AT, [before[0] ^ 1])?
+}
+
+priv layer LosesThePartitionTable: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at == 0 && bytes.len() < MEBIBYTE { return bytes.len() }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv fn windows_job(dir: str) -> etch.Job needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_drives(dir, [SMALL_STICK, LARGE_STICK])?
+    let install = windisc.wim([windisc.noise(9_000, 1), windisc.noise(3_000_000, 2)], 0)
+    std.sys.Fs.write("$dir/image.img", windisc.iso(windisc.windows_files(move install), .Plain))?
+    etch.Job { layout: etch.Layout { firmware: .Uefi }, ..job_for(dir, 2)? }
+}
+
+priv fn failures(witnessed: Witnessed) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    for event in witnessed.events { if event is .TargetFailed { target, message } { found.push((target, message.clone())) } }
+    found
+}
+
+test "a Windows image becomes an install stick on drives of different sizes at once" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = windows_job(dir.path())?
+        let (is_success, witnessed) = run_job(job, .None)?
+        assert is_success && failures(witnessed).is_empty()
+        for i in 0..2u64 {
+            let drive = std.sys.Fs.read("${dir.path()}/stick$i.drive")?
+            assert std.bytes.starts_with(drive[512..], b"EFI PART")
+            assert std.bytes.starts_with(drive[drive.len() - 512..], b"EFI PART")
+            assert std.bytes.starts_with(drive[MEBIBYTE + 82..], b"FAT32")
+        }
+        let first = std.sys.Fs.read("${dir.path()}/stick0.drive")?
+        let second = std.sys.Fs.read("${dir.path()}/stick1.drive")?
+        assert first[568..584].to_vec() != second[568..584].to_vec()
+        assert first[MEBIBYTE..8 * MEBIBYTE].to_vec() == second[MEBIBYTE..8 * MEBIBYTE].to_vec()
+    }
+}
+
+test "left automatic, a Windows stick starts new and old computers, and a full format leaves nothing behind" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = windows_job(dir.path())?
+        for full_format in [false, true] {
+            for i in 0..2u64 {
+                let old = std.sys.Fs.read("${dir.path()}/stick$i.drive")?
+                std.sys.Fs.write("${dir.path()}/stick$i.drive", Vec.filled(old.len(), 0x5au8))?
+            }
+            let (is_success, witnessed) = run_job(etch.Job { layout: etch.Layout { full_format }, ..job.clone() }, .None)?
+            assert is_success && failures(witnessed).is_empty()
+            for i in 0..2u64 {
+                let drive = std.sys.Fs.read("${dir.path()}/stick$i.drive")?
+                assert drive[446] == 0x80 && drive[450] == 0x0c && !std.bytes.starts_with(drive[512..], b"EFI PART")
+                assert drive[drive.len() - 33 * 512..].all({ byte => byte == 0 })
+                assert drive[drive.len() - 2 * MEBIBYTE] == if full_format { 0 } else { 0x5a }
+            }
+        }
+    }
+}
+
+test "a chosen name is in the start of the drive and in the file Windows reads, and Microsoft's file stays without one" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = windows_job(dir.path())?
+        for (layout, is_ours) in [
+            (etch.Layout { label: "Sam's stick", branded: false }, false)
+            (etch.Layout {}, false)
+            (etch.Layout { label: "Sam\u{202e}'s stick" }, true)
+            (etch.Layout { label: "Sam's stick", file_system: .Ntfs }, true)
+        ] {
+            let (is_success, witnessed) = run_job(etch.Job { layout: layout.clone(), targets: [job.targets[1].clone()], ..job.clone() }, .None)?
+            assert is_success && failures(witnessed).is_empty()
+            let drive = std.sys.Fs.read("${dir.path()}/stick1.drive")?
+            let ours = std.bytes.of_str("[autorun]\r\nicon=DRIVE.ICO\r\nlabel=Sam's stick\r\n")
+            assert (std.bytes.find(drive, 0, drive.len(), ours) < drive.len()) == is_ours
+            assert std.bytes.starts_with(drive[MEBIBYTE + 71..], if layout.label.is_empty() { b"WIN INSTALL" } else { b"SAMS STICK " })
+        }
+    }
+}
+
+test "layouts that cannot work are refused in plain words" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = windows_job(dir.path())?
+        let plain = etch.Layout {}
+        for (layout, message) in [
+            (etch.Layout { firmware: .Bios, table: .Gpt, ..plain.clone() }, NEEDS_MBR),
+            (etch.Layout { cluster_bytes: 700, ..plain.clone() }, ODD_CLUSTER),
+            (etch.Layout { windows_use: .Portable, ..plain.clone() }, NOT_YET),
+            (etch.Layout { file_system: .ExFat, ..plain.clone() }, NOT_YET)
+        ] {
+            let (is_success, witnessed) = run_job(etch.Job { layout: layout.clone(), ..job.clone() }, .None)?
+            assert !is_success && refusal_of(witnessed) == message
+        }
+        std.sys.Fs.write("${dir.path()}/image.img", Vec.filled(4096, 1u8))?
+        let (is_success, witnessed) = run_job(etch.Job { layout: etch.Layout { full_format: true }, ..job }, .None)?
+        assert !is_success && refusal_of(witnessed) == NOT_YET
+        assert std.sys.Fs.read("${dir.path()}/stick0.drive")?.all({ byte => byte == 0 })
+    }
+}
+
+test "a stick that changed a byte fails alone and gets no partition table" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, BendsAByteOfAFile } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
+        let failed = failures(witnessed)
+        assert !is_success && failed.len() == 1 && failed[0].0 == 1
+        assert failed[0].1.contains("does not match")
+        let drive = std.sys.Fs.read("${dir.path()}/stick1.drive")?
+        assert drive[..MEBIBYTE].all({ byte => byte == 0 })
+    }
+}
+
+test "a stick without its partition table never counts as done" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, LosesThePartitionTable } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
+        assert !is_success && failures(witnessed).len() == 2
+        for i in 0..2u64 { assert is_blank_at_both_ends(std.sys.Fs.read("${dir.path()}/stick$i.drive")?) }
+    }
+}
+
+/// Whether neither the partition table nor its spare is on the drive.
+priv fn is_blank_at_both_ends(drive: [u8]) -> bool {
+    drive[..MEBIBYTE].all({ byte => byte == 0 }) && drive[drive.len() - 33 * 512..].all({ byte => byte == 0 })
+}
+
+priv layer LosesTheSpareTable: std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.len() == 33 * 512 { return bytes.len() }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+test "a drive that drops what is written near its end loses its partition table again" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, LosesTheSpareTable } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
+        let failed = failures(witnessed)
+        assert !is_success && failed.len() == 2 && !failed[0].1.contains("Do not use")
+        for i in 0..2u64 { assert is_blank_at_both_ends(std.sys.Fs.read("${dir.path()}/stick$i.drive")?) }
+    }
+}
+
+priv layer DiesAfterThePartitionTable: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if is_sealed(fd) { fail std.sys.IoError { path: "", kind: .Other(5) } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if is_sealed(fd) { fail std.sys.IoError { path: "", kind: .Other(5) } }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+priv fn is_sealed(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let head = std.sys.Fs.read_exact_at(fd, 0, 4096) catch { std.sys.IoError { .. } => return false }
+    std.bytes.starts_with(head[512..], b"EFI PART")
+}
+
+test "a drive that dies right after its partition table is called unsafe to use" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, DiesAfterThePartitionTable } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let (is_success, witnessed) = run_job(windows_job(dir.path())?, .None)?
+        let failed = failures(witnessed)
+        assert !is_success && failed.len() == 2
+        for (_, message) in failed { assert message.contains("stopped accepting data") && message.contains("Do not use this drive") }
+    }
+}
+
+priv layer LingersOnceSealed: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, how)?
+        if is_sealed(fd) { std.sys.Clock.sleep(std.time.seconds(3)) }
+    }
+    ..
+}
+
+priv linear struct Canceller { folder: str, stop: Flag }
+
+/// Cancels as soon as both sticks have their partition table, and answers how many had it.
+priv fn cancel_once_sealed(move canceller: Canceller) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let Canceller { folder, stop } = move canceller
+    let sealed: u64 = 0
+    for _ in 0..3_000u64 {
+        sealed = [i for i in 0..2u64 if has_table("$folder/stick$i.drive")].len()
+        if sealed == 2 { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    stop.raise()
+    stop.release()
+    sealed
+}
+
+priv fn has_table(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    is_sealed(fd)
+}
+
+test "a Windows stick cancelled during the last check loses its partition table again" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted, LingersOnceSealed } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = windows_job(dir.path())?
+        let events: std.sync.Channel<etch.Event> = std.sync.Channel.new(0)
+        let stop = Flag.new()
+        let desk = Desk.new(events.sink(), stop.share())
+        let canceller = std.sys.Thread.spawn(Canceller { folder: dir.path().clone(), stop: stop.share() }, { move own => cancel_once_sealed(move own) })
+        let is_success = run(job, desk)
+        let sealed = match move canceller {
+            .Ok(thread) => std.sys.Thread.join(move thread)
+            .Err(refusal) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refusal
+                let Canceller { stop: unused, .. } = move arg
+                unused.release()
+                0
+            }
+        }
+        desk.release()
+        stop.release()
+        std.sync.Channel.release(move events)
+        assert sealed == 2 && !is_success
+        for i in 0..2u64 { assert is_blank_at_both_ends(std.sys.Fs.read("${dir.path()}/stick$i.drive")?) }
+    }
+}
+
+test "a cancelled Windows stick gets no partition table" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = etch.Job { max_bytes_per_second: 2 * MEBIBYTE, ..windows_job(dir.path())? }
+        let (is_success, _) = run_job(job, .Some(.Writing))?
+        assert !is_success
+        let drive = std.sys.Fs.read("${dir.path()}/stick0.drive")?
+        assert drive[..MEBIBYTE].all({ byte => byte == 0 })
+    }
+}
+
+priv fn with_answers(job: etch.Job) -> etch.Job {
+    etch.Job { setup: etch.SetupAnswers { skips_requirements: true, account_name: "Sam", ..etch.SetupAnswers {} }, ..job.clone() }
+}
+
+priv fn refusals(witnessed: Witnessed) -> Vec<str> {
+    let found: Vec<str> = []
+    for event in witnessed.events { if event is .JobFailed { message } { found.push(message.clone()) } }
+    found
+}
+
+test "answers for Windows Setup end up on the stick, on FAT32 and on NTFS, and only when asked for" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        for file_system in [etch.FileSystem.Fat32, .Ntfs] {
+            let base = windows_job(dir.path())?
+            let job = etch.Job { layout: etch.Layout { file_system }, targets: [base.targets[1].clone()], ..base }
+            assert run_job(job, .None)?.0
+            let plain = std.sys.Fs.read("${dir.path()}/stick1.drive")?
+            assert run_job(with_answers(job), .None)?.0
+            let answered = std.sys.Fs.read("${dir.path()}/stick1.drive")?
+            for mark in ["<unattend ", "<Name>Sam</Name>", "BypassTPMCheck"] {
+                let wanted = std.bytes.of_str(mark)
+                assert std.bytes.find(plain, 0, plain.len(), wanted) == plain.len()
+                assert std.bytes.find(answered, 0, answered.len(), wanted) < answered.len()
+            }
+        }
+    }
+}
+
+test "answers for Windows Setup are refused for any other image, and for one that brings its own" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let job = with_answers(windows_job(dir.path())?)
+        let files = windisc.windows_files([])
+        files.push(windisc.File { path: "AutoUnattend.xml", bytes: b"<unattend/>" })
+        for (image, message) in [(windisc.noise(1_000_000, 3), NOT_WINDOWS), (windisc.iso(files, .Plain), HAS_OWN_ANSWERS)] {
+            std.sys.Fs.write("${dir.path()}/image.img", image.clone())?
+            let picked = etch.Job { image_size: 0, image_modified_ns: 0, ..job.clone() }
+            let (is_success, witnessed) = run_job(picked, .None)?
+            assert !is_success && refusals(witnessed) == [message.clone()]
+            assert std.sys.Fs.read("${dir.path()}/stick0.drive")?.all({ byte => byte == 0 })
+        }
+    }
+}
+
+@target(os: "linux")
+test "an NTFS stick on a drive past the reach of an MBR gets a GPT that covers it, and an MBR is refused" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, Uncounted } {
+        let dir = std.r#test.TempDir.with_prefix("engine")?
+        defer std.r#test.TempDir.close(move dir)?
+        let base = windows_job(dir.path())?
+        let capacity: u64 = 5_000_000_000_000
+        make_drives(dir.path(), [capacity])?
+        let huge = etch.Layout { file_system: .Ntfs, cluster_bytes: 65_536 }
+        for layout in [etch.Layout { table: .Mbr, ..huge.clone() }, etch.Layout { firmware: .Bios, ..huge.clone() }] {
+            let (is_success, witnessed) = run_job(etch.Job { layout: layout.clone(), targets: job_for(dir.path(), 1)?.targets, ..base.clone() }, .None)?
+            assert !is_success && refusal_of(witnessed).contains("2.2 TB")
+        }
+        assert start_of("${dir.path()}/stick0.drive")?.all({ byte => byte == 0 })
+        assert run_job(etch.Job { layout: huge, targets: job_for(dir.path(), 1)?.targets, ..base }, .None)?.0
+        let start = start_of("${dir.path()}/stick0.drive")?
+        assert std.bytes.starts_with(start[512..], b"EFI PART")
+        assert (std.bytes.load_u64_le(start, 1024 + 40) + 1) * 512 > capacity - 3 * MEBIBYTE
+    }
+}
+
+priv fn start_of(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, 0, MEBIBYTE)?
+}

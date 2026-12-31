@@ -1,0 +1,403 @@
+/// What only Windows can do, behind plain calls. Everything here answers with a failure on other systems.
+namespace win
+
+/// The hidden options with which this program answers for the tools that Linux has.
+pub const ELEVATE_OPTION: str = "--elevate"
+pub const SERVE_OPTION: str = "--serve"
+pub const PICK_OPTION: str = "--pick-image"
+pub const PLACE_OPTION: str = "--pick-place"
+pub const DOWNLOADS_OPTION: str = "--downloads-folder"
+pub const REGION_OPTION: str = "--region"
+priv const DISK_FDS: i32 = 0x4000_0000
+priv const MAX_DISKS: u64 = 256
+priv const PATH_BYTES: u64 = 131_072
+priv const ERROR_CANCELLED: u32 = 1223
+priv const ERROR_TIMEOUT: u32 = 1460
+priv const ERROR_NOT_READY: u32 = 21
+priv const ERROR_DISK_GONE: u32 = 55
+priv const ERROR_NO_SUCH_DEVICE: u32 = 433
+priv const ERROR_MEDIA_CHANGED: u32 = 1110
+priv const ERROR_NO_MEDIA: u32 = 1112
+priv const ERROR_NOT_CONNECTED: u32 = 1167
+
+@repr(C)
+priv struct Facts {
+    size: u64
+    arrival: u64
+    number: u32
+    media_changes: u32
+    bus: u32
+    removable_media: u32
+    read_only: u32
+    system: u32
+    sector: u32
+    vendor: [u8; 128]
+    product: [u8; 128]
+    serial: [u8; 256]
+    mounts: [u8; 4096]
+    volumes: [u8; 4096]
+}
+
+/// The calls into `win/*.c`. Each answers 0 or a Windows error code unless its name says otherwise.
+pub shareable extern service Win32 {
+    @target(os: "windows")
+    priv fn disk_numbers(mut numbers: [u32], mut count: u32) -> u32 = "bloodetcher_disk_numbers"
+    @target(os: "windows")
+    priv fn describe(number: u32, mut facts: Facts) -> u32 = "bloodetcher_describe"
+    @target(os: "windows")
+    priv fn open_disk(number: u32, is_read_only: u32, mut slot: u32, mut facts: Facts) -> u32 = "bloodetcher_open_disk"
+    @target(os: "windows")
+    priv fn hold_volumes(slot: u32) -> u32 = "bloodetcher_hold_volumes"
+    @target(os: "windows")
+    priv fn eject(number: u32) -> u32 = "bloodetcher_eject"
+    @target(os: "windows")
+    priv fn read(slot: u32, at: u64, mut into: [u8], mut moved: u32) -> u32 = "bloodetcher_read"
+    @target(os: "windows")
+    priv fn write(slot: u32, at: u64, bytes: [u8], mut moved: u32) -> u32 = "bloodetcher_write"
+    @target(os: "windows")
+    priv fn flush(slot: u32) -> u32 = "bloodetcher_flush"
+    @target(os: "windows")
+    priv fn media(slot: u32, mut arrival: u64, mut changes: u32) -> u32 = "bloodetcher_media"
+    @target(os: "windows")
+    priv fn close(slot: u32) -> u32 = "bloodetcher_close"
+    @target(os: "windows")
+    priv fn pin(file: u64, is_loose: u32, mut slot: u32) -> u32 = "bloodetcher_pin"
+    @target(os: "windows")
+    priv fn is_elevated() -> u32 = "bloodetcher_is_elevated"
+    @target(os: "windows")
+    priv fn elevate() -> u32 = "bloodetcher_elevate"
+    @target(os: "windows")
+    priv fn serve(secret: [u8], server: u32) -> u32 = "bloodetcher_serve"
+    @target(os: "windows")
+    priv fn act_as(process: u32) -> u32 = "bloodetcher_act_as"
+    @target(os: "windows")
+    priv fn prepare() -> u32 = "bloodetcher_prepare"
+    @target(os: "windows")
+    priv fn ignore_keys() -> u32 = "bloodetcher_ignore_keys"
+    @target(os: "windows")
+    priv fn pick_file(is_new: u32, start: [u8], mut into: [u8], mut len: u32) -> u32 = "bloodetcher_pick_file"
+    @target(os: "windows")
+    priv fn new_file(folder: [u8], mut into: [u8], mut len: u32) -> u32 = "bloodetcher_new_file"
+    @target(os: "windows")
+    priv fn keep_file(hidden: [u8], wanted: [u8]) -> u32 = "bloodetcher_keep_file"
+    @target(os: "windows")
+    priv fn remove_file(path: [u8]) -> u32 = "bloodetcher_remove_file"
+    @target(os: "windows")
+    priv fn free_space(folder: [u8], mut available: u64, mut longest: u32) -> u32 = "bloodetcher_free_space"
+    @target(os: "windows")
+    priv fn fleeting_file(folder: [u8], mut into: [u8], mut len: u32) -> u32 = "bloodetcher_fleeting_file"
+    @target(os: "windows")
+    priv fn format_volume(slot: u32, sequence: u64, is_ntfs: u32, cluster: u32, label: [u8], mut into: [u8], mut len: u32) -> u32 = "bloodetcher_format_volume"
+    @target(os: "windows")
+    priv fn flush_volume(slot: u32, sequence: u64) -> u32 = "bloodetcher_flush_volume"
+    @target(os: "windows")
+    priv fn downloads_folder(mut into: [u8], mut len: u32) -> u32 = "bloodetcher_downloads_folder"
+    @target(os: "windows")
+    priv fn home_region(mut into: [u8], mut len: u32) -> u32 = "bloodetcher_region"
+    @target(os: "windows")
+    priv fn amd_effort(mut at: u64, mut spent: u64) -> u32 = "bloodetcher_amd_effort"
+    @target(os: "windows")
+    priv fn input_ready(wait_ms: u32) -> u32 = "bloodetcher_input_ready"
+}
+
+priv fn no_facts() -> Facts {
+    Facts {
+        size: 0, arrival: 0, number: 0, media_changes: 0, bus: 0, removable_media: 0, read_only: 0, system: 0, sector: 0
+        vendor: [0; 128], product: [0; 128], serial: [0; 256], mounts: [0; 4096], volumes: [0; 4096]
+    }
+}
+
+priv fn text_in(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes[0..bytes.find_byte(0, bytes.len(), 0)]) }
+
+priv fn disk_from(facts: Facts) -> drives.Disk {
+    drives.Disk {
+        number: facts.number, bus: facts.bus, vendor: text_in(facts.vendor), product: text_in(facts.product), serial: text_in(facts.serial)
+        size: facts.size, removable_media: facts.removable_media != 0, read_only: facts.read_only != 0, system: facts.system != 0
+        mounts: text_in(facts.mounts).lines(), volumes: text_in(facts.volumes).lines(), arrival: facts.arrival, media_changes: facts.media_changes, sector: facts.sector
+    }
+}
+
+priv fn refused(code: u32) -> std.sys.IoError { std.sys.win_error_to_io(code, "") }
+
+priv fn not_here() -> std.sys.IoError { std.sys.io_of(std.os.ENOSYS, "") }
+
+/// Every disk that is connected now. A disk that Windows cannot describe is left out, so it cannot be picked either.
+pub fn list_disks() -> Vec<drives.Disk> needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let numbers: Vec<u32> = Vec.filled(MAX_DISKS, 0)
+        let count: u32 = 0
+        let status = Win32.disk_numbers(mut numbers, mut count)
+        if status != 0 { fail refused(status) }
+        numbers.truncate(count.to_u64())
+        numbers.sort()
+        let found: Vec<drives.Disk> = []
+        let last_trouble: u32 = 0
+        for number in numbers {
+            let facts = no_facts()
+            let trouble = Win32.describe(number, mut facts)
+            if trouble != 0 { last_trouble = trouble } else { found.push(disk_from(facts)) }
+        }
+        if found.is_empty() && last_trouble != 0 { fail refused(last_trouble) }
+        found
+    } else { fail not_here() }
+}
+
+/// Asks Windows to let go of the disk, as the taskbar does.
+pub fn eject_disk(path: str) needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let .Some(number) = drives.disk_number(path) else { fail std.sys.io(.Invalid, path) }
+        let status = Win32.eject(number)
+        if status != 0 { fail refused(status) }
+    } else { fail not_here() }
+}
+
+/// Opens a disk past every cache, for reading and unless `is_read_only` for writing, and says what Windows knows about the very device it opened.
+/// Only the `Disks` layer understands the descriptor.
+pub fn open_disk(path: str, is_read_only: bool) -> (std.os.Fd, drives.Disk) needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let .Some(number) = drives.disk_number(path) else { fail std.sys.io(.Invalid, path) }
+        let facts = no_facts()
+        let slot: u32 = 0
+        let status = Win32.open_disk(number, if is_read_only { 1 } else { 0 }, mut slot, mut facts)
+        if status != 0 { fail refused(status) }
+        (wrap(slot), disk_from(facts))
+    } else { fail not_here() }
+}
+
+/// Locks and dismounts every volume on the disk open as `fd`. The locks last until it is closed.
+/// Fails with `TimedOut` when the disk does not finish its last work in time.
+pub fn hold_volumes(fd: std.os.Fd) needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let .Some(slot) = slot_in(fd) else { fail std.sys.io_of(std.os.EBADF, "") }
+        let status = Win32.hold_volumes(slot)
+        if status == ERROR_TIMEOUT { fail std.sys.io(.TimedOut, "") }
+        if status != 0 { fail refused(status) }
+    } else { fail not_here() }
+}
+
+/// What `drives.Disk` counts for the disk open as `fd`, asked anew. A disk that is unplugged, and a card that is out or was just changed, count as another disk.
+/// Nothing when the disk does not say.
+pub fn disk_sequence(fd: std.os.Fd) -> Option<u64> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let slot = slot_in(fd)?
+        let arrival: u64 = 0
+        let changes: u32 = 0
+        match Win32.media(slot, mut arrival, mut changes) {
+            0 => .Some(drives.sequence_of(arrival, changes))
+            ERROR_NOT_READY | ERROR_MEDIA_CHANGED | ERROR_NO_MEDIA | ERROR_DISK_GONE | ERROR_NO_SUCH_DEVICE | ERROR_NOT_CONNECTED => .Some(std.u64.MAX)
+            _ => .None
+        }
+    } else { .None }
+}
+
+/// Keeps everybody from changing, moving or deleting the file open as `fd` until the answer is closed. A loose pin only keeps it from changing.
+pub fn pin(fd: std.os.Fd, is_loose: bool) -> std.os.Fd needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let slot: u32 = 0
+        let status = std.os.with_win32_handle(fd.borrow()) { handle => Win32.pin(handle, if is_loose { 1 } else { 0 }, mut slot) } ?? 6
+        if status != 0 { fail refused(status) }
+        wrap(slot)
+    } else { fail not_here() }
+}
+
+priv fn wrap(slot: u32) -> std.os.Fd { std.os.from_raw(DISK_FDS + slot.to_i32()) }
+
+priv fn slot_in(fd: std.os.Fd) -> Option<u32> {
+    let raw = fd.borrow().raw_fd()
+    if raw >= DISK_FDS { .Some((raw - DISK_FDS).to_u32()) } else { .None }
+}
+priv fn read_disk(slot: u32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let before = into.len()
+        into.resize(before + len, 0)
+        let moved: u32 = 0
+        let status = Win32.read(slot, at, mut into.slice_mut(before, before + len), mut moved)
+        into.truncate(before + moved.to_u64())
+        if status != 0 { fail refused(status) }
+        moved.to_u64()
+    } else { fail not_here() }
+}
+
+priv fn write_disk(slot: u32, at: u64, bytes: [u8]) -> u64 needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let done: u64 = 0
+        while done < bytes.len() {
+            let moved: u32 = 0
+            let status = Win32.write(slot, at + done, bytes[done..], mut moved)
+            if status != 0 { fail refused(status) }
+            if moved == 0 { fail std.sys.io_of(std.os.EIO, "") }
+            done += moved.to_u64()
+        }
+        done
+    } else { fail not_here() }
+}
+
+/// The file system, where descriptors from `open_disk` and `pin` work as well.
+pub layer Disks: std.sys.Fs needs { std.sys.Fs, Win32 } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if slot_in(fd) is .Some(slot) { read_disk(slot, at, len, mut into)? } else { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if slot_in(fd) is .Some(slot) { write_disk(slot, at, bytes)? } else { std.sys.Fs.write_at(fd, at, bytes)? }
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let .Some(slot) = slot_in(fd) else { return std.sys.Fs.sync(fd, how)? }
+        if std.os.target() is .Windows {
+            let status = Win32.flush(slot)
+            if status != 0 { fail refused(status) }
+        }
+    }
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
+        if slot_in(fd).is_some() { .None } else { std.sys.Fs.native_fd(fd) }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let .Some(slot) = slot_in(fd) else { return std.sys.Fs.close(move fd)? }
+        let _ = std.os.into_raw(move fd)
+        if std.os.target() is .Windows { let _ = Win32.close(slot) }
+    }
+    ..
+}
+
+/// Loads libraries only from beside the program and from Windows, and turns on colours in the terminal.
+pub fn prepare() -> bool needs { Win32 } {
+    if std.os.target() is .Windows { Win32.prepare() == 0 } else { true }
+}
+
+/// How much processor time this program had used at a moment, both in milliseconds.
+@derive(Copy, Eq, Show)
+pub struct Effort { pub at: u64, pub spent: u64 }
+
+/// What this program used so far, if an AMD graphics driver draws its window and the window can be seen now.
+pub fn amd_effort() -> Option<Effort> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let effort = Effort { at: 0, spent: 0 }
+        if Win32.amd_effort(mut effort.at, mut effort.spent) == 0 { .Some(effort) } else { .None }
+    } else { .None }
+}
+
+/// Leaves Ctrl+C and Ctrl+Break to the program that started this one, which cancels in an orderly way.
+pub fn ignore_keys() -> bool needs { Win32 } {
+    if std.os.target() is .Windows { Win32.ignore_keys() == 0 } else { true }
+}
+
+/// Whether this process may open disks.
+pub fn is_elevated() -> bool needs { Win32 } {
+    if std.os.target() is .Windows { Win32.is_elevated() != 0 } else { false }
+}
+
+/// Asks the user for administrator rights, starts the writer with them, and passes on what is said.
+/// Answers with the exit status: 126 when the user said no, 127 when Windows did.
+pub fn elevate() -> u8 needs { Win32 } {
+    if std.os.target() is .Windows { Win32.elevate().to_u8() } else { 127 }
+}
+
+/// The other end of `elevate`: joins the pipes of process `server` and runs the writer on them.
+pub fn serve(secret: str, server: u32) -> u8 needs { Win32 } {
+    if std.os.target() is .Windows { Win32.serve(std.bytes.of_str(secret), server).to_u8() } else { 127 }
+}
+
+/// From now on this thread may open only what the user of `process` may open.
+pub fn act_as(process: u32) -> bool needs { Win32 } {
+    if std.os.target() is .Windows { Win32.act_as(process) == 0 } else { false }
+}
+
+/// Shows the picker for an image to open, starting in `folder`. `.None` when it was closed.
+pub fn pick_image(folder: str) -> Option<str> needs { Win32 } fails { std.sys.IoError } { pick_file(false, folder)? }
+
+/// Shows the picker for a new file, with the path or name `suggested` filled in. `.None` when it was closed.
+pub fn pick_place(suggested: str) -> Option<str> needs { Win32 } fails { std.sys.IoError } { pick_file(true, suggested)? }
+
+priv fn pick_file(is_new: bool, start: str) -> Option<str> needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let bytes: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+        let len: u32 = 0
+        let status = Win32.pick_file(if is_new { 1 } else { 0 }, std.bytes.of_str(start), mut bytes, mut len)
+        if status == ERROR_CANCELLED { return .None }
+        if status != 0 { fail refused(status) }
+        .Some(std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()]))
+    } else { fail not_here() }
+}
+
+/// Where this user's downloads go, which may be on another drive than the home folder.
+pub fn downloads_folder() -> Option<str> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let bytes: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+        let len: u32 = 0
+        if Win32.downloads_folder(mut bytes, mut len) != 0 || len == 0 { return .None }
+        .Some(std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()]))
+    } else { .None }
+}
+
+/// The names Windows has for the user's language and region and for the time zone, in two lines.
+pub fn home_region() -> Option<str> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let bytes: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+        let len: u32 = 0
+        if Win32.home_region(mut bytes, mut len) != 0 { return .None }
+        .Some(std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()]))
+    } else { .None }
+}
+
+/// Whether reading standard input would answer at once, waiting up to `wait_ns` for it.
+pub fn is_input_ready(wait_ns: u64) -> bool needs { Win32 } {
+    if std.os.target() is .Windows { Win32.input_ready((wait_ns / 1_000_000).to_u32()) != 0 } else { true }
+}
+
+/// Makes an empty hidden file in `folder` and answers its path.
+pub fn new_file(folder: str) -> Option<str> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let bytes: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+        let len: u32 = 0
+        if Win32.new_file(std.bytes.of_str(folder), mut bytes, mut len) != 0 { return .None }
+        .Some(std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()]))
+    } else { .None }
+}
+
+/// Gives a file from `new_file` its real name, unless something has that name already.
+pub fn keep_file(hidden: str, wanted: str) -> bool needs { Win32 } {
+    if std.os.target() is .Windows { Win32.keep_file(std.bytes.of_str(hidden), std.bytes.of_str(wanted)) == 0 } else { false }
+}
+
+pub fn remove_file(path: str) -> bool needs { Win32 } {
+    if std.os.target() is .Windows { Win32.remove_file(std.bytes.of_str(path)) == 0 } else { false }
+}
+
+/// The bytes this user can still put in `folder`, and whether its disk holds no file of 4 GB or more.
+pub fn free_space(folder: str) -> Option<(u64, bool)> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let available: u64 = 0
+        let longest: u32 = 0
+        if Win32.free_space(std.bytes.of_str(folder), mut available, mut longest) != 0 { return .None }
+        .Some((available, longest != 0))
+    } else { .None }
+}
+
+/// Makes an empty file in `folder` that Windows removes when this program ends, whatever ends it.
+pub fn fleeting_file(folder: str) -> Option<str> needs { Win32 } {
+    if std.os.target() is .Windows {
+        let bytes: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+        let len: u32 = 0
+        if Win32.fleeting_file(std.bytes.of_str(folder), mut bytes, mut len) != 0 { return .None }
+        .Some(std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()]))
+    } else { .None }
+}
+
+/// Has Windows make a new file system, NTFS or UDF, on the only volume of the disk open as `fd`, as long as `disk_sequence` stays `sequence`. Answers the folder that opens it.
+pub fn format_volume(fd: std.os.Fd, sequence: u64, is_ntfs: bool, cluster: u64, label: str) -> str needs { Win32 } fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let .Some(slot) = slot_in(fd) else { fail std.sys.io_of(std.os.EBADF, "") }
+        let bytes: Vec<u8> = Vec.filled(PATH_BYTES, 0)
+        let len: u32 = 0
+        let status = Win32.format_volume(slot, sequence, if is_ntfs { 1 } else { 0 }, cluster.to_u32(), std.bytes.of_str(label), mut bytes, mut len)
+        if status != 0 { fail refused(status) }
+        std.text.from_utf8_lossy(bytes.view_of()[0..len.to_u64()])
+    } else { fail not_here() }
+}
+
+/// Sends everything that Windows still holds back for the only volume of the disk open as `fd`.
+pub fn flush_volume(fd: std.os.Fd, sequence: u64) -> bool needs { Win32 } {
+    if std.os.target() is .Windows {
+        let .Some(slot) = slot_in(fd) else { return false }
+        Win32.flush_volume(slot, sequence) == 0
+    } else { false }
+}

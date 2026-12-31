@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+destination=${DESTDIR:-}
+prefix=$destination/usr
+version=$("$root/packaging/version")
+date=$(date --utc --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y-%m-%d)
+
+install_filled() {
+  install -d "$(dirname -- "$2")"
+  sed -e "s/@VERSION@/$version/g" -e "s/@DATE@/$date/g" "$root/$1" >"$2"
+  chmod 644 "$2"
+}
+
+[ -x "$root/dist/bin/bloodetcher" ] || { echo "install: run tools/build first" >&2; exit 1; }
+install -Dm755 "$root/dist/bin/bloodetcher" "$prefix/bin/bloodetcher"
+install -Dm755 "$root/dist/lib/bloodetcher/libwgpu_native.so" "$prefix/lib/bloodetcher/libwgpu_native.so"
+install -Dm644 "$root/packaging/bloodetcher.desktop" "$prefix/share/applications/bloodetcher.desktop"
+install -Dm644 "$root/packaging/org.bloodetcher.policy" "$prefix/share/polkit-1/actions/org.bloodetcher.policy"
+install -Dm644 "$root/assets/icon.svg" "$prefix/share/icons/hicolor/scalable/apps/bloodetcher.svg"
+install -Dm644 "$root/LICENSE" "$prefix/share/licenses/bloodetcher/LICENSE"
+install -Dm644 -t "$prefix/share/doc/bloodetcher/third-party" "$root/THIRD_PARTY.md" "$root/packaging/third-party/wgpu-native.txt" "$root"/dist/notices/*
+install -Dm644 -t "$prefix/share/doc/bloodetcher" "$root/README.md" "$root/CHANGELOG.md"
+install_filled packaging/bloodetcher.1 "$prefix/share/man/man1/bloodetcher.1"
+install_filled packaging/io.github.mouhand_kaddo.bloodetcher.metainfo.xml "$prefix/share/metainfo/io.github.mouhand_kaddo.bloodetcher.metainfo.xml"

@@ -1,0 +1,607 @@
+namespace winstick
+
+priv const DRIVE_BYTES: u64 = 48 * MEBIBYTE + 512
+priv const SMALL_LIMITS: Limits = Limits { whole: 2_000_000, part: 1_500_000 }
+
+priv struct Built { contents: Contents, image: Vec<u8>, drive: Vec<u8> }
+
+priv fn save(dir: str, bytes: [u8]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/windows.iso", bytes.to_vec())?
+    std.sys.Fs.open("$dir/windows.iso", .Read)?
+}
+
+priv fn survey(image: [u8], limits: Limits) -> Option<Contents> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Unusable } {
+    let dir = std.r#test.TempDir.with_prefix("winstick")?
+    defer std.r#test.TempDir.close(move dir)?
+    let fd = save(dir.path(), image)?
+    defer std.sys.Fs.close_quiet(move fd)
+    recognise_within(fd, image.len(), limits)?
+}
+
+priv fn refusal(image: [u8], limits: Limits) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    match try { survey(image, limits)?.is_some() } catch {
+        Unusable { message } => return message
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    } {
+        true => "accepted"
+        false => "not Windows"
+    }
+}
+
+priv fn build(image: [u8], limits: Limits, capacity: u64, recipe: Recipe = Recipe {}) -> Option<Built> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, Unusable } {
+    let dir = std.r#test.TempDir.with_prefix("winstick")?
+    defer std.r#test.TempDir.close(move dir)?
+    let fd = save(dir.path(), image)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(contents) = recognise_within(fd, image.len(), limits)? else { return .None }
+    let stick = Stick.plan(move contents, capacity, recipe)?
+    let drive: Vec<u8> = []
+    stick.stream(fd, { bytes =>
+        drive.push_bytes(bytes)
+        true
+    })?
+    assert drive.len() == stick.len()
+    drive.append_move(Vec.filled(capacity - drive.len(), 0u8))
+    finish(stick, mut drive)
+    stick.audit(capacity, { (at: u64, len: u64) -> Option<Vec<u8>> => read_drive(drive, at, len) })?
+    let Stick { contents: used, .. } = move stick
+    .Some(Built { contents: move used, image: image.to_vec(), drive: move drive })
+}
+
+priv fn finish(stick: Stick, mut drive: Vec<u8>) {
+    for patch in stick.finishing_touches(drive.len(), b"one drive") {
+        let _ = std.slice.copy_bytes(mut drive.slice_mut(patch.at, patch.at + patch.bytes.len()), patch.bytes)
+    }
+}
+
+priv fn read_drive(drive: [u8], at: u64, len: u64) -> Option<Vec<u8>> {
+    if at > drive.len() || len > drive.len() - at { .None } else { .Some(drive[at..at + len].to_vec()) }
+}
+
+/// Finds a file on the finished drive by following its directory entries, as a computer would.
+priv fn file_on(drive: [u8], path: str) -> Vec<u8> fails { Unusable } {
+    let volume = read_volume(PARTITION_AT, { (at: u64, len: u64) -> Option<Vec<u8>> => read_drive(drive, at, len) })?
+    let links = drive[volume.table_at..volume.data_at]
+    let found = walk_volume(volume, links, { (at: u64, len: u64) -> Option<Vec<u8>> => read_drive(drive, at, len) })?
+    for finding in found {
+        if finding.path != path { continue }
+        if finding.size == 0 { return [] }
+        let at = cluster_at(volume, finding.first)
+        return drive[at..at + finding.size].to_vec()
+    }
+    fail failed_audit()
+}
+
+priv fn install_wim(span: u32) -> Vec<u8> {
+    windisc.wim([windisc.noise(9_000, 10), windisc.noise(900_000, 11), windisc.noise(1_100_000, 12), windisc.noise(700_000, 13), [], windisc.noise(1_000, 14)], span)
+}
+
+test "every file of the image is on the stick, whole and under its own name" {
+    provide { std.sys.Host } {
+        for style in [windisc.Style.Plain, .FoldersApart] {
+            let files = windisc.windows_files(windisc.wim([windisc.noise(9_000, 10)], 0))
+            let .Some(built) = build(windisc.iso(files, style), Limits {}, DRIVE_BYTES)? else { fail failed_audit() }
+            for file in files { assert file_on(built.drive, file.path)? == file.bytes }
+        }
+    }
+}
+
+test "a stick for old computers has an active partition whose first sector knows where Microsoft's loader is" {
+    provide { std.sys.Host } {
+        let files = windisc.windows_files(install_wim(0))
+        for cluster_bytes in [0u64, 512] {
+            let recipe = Recipe { is_mbr: true, starts_bios: true, cluster_bytes, label: "SAM" }
+            let .Some(built) = build(windisc.iso(files, .Plain), Limits {}, DRIVE_BYTES, recipe)? else { fail failed_audit() }
+            let drive = built.drive
+            assert drive[446] == 0x80 && drive[450] == FAT32_KIND && drive[462..510].all({ byte => byte == 0 })
+            assert u32_at(drive, 454) == 2048 && !std.bytes.starts_with(drive[512..], GPT_SIGNATURE)
+            let start = drive[PARTITION_AT..PARTITION_AT + SECTOR]
+            assert std.bytes.starts_with(start[71..], b"SAM        ") && u16_at(start, 510) == 0xaa55
+            let at = u32_at(start, LOADER_PLACE_AT) * SECTOR
+            let len = u16_at(start, LOADER_PLACE_AT + 4) * SECTOR
+            let loader = file_on(drive, "bootmgr")?
+            assert len >= loader.len() && len < loader.len() + SECTOR && drive[at..at + loader.len()].to_vec() == loader
+            for file in files { assert file_on(drive, file.path)? == file.bytes }
+        }
+    }
+}
+
+test "the check at the end notices damaged start code, on a disk with MBR too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(windisc.windows_files(install_wim(0)), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(contents) = recognise_within(fd, image.len(), Limits {})? else { fail failed_audit() }
+        assert contents.can_start_uefi() && contents.can_start_bios()
+        let stick = Stick.plan(move contents, DRIVE_BYTES, Recipe { is_mbr: true, starts_bios: true })?
+        let drive: Vec<u8> = []
+        stick.stream(fd, { bytes =>
+            drive.push_bytes(bytes)
+            true
+        })?
+        drive.append_move(Vec.filled(DRIVE_BYTES - drive.len(), 0u8))
+        finish(stick, mut drive)
+        assert passes(stick, drive)
+        for at in [0u64, 446, 450, 458, 510, PARTITION_AT + 75, PARTITION_AT + PARTITION_CODE_AT, PARTITION_AT + LOADER_PLACE_AT] {
+            drive[at] = drive[at] ^ 1
+            assert !passes(stick, drive)
+            drive[at] = drive[at] ^ 1
+        }
+    }
+}
+
+test "with NTFS the big file stays whole, and FAT32 holds only what starts a computer" {
+    provide { std.sys.Host } {
+        let files = windisc.windows_files(install_wim(0))
+        for i in 0..300u64 { files.push(windisc.File { path: "sources/en-us/a rather long file name that fills the index, number ${i}.mui", bytes: windisc.noise(100 + i, i) }) }
+        for (is_mbr, starts_bios) in [(true, true), (true, false), (false, false)] {
+            let recipe = Recipe { is_mbr, starts_bios, is_ntfs: true, label: "SAM", long_label: "Sam's stick" }
+            let .Some(built) = build(windisc.iso(files, .Plain), Limits {}, 2 * DRIVE_BYTES, recipe)? else { fail failed_audit() }
+            assert file_on(built.drive, "bootmgr")?.len() == 40_100 && file_on(built.drive, "sources/boot.wim")?.len() == 1_500_000
+            assert (try file_on(built.drive, "sources/install.wim")).is_err() && (try file_on(built.drive, "setup.exe")).is_err()
+            if is_mbr {
+                assert built.drive[446 + 4] == NTFS_KIND && built.drive[462 + 4] == FAT32_KIND && built.drive[462] == if starts_bios { 0x80 } else { 0 }
+                let at = u32_at(built.drive, 454) * SECTOR
+                assert std.bytes.starts_with(built.drive[at + 3..], b"NTFS")
+                let end = at + u32_at(built.drive, 458) * SECTOR
+                assert built.drive[at..at + SECTOR].to_vec() == built.drive[end - SECTOR..end].to_vec()
+            }
+        }
+    }
+}
+
+test "file times are counted as NTFS counts them" {
+    assert Stamp { year: 1999, month: 12, day: 31, hour: 0, minute: 0, second: 0 }.ticks() == 125_910_720_000_000_000
+    assert Stamp { year: 2024, month: 2, day: 29, hour: 12, minute: 30, second: 5 }.ticks() == 133_536_834_050_000_000
+}
+
+test "any name becomes one that FAT32 can hold" {
+    for (name, expected) in [("CENA_X64FREE_EN-US_DV9", "CENA_X64FRE"), ("Sam's stick", "SAMS STICK"), ("", "WIN INSTALL"), ("صورة💿", "WIN INSTALL"), ("  a\0b\n", "AB")] {
+        assert short_label(name) == expected
+    }
+}
+
+test "an install.wim that is too big is divided and every resource keeps its bytes and SHA-1" {
+    provide { std.sys.Host } {
+        let whole = install_wim(0)
+        let files = windisc.windows_files(whole.clone())
+        let .Some(built) = build(windisc.iso(files, .Plain), SMALL_LIMITS, DRIVE_BYTES)? else { fail failed_audit() }
+        let names = ["install.swm", "install2.swm", "install3.swm"]
+        let hashes: Vec<str> = []
+        for n in 0..names.len() {
+            let part = file_on(built.drive, "sources/${names[n]}")?
+            assert part.len() <= SMALL_LIMITS.part
+            assert std.bytes.load_u16_le(part, WIM_HEAD_PART).to_u64() == n + 1 && u16_at(part, WIM_HEAD_PARTS) == names.len()
+            assert (std.bytes.load_u32_le(part, WIM_HEAD_FLAGS) & WIM_SPANNED) != 0
+            let table = Slot.read(part, WIM_HEAD_TABLE)
+            for e in 0..table.len / WIM_RESOURCE {
+                let entry = part[table.at + e * WIM_RESOURCE..table.at + (e + 1) * WIM_RESOURCE]
+                let place = Slot.read(entry, 0)
+                assert std.crypto.sha1(part[place.at..place.at + place.len]).to_vec() == entry[30..].to_vec()
+                hashes.push(std.enc.hex_str(entry[30..]))
+            }
+            let xml = Slot.read(part, WIM_HEAD_XML)
+            let original = Slot.read(whole, WIM_HEAD_XML)
+            assert part[xml.at..xml.at + xml.len].to_vec() == whole[original.at..original.at + original.len].to_vec()
+        }
+        assert hashes.len() == 6
+        assert (try file_on(built.drive, "sources/install.wim")).is_err()
+        assert (try file_on(built.drive, "sources/install4.swm")).is_err()
+    }
+}
+
+test "a divided WIM gets fresh integrity hashes" {
+    provide { std.sys.Host } {
+        let files = windisc.windows_files(install_wim(1_048_576))
+        let .Some(built) = build(windisc.iso(files, .Plain), SMALL_LIMITS, DRIVE_BYTES)? else { fail failed_audit() }
+        for name in ["install.swm", "install2.swm", "install3.swm"] {
+            let part = file_on(built.drive, "sources/$name")?
+            let slot = Slot.read(part, WIM_HEAD_INTEGRITY)
+            let covered = part[WIM_HEADER..Slot.read(part, WIM_HEAD_XML).at]
+            assert part[slot.at..].to_vec() == windisc.integrity(covered, 1_048_576)
+        }
+    }
+}
+
+test "images that are not Windows, or cannot become a stick, are told apart" {
+    provide { std.sys.Host } {
+        let install = windisc.wim([windisc.noise(100, 1)], 0)
+        let all = windisc.windows_files(install)
+        let no_setup = [windisc.File { path: file.path.clone(), bytes: file.bytes.clone() } for file in all if file.path != "sources/boot.wim"]
+        let no_starter = [windisc.File { path: file.path.clone(), bytes: file.bytes.clone() } for file in all if file.path != "efi/boot/bootx64.efi" && file.path != "bootmgr"]
+        assert refusal(windisc.iso(all, .Plain), Limits {})? == "accepted"
+        assert refusal(windisc.iso(no_setup, .Plain), Limits {})? == "not Windows"
+        assert refusal(windisc.iso(no_starter, .Plain), Limits {})? == NO_STARTER
+        assert refusal(windisc.noise(1_000_000, 9), Limits {})? == "not Windows"
+        assert refusal([], Limits {})? == "not Windows"
+        assert refusal(windisc.iso(all, .Plain), Limits { whole: 1_000_000, part: 900_000 })? == TOO_BIG_A_FILE
+    }
+}
+
+test "a solid install.esd that is too big is refused in plain words" {
+    provide { std.sys.Host } {
+        let solid = std.bytes.Bytes.from_vec(install_wim(0))
+        solid.put_u32_le(12, 0xe00)
+        let files = windisc.windows_files(solid.into_vec())
+        for file in mut files { if file.path == "sources/install.wim" { file.path = "sources/install.esd" } }
+        assert refusal(windisc.iso(files, .Plain), SMALL_LIMITS)? == TOO_SOLID
+        assert refusal(windisc.iso(files, .Plain), Limits {})? == "accepted"
+    }
+}
+
+test "a cut-off Windows image is called damaged" {
+    provide { std.sys.Host } {
+        let image = windisc.iso(windisc.windows_files(install_wim(0)), .Plain)
+        assert refusal(image[..image.len() - 100_000], Limits {})? == DAMAGED
+    }
+}
+
+/// Whether the image gives an NTFS stick. What matters is that a damaged one gets an answer at all.
+priv fn makes_ntfs_stick(image: [u8]) -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let found = survey(image, Limits { whole: MAX_CONTENTS }) catch {
+        Unusable { .. } => return false
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let .Some(contents) = move found else { return false }
+    (try Stick.plan(move contents, 2 * DRIVE_BYTES, Recipe { is_ntfs: true })).is_ok()
+}
+
+test "damage anywhere in the folders or the WIM lists never crashes the reader" (seed: u64) {
+    provide { std.sys.Host } {
+        let image = windisc.iso(windisc.windows_files(install_wim(1_048_576)), if seed % 2 == 0 { .Plain } else { .FoldersApart })
+        assert makes_ntfs_stick(image)?
+        for round in 0..40u64 {
+            let hurt = image.clone()
+            for hit in 0..6u64 {
+                let dice = std.hash.mix64(seed * 1000 + round * 10 + hit + 1)
+                let at = if round % 2 == 0 { 32 * BLOCK + dice % (260 * BLOCK) } else { dice % hurt.len() }
+                hurt[at] = (dice >> 40).to_u8()
+            }
+            let _ = refusal(hurt, SMALL_LIMITS)?
+            let _ = makes_ntfs_stick(hurt)?
+        }
+    }
+}
+
+test "the audit notices a stick that differs from its plan" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let image = windisc.iso(windisc.windows_files(install_wim(0)), .Plain)
+        let fd = save(dir.path(), image)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(contents) = recognise_within(fd, image.len(), SMALL_LIMITS)? else { fail failed_audit() }
+        let stick = Stick.plan(move contents, DRIVE_BYTES)?
+        let drive: Vec<u8> = []
+        stick.stream(fd, { bytes =>
+            drive.push_bytes(bytes)
+            true
+        })?
+        drive.append_move(Vec.filled(DRIVE_BYTES - drive.len(), 0u8))
+        assert !passes(stick, drive)
+        finish(stick, mut drive)
+        assert passes(stick, drive)
+        let root = stick.layout.place_of(FIRST_CLUSTER)
+        let chains = PARTITION_AT + stick.layout.reserved * SECTOR
+        for at in [SECTOR + 60, PARTITION_AT + 13, chains + 12, root + 32, DRIVE_BYTES - 500] {
+            let before = drive[at]
+            drive[at] = before ^ 1
+            assert !passes(stick, drive)
+            drive[at] = before
+        }
+    }
+}
+
+priv fn passes(stick: Stick, drive: [u8]) -> bool {
+    (try stick.audit(drive.len(), { (at: u64, len: u64) -> Option<Vec<u8>> => read_drive(drive, at, len) })).is_ok()
+}
+
+test "the smallest drive an image asks for holds it, and one a megabyte smaller does not" {
+    provide { std.sys.Host } {
+        let .Some(contents) = survey(windisc.iso(windisc.windows_files(install_wim(0)), .Plain), Limits {})? else { fail failed_audit() }
+        let needed = contents.needed_bytes()
+        assert lay_out(contents, needed).is_some()
+        assert lay_out(contents, needed - MEBIBYTE).is_none()
+    }
+}
+
+test "the smallest drive for a hundred thousand files is found without laying them out again and again" {
+    let items = [Item { size: 33_000, naming: Naming { short: Vec.filled(SHORT_LEN, 'A'), long: [] }, body: .Copied([]), ..folder_item("a") } for _ in 0..100_000u64]
+    items[0] = folder_item("")
+    let contents = Contents { items: move items, splits: [] }
+    provide { std.sys.Host } {
+        let begun = std.sys.Clock.now()
+        let needed = contents.needed_bytes()
+        assert std.sys.Clock.now() - begun < 3_000_000_000
+        assert lay_out(contents, needed).is_some() && lay_out(contents, needed - MEBIBYTE).is_none()
+    }
+}
+
+test "a file name without the byte that evens it out is read, not cut past its end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let fd = save(dir.path(), [0])?
+        defer std.sys.Fs.close_quiet(move fd)
+        let record: Vec<u8> = Vec.filled(RECORD_HEAD + 4, 'A')
+        record[32] = 4
+        assert rock_ridge_name(fd, 1, record, mut Allowance {})?.is_none()
+    }
+}
+
+test "big drives get big clusters and a partition that fills them" {
+    let contents = Contents { items: [folder_item("")], splits: [] }
+    let gibibyte = 1024 * MEBIBYTE
+    for size in [4 * gibibyte, 8 * gibibyte, 64 * gibibyte, 2000 * gibibyte] {
+        let .Some(layout) = lay_out(contents, size) else { assert false; return }
+        assert layout.per_cluster <= 64 && layout.clusters >= FEWEST_CLUSTERS && layout.clusters < 0x0fff_fff0
+        assert (layout.clusters + 2) * 4 <= layout.table * SECTOR
+        assert layout.reserved < 65_536 && layout.place_of(FIRST_CLUSTER) % MEBIBYTE == 0
+        assert layout.sectors * SECTOR + PARTITION_AT + TABLE_SECTORS * SECTOR <= size
+        assert size > MAX_PARTITION || size - layout.sectors * SECTOR < 3 * MEBIBYTE
+    }
+}
+
+priv fn folder_item(name: str) -> Item {
+    Item { name: name.clone(), parent: 0, size: 0, stamp: LABEL_DATE, naming: Naming { short: [], long: [] }, body: .Folder }
+}
+
+priv fn short_of(name: str, mut names: ShortNames) -> str {
+    match name_for(name, mut names) {
+        .Some(naming) => "${std.text.from_utf8_lossy(naming.short)}:${naming.long.len()}"
+        .None => "refused"
+    }
+}
+
+test "short names stay unique and long names are kept only when they differ" {
+    let names = ShortNames {}
+    assert short_of("BOOTMGR", mut names) == "BOOTMGR    :0"
+    assert short_of("bootx64.efi", mut names) == "BOOTX64 EFI:11"
+    assert short_of("bootmgfw-long.efi", mut names) == "BOOTMG~1EFI:17"
+    assert short_of("bootmgfw-longer.efi", mut names) == "BOOTMG~2EFI:19"
+    assert short_of(".hidden", mut names) == "HIDDEN~1   :7"
+    assert short_of("💿.x", mut names) == "_~1     X  :4"
+    for name in ["", "ends with dot.", "ends with space ", "a:b", "a\\b", "tab\t", "x".repeat(256)] {
+        assert short_of(name, mut names) == "refused"
+    }
+}
+
+test "a name that is short already is never given to another file" {
+    let items = [folder_item(name) for name in ["", "abcdefghi.txt", "ABCDEF~1.TXT"]]
+    name_items(mut items)?
+    assert std.text.from_utf8_lossy(items[1].naming.short) == "ABCDEF~2TXT"
+    assert std.text.from_utf8_lossy(items[2].naming.short) == "ABCDEF~1TXT"
+}
+
+test "thousands of look-alike names are numbered without starting over" {
+    let items = [folder_item(if i == 0 { "" } else { "look-alike-$i.txt" }) for i in 0..60_000u64]
+    name_items(mut items)?
+    let seen: Set<str> = Set.new()
+    for i in 1..items.len() { assert seen.insert(std.text.from_utf8_lossy(items[i].naming.short)) }
+}
+
+test "folders nested deeper than any Windows disc has are refused" {
+    provide { std.sys.Host } {
+        for (depth, expected) in [(60u64, "accepted"), (70u64, DAMAGED)] {
+            let files = windisc.windows_files(windisc.noise(9_000, 1))
+            files.push(windisc.File { path: "${"d/".repeat(depth)}end.txt", bytes: [] })
+            assert refusal(windisc.iso(files, .Plain), Limits {})? == expected
+        }
+    }
+}
+
+test "a Windows disc whose UDF is of an unknown kind is read through its other names, or refused" {
+    provide { std.sys.Host } {
+        let odd = std.bytes.Bytes.from_vec(windisc.iso(windisc.windows_files(windisc.noise(2_000, 1)), .Plain))
+        let volumes = [at for at in 0..odd.len() / BLOCK if tag_of(odd.view_of()[at * BLOCK..]) == LOGICAL_VOLUME]
+        assert !volumes.is_empty()
+        for at in volumes {
+            odd.put_u32_le(at * BLOCK + 212, 4096)
+            reseal(mut odd, at * BLOCK)
+        }
+        assert refusal(odd.view_of(), Limits {})? == ODD_DISC
+    }
+}
+
+test "a WIM that would need hundreds of parts is refused as damaged" {
+    provide { std.sys.Host } {
+        let files = windisc.windows_files(windisc.wim([windisc.noise(9_000, i) for i in 0..250u64], 0))
+        assert refusal(windisc.iso(files, .Plain), Limits { whole: 2_000_000, part: 20_000 })? == DAMAGED
+    }
+}
+
+/// Makes the check byte of a changed descriptor right again.
+priv fn reseal(mut disc: std.bytes.Bytes, at: u64) {
+    let sum: u64 = 0
+    for i in 0..16u64 { if i != 4 { sum += disc.view_of()[at + i].to_u64() } }
+    disc.put_u16_le(at + 4, (disc.view_of()[at + 5].to_u16() << 8) | (sum & 0xff).to_u16())
+}
+
+test "files that claim more than any Windows image holds are refused instead of planned" {
+    provide { std.sys.Host } {
+        let image = windisc.iso([windisc.File { path: "efi/boot/bootx64.efi", bytes: windisc.noise(3_000, 1) }, windisc.File { path: "sources/boot.wim", bytes: [] }, windisc.File { path: "sources/install.wim", bytes: [] }], .Plain)
+        let sizes = [at for at in 0..image.len() / BLOCK if at > 257 && tag_of(image[at * BLOCK..]) == FILE_ENTRY && u32_at(image[at * BLOCK..], 56) == 3_000]
+        assert sizes.len() == 1
+        for claimed in [std.u64.MAX, 1u64 << 62, 1u64 << 40] {
+            let hurt = std.bytes.Bytes.from_vec(image.clone())
+            hurt.put_u64_le(sizes[0] * BLOCK + 56, claimed)
+            assert refusal(hurt.view_of(), Limits {})? == DAMAGED
+        }
+    }
+}
+
+test "a Windows ISO without UDF becomes a stick through Joliet or Rock Ridge names" {
+    provide { std.sys.Host } {
+        for names in [windisc.Names.Joliet, .RockRidge] {
+            let files = windisc.windows_files(install_wim(0))
+            let .Some(built) = build(windisc.rebuilt_iso(files, names), SMALL_LIMITS, DRIVE_BYTES)? else { fail failed_audit() }
+            for file in files { if file.path != "sources/install.wim" { assert file_on(built.drive, file.path)? == file.bytes } }
+            assert file_on(built.drive, "sources/install3.swm")?.len() > 0
+        }
+    }
+}
+
+test "a rebuilt Windows ISO is refused only when its names were cut or changed" {
+    provide { std.sys.Host } {
+        let full = windisc.windows_files(windisc.noise(2_000, 1))
+        assert refusal(windisc.rebuilt_iso(full, .CapitalsOnly), Limits {})? == CUT_NAMES
+        assert refusal(windisc.rebuilt_iso(with_extra(full, "x".repeat(64)), .Joliet), Limits {})? == CUT_NAMES
+        assert refusal(windisc.rebuilt_iso(with_extra(full, "x".repeat(64)), .RockRidge), Limits {})? == "accepted"
+        assert refusal(windisc.rebuilt_iso(with_extra(full, "x".repeat(80)), .Joliet), Limits {})? == "accepted"
+        assert refusal(windisc.rebuilt_iso(with_extra(full, "BOOT.WIM"), .Joliet), Limits {})? == CUT_NAMES
+        let linux = [windisc.File { path: "efi/boot/bootx64.efi", bytes: [] }, windisc.File { path: "sources/boot.wim.txt", bytes: [] }, windisc.File { path: "isolinux/install.wim", bytes: [] }]
+        assert refusal(windisc.rebuilt_iso(linux, .Joliet), Limits {})? == "not Windows"
+        let image = windisc.rebuilt_iso(full, .RockRidge)
+        for round in 0..120u64 {
+            let hurt = image.clone()
+            for hit in 0..5u64 {
+                let dice = std.hash.mix64(round * 10 + hit + 1)
+                hurt[16 * BLOCK + dice % (24 * BLOCK)] = (dice >> 40).to_u8()
+            }
+            let _ = refusal(hurt, Limits {})?
+        }
+    }
+}
+
+priv fn with_extra(files: [windisc.File], name: str) -> Vec<windisc.File> {
+    let all = [windisc.File { path: file.path.clone(), bytes: file.bytes.clone() } for file in files]
+    all.push(windisc.File { path: "sources/$name", bytes: [] })
+    all
+}
+
+test "the start of a disc shows whether it is a Windows one" {
+    let files = windisc.windows_files(windisc.noise(2_000, 1))
+    assert names_windows_files(windisc.iso(files, .Plain))
+    assert names_windows_files(windisc.iso(files, .FoldersApart))
+    assert names_windows_files(windisc.rebuilt_iso(files, .Joliet))
+    let guide = std.bytes.of_str("copy boot.wim and install.wim to the stick")
+    assert !names_windows_files(windisc.rebuilt_iso([windisc.File { path: "boot/grub.cfg", bytes: [] }], .Joliet))
+    assert !names_windows_files(windisc.iso([windisc.File { path: "readme.txt", bytes: guide }], .Plain))
+    assert !names_windows_files([])
+}
+
+test "an extra file is on the stick, checked byte by byte, and moves nothing else" {
+    provide { std.sys.Host } {
+        let files = windisc.windows_files(install_wim(0))
+        let answers = windisc.noise(70_000, 21)
+        for is_ntfs in [false, true] {
+            let (stick, drive) = with_extras(windisc.iso(files, .Plain), answers, Recipe { is_ntfs })?
+            assert passes(stick, drive)
+            if is_ntfs {
+                assert (try file_on(drive, "answers.xml")).is_err()
+            } else {
+                assert file_on(drive, "answers.xml")? == answers && file_on(drive, "empty.txt")?.is_empty()
+                for file in files { assert file_on(drive, file.path)? == file.bytes }
+            }
+            let hurt_at = std.bytes.find(drive, 0, drive.len(), answers[60_000..60_032])
+            drive[hurt_at] = drive[hurt_at] ^ 1
+            assert !passes(stick, drive)
+        }
+    }
+}
+
+/// A finished drive with `answers` and an empty file beside what is in `image`.
+priv fn with_extras(image: [u8], answers: Vec<u8>, recipe: Recipe) -> (Stick, Vec<u8>) needs { std.sys.Host } fails { std.sys.IoError, Unusable } {
+    let dir = std.r#test.TempDir.with_prefix("winstick")?
+    defer std.r#test.TempDir.close(move dir)?
+    let fd = save(dir.path(), image)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(contents) = recognise_within(fd, image.len(), Limits {})? else { fail failed_audit() }
+    assert contents.holds("efi/boot/bootx64.efi") && !contents.holds("answers.xml")
+    contents.put_file(ExtraFile { name: "answers.xml", bytes: answers.clone() })?
+    contents.put_file(ExtraFile { name: "empty.txt", bytes: [] })?
+    let stick = Stick.plan(move contents, 2 * DRIVE_BYTES, recipe)?
+    let drive: Vec<u8> = []
+    stick.stream(fd, { bytes =>
+        drive.push_bytes(bytes)
+        true
+    })?
+    drive.append_move(Vec.filled(2 * DRIVE_BYTES - drive.len(), 0u8))
+    finish(stick, mut drive)
+    (move stick, move drive)
+}
+
+test "a file put in place of one in the image keeps its name and place, on NTFS too" {
+    provide { std.sys.Host } {
+        let image = windisc.iso(windisc.windows_files(install_wim(0)), .Plain)
+        let .Some(contents) = survey(image, Limits {})? else { fail failed_audit() }
+        let before = contents.items.len()
+        contents.put_file(ExtraFile { name: "AUTORUN.INF", bytes: b"[autorun]" })?
+        contents.put_file(ExtraFile { name: "DRIVE.ICO", bytes: b"icon" })?
+        assert contents.items.len() == before + 1 && contents.find("autorun.inf").is_some()
+        assert (try contents.put_file(ExtraFile { name: "sources", bytes: [] })).is_err()
+    }
+}
+
+test "odd dates on a disc become dates that every file system can hold" {
+    for (year, wanted) in [(0u64, 1980u64), (1900, 1980), (1969, 1980), (2155, 2107), (65_535, 2107)] {
+        let odd = Stamp { year, month: 0, day: 0, hour: 99, minute: 99, second: 99 }
+        assert odd.ticks() == Stamp { year: wanted, month: 1, day: 1, hour: 23, minute: 59, second: 59 }.ticks()
+    }
+    assert Stamp { year: 1980, month: 1, day: 1, hour: 0, minute: 0, second: 0 }.ticks() == 119_600_064_000_000_000
+}
+
+priv fn huge_stick(is_mbr: bool) -> Stick fails { Unusable } {
+    let contents = Contents { items: [folder_item("")], splits: [] }
+    Stick.plan(move contents, 5_000_000_000_000, Recipe { is_mbr, is_ntfs: true, cluster_bytes: 65_536 })?
+}
+
+test "on a drive past the reach of an MBR, NTFS needs a GPT, and the check at the end notices a table that is too short" {
+    let .Err(problem) = try huge_stick(true) else { assert false; return }
+    assert problem.message == MBR_TOO_SHORT
+    let stick = huge_stick(false)?
+    let .Some(annex) = stick.annex else { assert false; return }
+    let place = stick.partition_places()[0]
+    assert place == (annex.first_sector, annex.sectors) && annex.sectors > 0x2_0000_0000
+    let written = partition_list(stick, b"seed")
+    assert std.bytes.load_u64_le(written, 32) == annex.first_sector && std.bytes.load_u64_le(written, 40) == annex.first_sector + annex.sectors - 1
+    stick.recipe.is_mbr = true
+    let sector = std.bytes.Bytes.zeroed(SECTOR)
+    let short = std.bytes.Bytes.from_vec(old_partition_entry(annex.first_sector, annex.sectors & 0xffff_ffff, NTFS_KIND, false))
+    put(mut sector, ENTRIES_AT, short.view_of())
+    put(mut sector, ENTRIES_AT + 16, old_partition_entry(PARTITION_AT / SECTOR, stick.layout.sectors, FAT32_KIND, false))
+    sector.put_u16_le(510, 0xaa55)
+    assert (try check_old_partition_table(stick, { (_at: u64, _len: u64) -> Option<Vec<u8>> => .Some(sector.view_of().to_vec()) })).is_err()
+}
+
+test "files that share one long list of parts soon use up what a disc may cost" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let fd = save(dir.path(), [0])?
+        defer std.sys.Fs.close_quiet(move fd)
+        let table = std.bytes.Bytes.new()
+        for i in 0..60_000u64 { table.push_u64_le(BLOCK | (1u64 << 30) | (i << 32)) }
+        let disc = Disc { size: 1u64 << 40, zones: [] }
+        let left = Allowance {}
+        let refused_at: u64 = 0
+        for round in 1..=20u64 {
+            if (try read_run_table(fd, disc, 0, table.view_of(), false, 60_000 * BLOCK, mut left)).is_ok() { continue }
+            refused_at = round
+            break
+        }
+        assert refused_at == 9
+    }
+}
+
+test "names that go on in circles soon use up what a disc may cost" {
+    provide { std.sys.Host } {
+        let goes_on = std.bytes.Bytes.zeroed(28)
+        put(mut goes_on, 0, b"CE\x1c\x01")
+        goes_on.put_u32_le(20, 4_000_000)
+        let image = std.bytes.Bytes.zeroed(4_100_000)
+        put(mut image, 0, goes_on.view_of())
+        let dir = std.r#test.TempDir.with_prefix("winstick")?
+        defer std.r#test.TempDir.close(move dir)?
+        let fd = save(dir.path(), image.view_of())?
+        defer std.sys.Fs.close_quiet(move fd)
+        let record = std.bytes.Bytes.zeroed(RECORD_HEAD + 1)
+        put(mut record, 32, [1u8])
+        record.push_bytes(goes_on.view_of())
+        let left = Allowance {}
+        assert rock_ridge_name(fd, image.len(), record.view_of(), mut left)?.is_none()
+        assert (try rock_ridge_name(fd, image.len(), record.view_of(), mut left)).is_err()
+    }
+}

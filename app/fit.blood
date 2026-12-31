@@ -1,0 +1,94 @@
+namespace app
+
+/// Where a text that is too long loses characters.
+@derive(Copy, Eq)
+pub enum Cut { Middle, End }
+
+/// The byte offset just past the graphemes of `s[from..]` that fit in `cells`.
+priv fn advance(s: str, from: u64, cells: u64) -> u64 {
+    let at = from
+    let used: u64 = 0
+    while at < s.len() {
+        let next = std.text.next_grapheme(s, at)
+        used += std.text.str_width_range(s, at, next)
+        if used > cells { return at }
+        at = next
+    }
+    at
+}
+
+/// The byte offset where the last `cells` cells of `s` begin.
+priv fn retreat(s: str, cells: u64) -> u64 {
+    let at = s.len()
+    let used: u64 = 0
+    while at > 0 {
+        let before = std.text.prev_grapheme(s, at)
+        used += std.text.str_width_range(s, before, at)
+        if used > cells { return at }
+        at = before
+    }
+    at
+}
+
+priv const JOINER: str = "\u{200d}"
+
+/// `s` up to `at`. An Arabic letter cut from its neighbour keeps its connected shape.
+priv fn head_of(s: str, at: u64) -> str {
+    let end = before_ligature(s, at)
+    if cuts_a_join(s, end) { "${s[0..end]}$JOINER" } else { s[0..end].clone() }
+}
+
+/// `s` from `at` on, the counterpart of `head_of`.
+priv fn tail_of(s: str, at: u64) -> str {
+    let from = if before_ligature(s, at) == at { at } else { std.text.next_grapheme(s, at) }
+    if cuts_a_join(s, from) { "$JOINER${s[from..s.len()]}" } else { s[from..s.len()].clone() }
+}
+
+/// `s` in at most `cells` cells, with `…` where something was taken out.
+pub fn shorten(s: str, cells: u64, cut: Cut) -> str {
+    if s.str_width() <= cells { return s.clone() }
+    if cells <= 1 { return "…" }
+    let room = cells - 1
+    match cut {
+        .End => "${head_of(s, advance(s, 0, room))}…"
+        .Middle => {
+            let tail = room / 2
+            "${head_of(s, advance(s, 0, room - tail))}…${tail_of(s, retreat(s, tail))}"
+        }
+    }
+}
+
+priv fn may_break_after(b: u8) -> bool { b == ' ' || b == '-' || b == '_' || b == '/' }
+
+/// Splits `s` into lines of at most `cells` cells, at spaces and joints where it can.
+pub fn split_lines(s: str, cells: u64) -> Vec<str> {
+    let width = if cells == 0 { 1 } else { cells }
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let end = advance(s, at, width)
+        if end == at { end = std.text.next_grapheme(s, at) }
+        if end < s.len() {
+            let joint = end
+            while joint > at + (end - at) / 3 && !may_break_after(s.byte(joint - 1)) { joint -= 1 }
+            if may_break_after(s.byte(joint - 1)) { end = joint }
+        }
+        end = std.num.max(before_ligature(s, end), std.text.next_grapheme(s, at))
+        let lead = if cuts_a_join(s, at) { JOINER } else { "" }
+        let trail = if cuts_a_join(s, end) { JOINER } else { "" }
+        lines.push("$lead${s[at..end].trim()}$trail")
+        at = end
+    }
+    lines
+}
+
+/// Splits `s` like `split_lines`, taking characters out at `cut` until it needs at most `max_lines`.
+pub fn fold(s: str, cells: u64, max_lines: u64, cut: Cut) -> Vec<str> {
+    let lines = split_lines(s, cells)
+    let budget = cells * max_lines
+    while lines.len() > max_lines && budget > 1 {
+        budget -= 1
+        lines = split_lines(shorten(s, budget, cut), cells)
+    }
+    lines
+}

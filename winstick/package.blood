@@ -1,0 +1,5 @@
+Package {
+    name: "winstick"
+    deps: [Dep { name: "ntfs" }]
+    test_deps: [Dep { name: "windisc" }]
+}

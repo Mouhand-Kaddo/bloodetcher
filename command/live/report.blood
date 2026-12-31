@@ -1,0 +1,215 @@
+/// What stays in the scrollback, and what the short commands print for a person at a terminal.
+namespace command
+
+priv const WIDEST_REPORT: u64 = 100
+
+priv fn render_all(lines: [Line], look: Look) -> str {
+    let out = ""
+    for line in lines { out.push("${line.render(look)}\n") }
+    out
+}
+
+priv fn new_dashboard(plan: Plan, hint: str) -> Dashboard {
+    Dashboard {
+        task: plan.task, drives: [drive.clone() for drive in plan.drives], verify: plan.verify && !(plan.task is .Format), eject: plan.eject, hint: hint.clone()
+        image: if plan.image is .Some(image) { tame(image.name) } else if plan.task is .Save { "into ${tame(base_name(plan.file))}" } else { "Everything on it goes" }
+    }
+}
+
+/// Takes in how far the writer is.
+pub fn Dashboard.follow(mut view: Dashboard, mut board: Board, now_ns: u64) {
+    board.advance(now_ns)
+    if board.started_ns is .Some(since) { view.seconds = now_ns.saturating_sub(since) / NS_PER_SECOND }
+    if view.phase is .Waiting && board.has_heard() { view.phase = .Running }
+}
+
+pub fn Dashboard.finish(mut view: Dashboard, board: Board, warnings: [str]) {
+    view.phase = .Over
+    view.is_asking = false
+    view.warnings = warnings.to_vec()
+    if board.ending is .Some(ending) { view.seconds = ending.seconds }
+    for i in 0..board.tracks.len() { if board.tracks[i].stage is .Failed && !(board.tracks[view.focus].stage is .Failed) { view.focus = i } }
+}
+
+/// The result in a few rows, for the scrollback.
+pub fn Dashboard.summary(view: Dashboard, board: Board, columns: u64) -> Vec<Line> {
+    let (first, second, third, paint) = view.verdict_words(board.tracks)
+    let end = columns - 2
+    let lines: Vec<Line> = [Line {}]
+    let head = report_line("◆", ACCENT)
+    head.add(first, paint)
+    let has_room = head.width + 2 + cells(tame(second)) <= end
+    if has_room {
+        head.add("  ", TEXT)
+        head.add_foreign(second, end - head.width, STRONG)
+    }
+    lines.push(head)
+    if !has_room { add_wrapped(mut lines, second, STRONG, columns) }
+    if !third.is_empty() && board.count(.Failed) == 0 { add_wrapped(mut lines, third, TEXT, columns) }
+    lines.push(Line {})
+    for i in 0..board.tracks.len() {
+        let track = board.tracks[i]
+        let line = report_line(match track.stage {
+            .Done => "✓"
+            .Failed => "✗"
+            _ => "!"
+        }, stage_paint(track.stage))
+        let node = clip(tame(node_name(view.drives[i])), 10)
+        let outcome = outcome_text(track, view)
+        let after = cells(node) + cells(outcome) + 4
+        line.add_foreign(track.name, end.saturating_sub(line.width + after), STRONG)
+        if columns >= 80 { line.to(44) }
+        line.to(line.width + 2)
+        line.add_foreign(node, cells(node), QUIET)
+        line.to(line.width + 2)
+        line.add(clip(outcome, columns.saturating_sub(line.width + 1)), if track.stage is .Done { TEXT } else { stage_paint(track.stage) })
+        lines.push(line)
+        if track.stage is .Failed { add_wrapped(mut lines, track.message, TEXT, columns) }
+    }
+    for warning in view.warnings { add_wrapped(mut lines, warning, CAUTION, columns) }
+    lines.push(Line {})
+    if view.task is .Write { add_wrapped(mut lines, view.image, QUIET, columns) }
+    if !board.digest.is_empty() { add_wrapped(mut lines, "BLAKE3 ${board.digest}", QUIET, columns) }
+    if !board.digest.is_empty() || view.task is .Write { lines.push(Line {}) }
+    lines
+}
+
+priv fn outcome_text(track: Track, view: Dashboard) -> str {
+    match track.stage {
+        .Done => {
+            let speed = if track.history.wrote.count > 0 { ", ${speed_text(track.history.wrote.average())}" } else { "" }
+            "${duration_text(track.seconds)}$speed"
+        }
+        .Failed => "failed after ${duration_text(track.seconds)}"
+        _ => "stopped after ${duration_text(track.seconds)}"
+    }
+}
+
+priv fn report_line(mark: str, paint: Paint) -> Line {
+    let line = Line {}
+    line.to(2)
+    line.add(mark, paint)
+    line.to(4)
+    line
+}
+
+priv fn add_wrapped(mut lines: Vec<Line>, raw: str, paint: Paint, columns: u64) {
+    for text in wrap(tame(raw), columns - 6) {
+        let line = report_line(" ", TEXT)
+        line.add_foreign(text, columns - 5, paint)
+        lines.push(line)
+    }
+}
+
+/// A long value in full, so that it can be copied, even when the terminal has to break it.
+priv fn add_whole(mut lines: Vec<Line>, name: str, raw: str) {
+    let line = report_line(" ", TEXT)
+    line.add(name, QUIET)
+    line.to(15)
+    line.add_foreign(raw, std.u64.MAX, TEXT)
+    lines.push(line)
+}
+
+/// How wide a report may be, or `.None` when nobody is looking at a terminal.
+priv fn report_columns() -> Option<u64> needs { std.sys.Stdio, std.sys.Env, Terminal } {
+    if !std.sys.Stdio.is_tty(1) || std.sys.Env.var("TERM") == .Some("dumb") { return .None }
+    .Some(std.num.min(Terminal.size().0, WIDEST_REPORT))
+}
+
+priv fn drives_report(found: [etch.Drive], image: Option<etch.Image>, ports: [str], hidden: u64, columns: u64) -> Vec<Line> {
+    let lines: Vec<Line> = [Line {}]
+    if found.is_empty() {
+        let line = report_line("◆", ACCENT)
+        line.add(clip("No drives to write to. Plug one in and try again.", columns - 5), STRONG)
+        lines.push(line)
+        lines.push(Line {})
+    }
+    for i in 0..found.len() {
+        let drive = found[i]
+        let row = DriveRow { drive: drive.clone(), name: drive_name(drive), key: "", port: ports[i].clone(), concerns: drives.concerns(drive, image) }
+        let is_open = row.is_open()
+        let first = report_line(if is_open { "●" } else { "×" }, if is_open { ACCENT } else { QUIET })
+        first.add_foreign(row.name, columns - 16, if is_open { STRONG } else { QUIET })
+        first.add_ending_at(columns - 2, if drive.size == 0 { "" } else { size_text(drive.size) }, if is_open { STRONG } else { QUIET })
+        lines.push(first)
+        let path = report_line(" ", TEXT)
+        path.add_foreign(drive.path, std.u64.MAX, TEXT)
+        lines.push(path)
+        let what = std.text.join([concern_words(concern) for concern in row.concerns], ", ")
+        let kept = if row.concerns.is_empty() { contents_text(drive) } else { what.clone() }
+        let port = if row.port.is_empty() { "" } else { "USB port ${row.port}, " }
+        add_wrapped(mut lines, if is_open { if port.is_empty() { "${std.text.upper(kept[0..1])}${kept[1..kept.len()]}" } else { "$port$kept" } } else { "Cannot be written: $what" }, if is_open && !row.concerns.is_empty() { CAUTION } else { QUIET }, columns)
+        lines.push(Line {})
+    }
+    if hidden > 0 {
+        add_wrapped(mut lines, "$hidden in use by this computer not shown. Add --all to see them.", QUIET, columns)
+        lines.push(Line {})
+    }
+    lines
+}
+
+priv fn image_report(image: etch.Image, checksum: Option<Checksum>, digests: Option<Digests>, beside: Option<str>, columns: u64) -> Vec<Line> {
+    let lines: Vec<Line> = [Line {}]
+    let head = report_line("◆", ACCENT)
+    head.add_foreign(image.name, columns - 6, STRONG)
+    lines.push(head)
+    let size = size_text(image.packed_size)
+    add_fact(mut lines, "Size", if image.packing is .Raw { size } else { "$size ${packing_name(image.packing)}, ${if image.unpacked_size is .Some(bytes) { "${size_text(bytes)} unpacked" } else { "unpacked size unknown" }}" }, TEXT, columns)
+    add_fact(mut lines, "Makes", if image.windows { "A Windows install stick. ${etch.starts_text(image, etch.Layout {})}".trim().clone() } else if image.bootable { "A stick that looks like it starts a computer" } else { "Has no boot signature, so it may not start a computer" }, if image.bootable { TEXT } else { CAUTION }, columns)
+    if checksum is .Some(known) { add_fact(mut lines, "Checksum", "✓ matches ${algorithm_name(known.algorithm)}", BONE, columns) }
+    add_whole(mut lines, "File", image.path)
+    if digests is .Some(all) {
+        lines.push(Line {})
+        add_whole(mut lines, "MD5", all.md5)
+        add_whole(mut lines, "SHA-1", all.sha1)
+        add_whole(mut lines, "SHA-256", all.sha256)
+        add_whole(mut lines, "SHA-512", all.sha512)
+    }
+    lines.push(Line {})
+    if beside is .Some(path) { add_advice(mut lines, "${base_name(path)} lies beside the image. To check the image against it, add --checksum-file", path, columns) }
+    lines
+}
+
+priv fn add_fact(mut lines: Vec<Line>, name: str, value: str, paint: Paint, columns: u64) {
+    let is_first = true
+    for text in wrap(tame(value), columns - 17) {
+        let line = report_line(" ", TEXT)
+        if is_first { line.add(name, QUIET) }
+        is_first = false
+        line.to(15)
+        line.add_foreign(text, columns - 16, paint)
+        lines.push(line)
+    }
+}
+
+/// A sentence with something to copy on its own row.
+priv fn add_advice(mut lines: Vec<Line>, advice: str, whole: str, columns: u64) {
+    add_wrapped(mut lines, advice, QUIET, columns)
+    let line = report_line(" ", TEXT)
+    line.add_foreign(whole, std.u64.MAX, STRONG)
+    lines.push(line)
+    lines.push(Line {})
+}
+
+/// The plan for a person: what is lost, what happens, and how to go ahead.
+priv fn plan_report(plan: Plan, columns: u64) -> Vec<Line> {
+    let lines: Vec<Line> = [Line {}]
+    let head = report_line("◆", ACCENT)
+    let these = if plan.drives.len() == 1 { "this drive" } else { "these ${plan.drives.len()} drives" }
+    head.add(if plan.task is .Save { "This copies the drive and leaves it as it is" } else { clip("This erases everything on $these", columns - 6) }, STRONG)
+    lines.push(head)
+    lines.push(Line {})
+    let body: Vec<Line> = []
+    add_plan_body(mut body, plan, columns - 2, 1000, true)
+    for line in body {
+        let shifted = Line {}
+        shifted.to(if columns - 2 >= WIDE_ENOUGH { 2 } else { 3 })
+        shifted.append(line)
+        lines.push(shifted)
+    }
+    lines.push(Line {})
+    if plan.checksum_beside is .Some(path) { add_advice(mut lines, "${base_name(path)} lies beside the image. To check the image against it, add --checksum-file", path, columns) }
+    add_wrapped(mut lines, plan.next_step(), QUIET, columns)
+    lines.push(Line {})
+    lines
+}

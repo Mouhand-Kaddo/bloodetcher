@@ -1,0 +1,79 @@
+namespace drives
+
+priv fn usb_disk() -> Disk {
+    Disk {
+        number: 2, bus: 7, vendor: "TOSHIBA", product: "TransMemory", serial: " FEFF ", size: 30_953_963_520, removable_media: true
+        read_only: false, system: false, mounts: [r#"E:\"#], arrival: 1_000, media_changes: 3, sector: 512
+    }
+}
+
+test "a USB stick comes back from the listing as a drive to pick" {
+    let found = parse_disks(encode_disks([usb_disk()]))?
+    assert found.len() == 1
+    let drive = found[0].clone()
+    assert drive.path == r#"\\.\PhysicalDrive2"# && drive.vendor == "TOSHIBA" && drive.model == "TransMemory" && drive.serial == "FEFF"
+    assert drive.transport == "usb" && drive.removable && !drive.system && !drive.practice
+    assert drive.mounts == [r#"E:\"#] && drive.sequence == 1_003
+    assert concerns(drive, .None).is_empty()
+}
+
+test "built-in and virtual disks are never removable, whatever they claim" {
+    for bus in [0u32, 1, 2, 3, 6, 8, 9, 10, 11, 14, 15, 16, 17, 19, 99] {
+        assert !to_windows_drive(Disk { bus, ..usb_disk() }).removable
+    }
+    for bus in [4u32, 7, 12, 13] { assert to_windows_drive(Disk { bus, ..usb_disk() }).removable }
+    assert !to_windows_drive(Disk { bus: 13, removable_media: false, ..usb_disk() }).removable
+}
+
+test "a system disk blocks writing even when it is plugged in over USB" {
+    let drive = to_windows_drive(Disk { system: true, ..usb_disk() })
+    let target = etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
+    assert concerns(drive, .None) == [.System] && (try confirm(target, [drive])).is_err()
+}
+
+test "a re-plugged stick or a changed card is refused" {
+    let drive = to_windows_drive(usb_disk())
+    let target = etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
+    assert confirm(target, [drive.clone()])? == drive
+    assert (try confirm(target, [to_windows_drive(Disk { arrival: 2_000, ..usb_disk() })])).is_err()
+    assert (try confirm(target, [to_windows_drive(Disk { media_changes: 4, ..usb_disk() })])).is_err()
+    assert (try confirm(target, [to_windows_drive(Disk { number: 3, ..usb_disk() })])).is_err()
+}
+
+test "empty readers stay visible and empty built-in slots do not" {
+    let empty = Disk { size: 0, ..usb_disk() }
+    let found = parse_disks(encode_disks([empty, Disk { bus: 11, size: 0, ..usb_disk() }]))?
+    assert found.len() == 1 && concerns(found[0], .None) == [.NoMedia]
+    assert (try parse_disks("not json")).is_err()
+}
+
+test "only the exact path of a disk names one" {
+    assert disk_number(disk_path(0)) == .Some(0) && disk_number(disk_path(17)) == .Some(17)
+    for wrong in ["", "2", r#"\\.\PhysicalDrive"#, r#"\\.\PhysicalDrive02"#, r#"\\.\PhysicalDrive+2"#, r#"\\.\PhysicalDrive2\"#, r#"\\.\physicaldrive2"#, r#"\\.\PhysicalDrive9999999999999999999999"#, r#"\\.\C:"#, "/dev/sda"] {
+        assert disk_number(wrong).is_none()
+    }
+}
+
+test "an image is found on a drive letter in any spelling" {
+    let drive = to_windows_drive(usb_disk())
+    for path in [r#"E:\a.img"#, r#"e:\deep\a.img"#, "E:/a.img", r#"E:\x\..\a.img"#] {
+        assert concerns(drive, .Some(image_at(path, 1, .None))) == [.HoldsImage]
+    }
+    assert concerns(drive, .Some(image_at(r#"C:\E\a.img"#, 1, .None))).is_empty()
+}
+
+@target(os: "windows")
+test "eject refuses system and built-in disks before it asks Windows" {
+    provide { Rehearsal, FakeProcess } {
+        let drive = to_windows_drive(usb_disk())
+        assert (try eject(etch.Drive { system: true, ..drive.clone() })).is_err()
+        assert (try eject(etch.Drive { removable: false, ..drive.clone() })).is_err()
+        assert (try eject(etch.Drive { path: "--all", ..drive.clone() })).is_err()
+        assert (try unmount(etch.Drive { system: true, ..drive.clone() })).is_err()
+        assert Script.calls().is_empty()
+        eject(drive)?
+        assert Script.calls()[0].ends_with(r#"|--eject-disk|\\.\PhysicalDrive2"#)
+        Script.prepare("--eject-disk", "", "")
+        assert (try eject(drive)) is .Err(refused) && refused.message.contains("still in use")
+    }
+}

@@ -1,0 +1,214 @@
+/// The colours of the terminal screens, for every kind of terminal and background.
+namespace command
+
+/// What a piece of text means. `Look` turns it into colours.
+@derive(Copy, Eq, Show)
+priv enum Ink {
+    Text
+    Quiet
+    Faint
+    Accent
+    Caution
+    Bone
+    /// Blood on its way to a drive, from 0, dark, to 255, bright.
+    Vein { level: u8 }
+    /// Bytes that were read back and match, from 0 to 255.
+    Proof { level: u8 }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Ground { Open, Raised, Track, Vein }
+
+@derive(Copy, Eq, Show)
+priv struct Paint { ink: Ink = .Text, ground: Ground = .Open, is_bold: bool = false }
+
+@derive(Copy, Eq, Show)
+priv enum Depth { Bare, Sixteen, Palette, True }
+
+@derive(Copy, Eq, Show)
+priv enum Backdrop { Unknown, Dark, Light }
+
+/// What this terminal can show.
+@derive(Copy, Eq, Show)
+pub struct Look { depth: Depth = .Bare, backdrop: Backdrop = .Unknown, has_unicode: bool = true, has_styles: bool = true, has_fine_blocks: bool = true }
+
+priv const TEXT: Paint = Paint {}
+priv const STRONG: Paint = Paint { is_bold: true }
+priv const QUIET: Paint = Paint { ink: .Quiet }
+priv const FAINT: Paint = Paint { ink: .Faint }
+priv const ACCENT: Paint = Paint { ink: .Accent, is_bold: true }
+priv const CAUTION: Paint = Paint { ink: .Caution }
+priv const BONE: Paint = Paint { ink: .Bone, is_bold: true }
+
+/// The look for this terminal, or a plain one when standard output is not a terminal.
+priv fn look_here() -> Look needs { std.sys.Env, std.sys.Stdio } {
+    let term = std.sys.Env.var("TERM") ?? ""
+    if !std.sys.Stdio.is_tty(1) || term == "dumb" { return Look { has_styles: false } }
+    if std.os.target() is .Windows && term.is_empty() {
+        return Look { depth: if std.sys.Env.var_non_empty("NO_COLOR").is_some() { .Bare } else { .True }, backdrop: backdrop_here(), has_fine_blocks: draws_fine_blocks() }
+    }
+    Look { depth: depth_here(term), backdrop: backdrop_here(), has_unicode: speaks_unicode() && term != "linux" }
+}
+
+/// The classic console window of Windows draws only what its font holds, which are half blocks and no eighths.
+priv fn draws_fine_blocks() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("WT_SESSION").is_some() || std.sys.Env.var_non_empty("TERM_PROGRAM").is_some()
+}
+
+priv fn depth_here(term: str) -> Depth needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("NO_COLOR").is_some() { return .Bare }
+    let claimed = std.sys.Env.var("COLORTERM") ?? ""
+    if claimed == "truecolor" || claimed == "24bit" || term.ends_with("-direct") { return .True }
+    if term.contains("256color") { .Palette } else { .Sixteen }
+}
+
+priv fn backdrop_here() -> Backdrop needs { std.sys.Env } {
+    let told = std.sys.Env.var("COLORFGBG") ?? ""
+    if told.is_empty() { return .Unknown }
+    if told.ends_with(";15") || told.ends_with(";7") { .Light } else { .Dark }
+}
+
+priv fn speaks_unicode() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if std.sys.Env.var_non_empty(name) is .Some(locale) {
+            let lower = std.text.ascii_lower_str(locale)
+            return lower.contains("utf-8") || lower.contains("utf8")
+        }
+    }
+    std.os.target() is .Windows
+}
+
+pub fn Look.has_colours(look: Look) -> bool { !(look.depth is .Bare) }
+
+/// The escape sequence that switches to `paint`.
+pub fn Look.start(look: Look, paint: Paint) -> str {
+    if !look.has_styles { return "" }
+    let codes = "\u{1b}[0"
+    if paint.is_bold { codes.push(";1") }
+    match look.depth {
+        .Bare => if paint.ground is .Raised && paint.is_bold { codes.push(";7") }
+        .Sixteen => {
+            codes.push(sixteen_ink(paint.ink))
+            if paint.ground is .Vein { codes.push(";41") }
+        }
+        .Palette | .True => {
+            if look.ramp_of(paint.ink) is .Some(index) {
+                codes.push(";38;5;$index")
+            } else if look.colour_of(paint.ink) is .Some(rgb) {
+                codes.push(";38;${look.code_of(rgb)}")
+            }
+            if look.depth is .Palette && paint.ground is .Vein { codes.push(";48;5;124") } else if look.ground_of(paint.ground) is .Some(rgb) { codes.push(";48;${look.code_of(rgb)}") }
+        }
+    }
+    codes.push("m")
+    codes
+}
+
+priv fn sixteen_ink(ink: Ink) -> str {
+    match ink {
+        .Text | .Bone | .Proof { .. } => ""
+        .Quiet | .Faint => ";90"
+        .Accent => ";91"
+        .Vein { .. } => ";31"
+        .Caution => ";33"
+    }
+}
+
+/// Text keeps the terminal's own colour until the background is known.
+pub fn Look.colour_of(look: Look, ink: Ink) -> Option<u32> {
+    if look.backdrop is .Light {
+        return .Some(match ink {
+            .Text => 0x2a211c
+            .Quiet => 0x75685c
+            .Faint => 0xcdc1b4
+            .Accent => 0xb3151c
+            .Caution => 0x8f5a12
+            .Bone => 0x4a3d34
+            .Vein { level } => blend(0xdb8584, 0xb3151c, level)
+            .Proof { level } => blend(0xa39586, 0x4a3d34, level)
+        })
+    }
+    let is_unknown = look.backdrop is .Unknown
+    match ink {
+        .Text => if is_unknown { .None } else { .Some(0xf0e8dc) }
+        .Quiet => .Some(if is_unknown { 0x8a7e72 } else { 0xa19485 })
+        .Faint => .Some(if is_unknown { 0x7a6e63 } else { 0x4a3e36 })
+        .Accent => .Some(if is_unknown { 0xd63a3f } else { 0xe5484d })
+        .Caution => .Some(if is_unknown { 0xb97c22 } else { 0xe0ac62 })
+        .Bone => .Some(if is_unknown { 0x9c8f80 } else { 0xe8dccb })
+        .Vein { level } => .Some(blend(0x8a1a1f, 0xe5484d, level))
+        .Proof { level } => .Some(blend(0x6d6057, 0xe8dccb, level))
+    }
+}
+
+/// Steps picked by hand for 256 colours, where the nearest match of a dark red is often purple.
+pub fn Look.ramp_of(look: Look, ink: Ink) -> Option<u32> {
+    if !(look.depth is .Palette) { return .None }
+    let is_light = look.backdrop is .Light
+    match ink {
+        .Vein { level } => .Some(if is_light { LIGHT_VEINS[step_of(level)] } else { DARK_VEINS[step_of(level)] })
+        .Proof { level } => .Some(if is_light { LIGHT_PROOFS[step_of(level)] } else { DARK_PROOFS[step_of(level)] })
+        _ => .None
+    }
+}
+
+priv const DARK_VEINS: [u32; 5] = [88, 124, 124, 160, 167]
+priv const LIGHT_VEINS: [u32; 5] = [174, 167, 167, 160, 124]
+priv const DARK_PROOFS: [u32; 5] = [242, 245, 248, 251, 254]
+priv const LIGHT_PROOFS: [u32; 5] = [247, 245, 243, 240, 238]
+
+priv fn step_of(level: u8) -> u64 { level.to_u64() * 5 / 256 }
+
+pub fn Look.ground_of(look: Look, ground: Ground) -> Option<u32> {
+    match (ground, look.backdrop) {
+        (.Open, _) => .None
+        (.Raised, .Light) => .Some(0xf2ebe1)
+        (.Raised, .Dark) => .Some(0x231c18)
+        (.Raised, .Unknown) => .None
+        (.Track, .Light) => .Some(0xe0d5c7)
+        (.Track, .Dark) => .Some(0x362c26)
+        (.Track, .Unknown) => .Some(0x4a3e36)
+        (.Vein, .Light) => .Some(0xc94a4c)
+        (.Vein, _) => .Some(0xa8262b)
+    }
+}
+
+pub fn Look.code_of(look: Look, rgb: u32) -> str {
+    let (r, g, b) = channels(rgb)
+    if look.depth is .True { "2;$r;$g;$b" } else { "5;${nearest_of_256(r, g, b)}" }
+}
+
+priv fn channels(rgb: u32) -> (u32, u32, u32) { ((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff) }
+
+priv fn blend(from: u32, to: u32, level: u8) -> u32 {
+    let (r, g, b) = channels(from)
+    let (r2, g2, b2) = channels(to)
+    let at = level.to_u32()
+    (mixed(r, r2, at) << 16) | (mixed(g, g2, at) << 8) | mixed(b, b2, at)
+}
+
+priv fn mixed(from: u32, to: u32, at: u32) -> u32 { (from * (255 - at) + to * at) / 255 }
+
+priv const CUBE_STEPS: [u32; 6] = [0, 95, 135, 175, 215, 255]
+
+priv fn nearest_of_256(r: u32, g: u32, b: u32) -> u32 {
+    let (x, y, z) = (nearest_step(r), nearest_step(g), nearest_step(b))
+    let in_cube = distance(r, g, b, CUBE_STEPS[x], CUBE_STEPS[y], CUBE_STEPS[z])
+    let mean = (r + g + b) / 3
+    let shade = std.num.min(mean.saturating_sub(3) / 10, 23)
+    let grey = 8 + shade * 10
+    if distance(r, g, b, grey, grey, grey) < in_cube { 232 + shade } else { 16 + (36 * x + 6 * y + z).to_u32() }
+}
+
+priv fn nearest_step(value: u32) -> u64 {
+    let best: u64 = 0
+    for i in 0..CUBE_STEPS.len() { if apart(value, CUBE_STEPS[i]) < apart(value, CUBE_STEPS[best]) { best = i } }
+    best
+}
+
+priv fn apart(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+
+priv fn distance(r: u32, g: u32, b: u32, r2: u32, g2: u32, b2: u32) -> u32 {
+    let (x, y, z) = (apart(r, r2), apart(g, g2), apart(b, b2))
+    x * x + y * y + z * z
+}

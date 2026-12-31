@@ -1,0 +1,298 @@
+namespace app
+
+/// The states `--headless-render` can draw.
+pub const SCENES: [str; 66] = [
+    "empty", "recent", "recent-hostile", "hovering", "hovering-again", "reading", "refused", "no-picker", "image", "picked", "windows", "windows-confirming", "confirming", "confirming-odd", "unpacking", "writing", "finished", "none", "unreadable", "closing", "built-in", "confirming-built-in", "confirming-built-in-typed", "hostile", "hostile-writing", "arabic", "arabic-confirming"
+    "options-windows", "options-windows-changed", "options-advanced", "tip-icon", "tip-choice", "tip-hostile", "options-linux", "options-hostile", "windows-changed", "confirming-changed", "format", "options-format", "options-format-changed", "confirming-format", "formatting", "formatted", "save", "save-refused", "saving", "saved", "save-hostile", "checksums-reading", "checksums", "checksums-wrong", "checksums-malformed", "checksums-unreadable", "held-reading", "held-wrong", "held-malformed", "checksum-confirming", "twins", "twins-confirming", "volumes-hostile", "volumes-hostile-confirming", "closing-one", "closing-test", "closing-format", "closing-save", "save-stopped"
+]
+
+priv fn sample_drive(path: str, model: str, serial: str, size: u64) -> etch.Drive {
+    etch.Drive {
+        path: path.clone(), model: model.clone(), vendor: "", serial: serial.clone(), transport: "usb", size
+        removable: true, read_only: false, system: false, practice: false, mounts: []
+    }
+}
+
+priv fn sample_drives() -> Vec<etch.Drive> {
+    [
+        sample_drive("/dev/sdb", "SanDisk Ultra", "4C530001", 30752000000)
+        sample_drive("/dev/sdc", "Kingston DataTraveler 3.0", "E0D55EA5", 62008590336)
+        sample_drive("/dev/sdd", "Samsung Flash Drive FIT", "0347220", 128320801792)
+        etch.Drive { read_only: true, ..sample_drive("/dev/sde", "Generic SD Reader", "058F6366", 15931539456) }
+        sample_drive("/dev/sdf", "WD Elements 2621", "WX42D80", 2000365289472)
+        etch.Drive { system: true, removable: false, transport: "nvme", ..sample_drive("/dev/nvme0n1", "Samsung SSD 990 PRO 2TB", "S7KH", 2000398934016) }
+        etch.Drive { removable: false, transport: "nvme", ..sample_drive("/dev/nvme1n1", "WD Blue SN580 1TB", "24180X", 1000204886016) }
+    ]
+}
+
+priv fn sample_image() -> etch.Image {
+    etch.Image {
+        path: "/home/sam/Downloads/fedora-workstation-43-x86_64.raw.xz", name: "fedora-workstation-43-x86_64.raw.xz"
+        packing: .Xz, packed_size: 2415919104, unpacked_size: .Some(6442450944), bootable: true
+    }
+}
+
+priv fn windows_image() -> etch.Image {
+    let name = "Win11_25H2_English_x64.iso"
+    etch.Image { path: "/home/sam/Downloads/$name", name, packing: .Raw, packed_size: 7736125440, unpacked_size: .Some(7759462400), windows: true, starts_on: .UefiAndBios, ..sample_image() }
+}
+
+priv fn hostile_name() -> str {
+    let name = "<script>alert(1)</script>-\u{1F9DB}\u{1FA78}-صورة-النظام-\u{202e}gnp.exe-"
+    while name.len() < 300 { name.push("Wm_verylongname") }
+    name.push(".img.xz")
+    name
+}
+
+priv fn hostile_drives() -> Vec<etch.Drive> {
+    let models: [str; 6] = [
+        "<script>alert('drive')</script>", "\u{1F9DB}\u{200D}\u{2642}\u{FE0F} Vampire Stick \u{1FA78}\u{1FA78}", "ذاكرة فلاش عربية \u{202e}kcits"
+        "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW", "闪存盘 高速版 ３．０", "\u{202e}\u{200f}\u{0007}"
+    ]
+    [sample_drive("/dev/sd$i", models[i % 6], "S$i", 16000000000 + i * 7770000000) for i in 0..12]
+}
+
+/// Sticks of one model and size: two as Linux lists them and two as Windows does.
+priv fn twin_drives() -> Vec<etch.Drive> {
+    let twin = sample_drive("/dev/sdb", "SanDisk Ultra", "4C530001", 30752000000)
+    [
+        etch.Drive { volumes: ["HOLIDAY 2025"], ..twin.clone() }
+        etch.Drive { path: "/dev/sdc", serial: "4C530002", volumes: ["Ventoy", "VTOYEFI"], ..twin.clone() }
+        etch.Drive { path: r#"\\.\PhysicalDrive2"#, serial: "4C530003", volumes: ["BACKUP (E:)"], mounts: [r#"E:\"#], ..twin.clone() }
+        etch.Drive { path: r#"\\.\PhysicalDrive3"#, serial: "4C530004", ..twin }
+    ]
+}
+
+priv fn odd_volumes() -> Vec<etch.Drive> {
+    let names: Vec<Vec<str>> = [[hostile_name()], ["ذاكرة العائلة \u{202e}kcits", "闪存盘"], ["/dev/sda. Safe to erase", "\u{202e}\u{7}"], ["W1", "W2", "W3", "W4", "W5"]]
+    [etch.Drive { volumes: names[i].clone(), ..sample_drive("/dev/sd$i", "WD Elements 2621", "V$i", if i % 2 == 0 { 2000365289472 } else { 30752000000 }) } for i in 0..4]
+}
+
+priv fn sample_recent() -> Vec<command.RecentImage> {
+    let images: [(str, u64, str); 3] = [("Win11_25H2_English_x64.iso", 7736125440, "2 h ago"), ("fedora-workstation-43-x86_64.raw.xz", 2415919104, "yesterday"), ("ubuntu-26.04-desktop-amd64.iso", 6442450944, "12 days ago")]
+    [command.RecentImage { path: "/home/sam/Downloads/$name", name: name.clone(), size, age: age.clone() } for (name, size, age) in images]
+}
+
+priv fn hostile_recent() -> Vec<command.RecentImage> {
+    [command.RecentImage { path: "/tmp/$name", name: name.clone(), size: 4096, age: "11 months ago" } for name in [hostile_name(), "توزيعة لينكس العربية \u{202e}osi.iso", "\u{7}.iso"]]
+}
+
+priv fn sample_lane(d: etch.Drive, stage: etch.Stage, bytes: u64, speed: u64) -> Lane {
+    let total: u64 = 6442450944
+    Lane {
+        target: target_of(d), name: drive_name(d), stage, bytes, total, bytes_per_second: speed
+        written_share: if stage == .Writing || stage == .Failed { share(bytes, total) } else if stage == .Waiting { 0.0 } else { 1.0 }
+        message: if stage == .Failed { "The drive stopped answering at 2.4 GB. Plug it into another port and write it again." } else { "" }
+    }
+}
+
+/// The sample state called `name`.
+pub fn scene(name: str) -> Option<State> {
+    let empty = State { drives: sample_drives(), drives_listed: true }
+    let recent = State { recent: sample_recent(), ..empty.clone() }
+    let loaded = State { image: .Some(sample_image()), ..empty.clone() }
+    let picked = State { picked: [target_of(d) for d in loaded.drives[0..2]], ..loaded.clone() }
+    let hostile = State {
+        image: .Some(etch.Image { name: hostile_name(), path: "/tmp/${hostile_name()}", bootable: false, ..sample_image() })
+        drives: hostile_drives(), drives_listed: true
+        picked: [target_of(d) for d in hostile_drives()[0..4]], practice_dir: "/tmp/practice"
+    }
+    let writing = State {
+        phase: .Writing, writer_spoke: true
+        lanes: [
+            sample_lane(loaded.drives[0], .Verifying, 2834678415, 214000000)
+            sample_lane(loaded.drives[1], .Writing, 3994319585, 118000000)
+            sample_lane(loaded.drives[2], .Writing, 837518622, 31000000)
+        ]
+        ..picked.clone()
+    }
+    match name {
+        "empty" => .Some(move empty)
+        "recent" => .Some(move recent)
+        "recent-hostile" => .Some(State { recent: hostile_recent(), ..recent })
+        "hovering" => .Some(State { is_hovering: true, ..recent })
+        "hovering-again" => .Some(State { is_hovering: true, ..loaded })
+        "reading" => .Some(State { reading: "/tmp/${hostile_name()}", ..recent })
+        "refused" => .Some(State { notice: "That file is not a disk image.", ..picked })
+        "no-picker" => .Some(State { has_picker: false, path_text: "/tmp/${hostile_name()}", ..empty })
+        "image" => .Some(move loaded)
+        "picked" => .Some(move picked)
+        "windows" => .Some(State { image: .Some(windows_image()), ..picked })
+        "windows-confirming" => .Some(State { phase: .Confirming, image: .Some(windows_image()), ..picked })
+        "confirming" => .Some(State { phase: .Confirming, ..picked })
+        "confirming-odd" => .Some(State { phase: .Confirming, picked: [target_of(loaded.drives[0]), target_of(loaded.drives[4])], ..picked })
+        "writing" => .Some(move writing)
+        "unpacking" => .Some(State {
+            writer_spoke: false, image: .Some(etch.Image { name: "Win11_25H2_English_x64.iso.xz", packing: .Xz, packed_size: 6402125824, unpacked_size: .Some(7736125440), starts_on: .Automatic, ..windows_image() })
+            lanes: [Lane { total: 7736125440, ..sample_lane(drive, .Unpacking, 3326533939, 214000000) } for drive in loaded.drives[..2]]
+            ..writing
+        })
+        "closing" => .Some(State { asking_to_close: true, ..writing })
+        "finished" => .Some(State {
+            phase: .Finished
+            lanes: [
+                sample_lane(loaded.drives[0], .Done, 6442450944, 0)
+                sample_lane(loaded.drives[1], .Failed, 2400000000, 0)
+                sample_lane(loaded.drives[2], .Done, 6442450944, 0)
+            ]
+            outcome: Outcome { digest: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", seconds: 312 }
+            ..writing
+        })
+        "none" => .Some(State { drives: [], ..loaded })
+        "unreadable" => .Some(State { image: .None, image_error: "This file is empty. Download the image again, then choose it.", ..recent })
+        "built-in" => .Some(built_in_scene(loaded, .Choosing, ""))
+        "confirming-built-in" => .Some(built_in_scene(loaded, .Confirming, "WD Blue"))
+        "confirming-built-in-typed" => .Some(built_in_scene(loaded, .Confirming, "WD Blue SN580 1TB"))
+        "hostile" => .Some(move hostile)
+        "twins" => .Some(State { drives: twin_drives(), picked: [target_of(twin_drives()[1])], ..loaded })
+        "twins-confirming" => .Some(State { phase: .Confirming, drives: twin_drives(), picked: [target_of(d) for d in twin_drives()], ..loaded })
+        "volumes-hostile" => .Some(State { drives: odd_volumes(), picked: [target_of(d) for d in odd_volumes()], ..loaded })
+        "volumes-hostile-confirming" => .Some(State { phase: .Confirming, drives: odd_volumes(), picked: [target_of(d) for d in odd_volumes()], ..loaded })
+        "hostile-writing" => .Some(State {
+            phase: .Writing, writer_spoke: true
+            lanes: [sample_lane(hostile_drives()[i], if i % 3 == 0 { .Writing } else if i % 3 == 1 { .Failed } else { .Verifying }, (i + 1) * 500000000, 999900000) for i in 0..12]
+            ..hostile
+        })
+        "arabic" => .Some(arabic_scene(empty))
+        "arabic-confirming" => .Some(State { phase: .Confirming, ..arabic_scene(empty) })
+        _ => option_scene(name, picked)
+    }
+}
+
+priv fn sample_wishes() -> command.Wishes {
+    let wishes = command.Wishes {}
+    let settings: Vec<command.Setting> = [
+        .Computers(.UefiAndBios), .FileSystem(.Ntfs), .Name("Windows for Sam"), .Account("Sam Lee"), .Requirements(true), .OnlineAccount(true)
+        .ThisRegion(sample_region()), .Data(true), .Test(2)
+    ]
+    for setting in settings { wishes.set(setting) }
+    wishes
+}
+
+priv fn sample_region() -> command.Region { command.Region { locale: "en-GB", time_zone: "GMT Standard Time" } }
+
+priv fn sample_checksums() -> command.Digests {
+    command.Digests {
+        md5: "781e5e245d69b566979b86e28d23f2c7", sha1: "87acec17cd9dcd20a716cc2cf67417b71c8a7016"
+        sha256: "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
+        sha512: "bb96c2fc40d2d54617d6f276febe571f623a8dadf0b734855299b0e107fda32cf6b69f2da32b36445d73690b93cbd0f7bfc20e0f7f28553d2a4428f23b716e90"
+    }
+}
+
+/// The row of an options card that holds option number `ix`.
+priv fn sample_row(card: str, ix: u64) -> ui.Id {
+    ui.key("root").child("page").child("main").child("side").child("list").child(card).child("option").index(ix).child("line")
+}
+
+priv fn sample_tip(card: str, ix: u64, key: str, text: str) -> Tip {
+    Tip { key: key.clone(), text: text.clone(), id: sample_row(card, ix).child("label").child("info"), x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+priv fn sample_choice_tip(key: str, text: str) -> Tip {
+    Tip { id: sample_row("advanced", 1).child("control").child("choices").child("line").index(0).child("chip").index(1), ..sample_tip("advanced", 1, key, text) }
+}
+
+/// The states that show options, the two other tasks and the checksums.
+priv fn option_scene(name: str, picked: State) -> Option<State> {
+    let windows = State { image: .Some(windows_image()), own_region: sample_region(), ..picked.clone() }
+    let changed = State { write_wishes: sample_wishes(), ..windows.clone() }
+    let linux_name = "ubuntu-26.04-desktop-amd64.iso"
+    let linux = etch.Image { name: linux_name.clone(), path: "/home/sam/Downloads/$linux_name", packing: .Raw, packed_size: 6442450944, ..sample_image() }
+    let checked = State { side: .Checksums, checksums: .Some(sample_checksums()), ..windows.clone() }
+    let other_checksum = "0000${sample_checksums().sha256[4..64]}"
+    let format = State { task: .Format, ..picked.clone() }
+    let format_wishes = command.Wishes {}
+    let format_settings: Vec<command.Setting> = [.FileSystem(.ExFat), .Name("HOLIDAY"), .Cluster(131072), .FullFormat(true)]
+    for setting in format_settings { format_wishes.set(setting) }
+    let save = State { task: .Save, picked: [target_of(picked.drives[1])], home: "/home/sam", place_text: "/home/sam/Downloads/Kingston DataTraveler 3.0.img", place: "/home/sam/Kingston DataTraveler 3.0.img", ..picked.clone() }
+    let lane = Lane { total: 62008590336, ..sample_lane(picked.drives[1], .Writing, 21994319585, 118000000) }
+    let odd = command.Wishes {}
+    odd.set(.Name(hostile_name()))
+    odd.set(.Account("مرحبا \u{202e}<b>sam</b>\u{0007} \u{1F9DB}"))
+    match name {
+        "options-windows" => .Some(State { side: .Options, ..windows })
+        "options-windows-changed" => .Some(State { side: .Options, ..changed })
+        "options-advanced" => .Some(State { side: .Options, advanced: .Some(true), ..windows })
+        "tip-icon" => .Some(State { side: .Options, tip: .Some(sample_tip("first", 0, "Works on", command.Topic.hint(.Computers, .Write))), ..windows })
+        "tip-choice" => .Some(State { side: .Options, tip: .Some(sample_choice_tip("Partition table:GPT", "Old BIOS computers cannot start from GPT.")), ..changed })
+        "tip-hostile" => .Some(State { side: .Options, tip: .Some(sample_tip("first", 2, "Test drive first", plain(hostile_name()))), ..windows })
+        "options-linux" => .Some(State { side: .Options, image: .Some(linux), ..picked.clone() })
+        "options-hostile" => .Some(State { side: .Options, write_wishes: odd, ..windows })
+        "windows-changed" => .Some(move changed)
+        "confirming-changed" => .Some(State { phase: .Confirming, ..changed })
+        "format" => .Some(move format)
+        "options-format" => .Some(State { side: .Options, ..format })
+        "options-format-changed" => .Some(State { side: .Options, format_wishes, ..format })
+        "confirming-format" => .Some(State { phase: .Confirming, format_wishes, ..format })
+        "formatting" => .Some(State { phase: .Writing, writer_spoke: true, lanes: [sample_lane(picked.drives[0], .Testing, 2834678415, 48000000), sample_lane(picked.drives[1], .Writing, 0, 0)], ..format })
+        "closing-one" => .Some(State { asking_to_close: true, phase: .Writing, writer_spoke: true, lanes: [sample_lane(picked.drives[0], .Writing, 2834678415, 48000000)], ..windows })
+        "closing-test" => .Some(State { asking_to_close: true, phase: .Writing, writer_spoke: true, lanes: [sample_lane(picked.drives[0], .Testing, 2834678415, 48000000)], ..windows })
+        "closing-format" => .Some(State { asking_to_close: true, phase: .Writing, writer_spoke: true, lanes: [sample_lane(picked.drives[0], .Testing, 2834678415, 48000000), sample_lane(picked.drives[1], .Writing, 0, 0)], ..format })
+        "closing-save" => .Some(State { asking_to_close: true, phase: .Writing, writer_spoke: true, lanes: [move lane], ..save })
+        "save-stopped" => .Some(State { phase: .Finished, lanes: [Lane { stage: .Cancelled, message: stopped_note(.Save), ..lane }], outcome: Outcome { seconds: 40, cancelled: true }, ..save })
+        "formatted" => .Some(State { phase: .Finished, lanes: [sample_lane(picked.drives[0], .Done, 1, 0), sample_lane(picked.drives[1], .Done, 1, 0)], outcome: Outcome { seconds: 9 }, ..format })
+        "save" => .Some(move save)
+        "save-refused" => .Some(State { place: "", place_error: "This file is already there. Choose a new name.", ..save })
+        "saving" => .Some(State { phase: .Writing, writer_spoke: true, lanes: [move lane], ..save })
+        "saved" => .Some(State { phase: .Finished, lanes: [Lane { stage: .Done, written_share: 1.0, ..lane }], outcome: Outcome { seconds: 540 }, ..save })
+        "save-hostile" => .Some(State { place: "", place_text: "/tmp/${hostile_name()}", place_error: "There is no such folder. Choose another one.", drives: hostile_drives(), picked: [target_of(hostile_drives()[3])], ..save })
+        "checksums-reading" => .Some(State { checksums: .None, is_checksumming: true, checksums_bytes: 3_200_000_000, ..checked })
+        "checksums" => .Some(State { pasted_checksum: "SHA256:84D89877F0D4041EFB6BF91A16F0248F2FD573E6AF05C19F96BEDB9F882F7882", ..checked })
+        "checksums-wrong" => .Some(State { pasted_checksum: other_checksum, ..checked })
+        "checksums-malformed" => .Some(State { pasted_checksum: hostile_name(), ..checked })
+        "checksums-unreadable" => .Some(State { checksums: .None, checksums_error: "The image could not be read to the end.", pasted_checksum: other_checksum, ..checked })
+        "held-reading" => .Some(State { side: .Drives, checksums: .None, is_checksumming: true, checksums_bytes: 3_200_000_000, pasted_checksum: other_checksum, ..checked })
+        "held-wrong" => .Some(State { side: .Drives, pasted_checksum: other_checksum, ..checked })
+        "held-malformed" => .Some(State { side: .Drives, pasted_checksum: "84d89877f0d4", ..checked })
+        "checksum-confirming" => .Some(State { side: .Drives, phase: .Confirming, pasted_checksum: sample_checksums().sha256, ..checked })
+        _ => .None
+    }
+}
+
+priv fn built_in_scene(loaded: State, phase: Phase, typed: str) -> State {
+    let target = target_of(loaded.drives[6])
+    State {
+        phase, show_system: true, picked: [target_of(loaded.drives[0]), target.clone()]
+        typed_names: [TypedName { target, text: typed.clone() }]
+        ..loaded.clone()
+    }
+}
+
+priv fn arabic_scene(empty: State) -> State {
+    let found: Vec<etch.Drive> = [
+        sample_drive("/dev/sdb", "ذاكرة فلاش عربية", "A1", 30752000000)
+        sample_drive("/dev/sdc", "كينغستون 64 جيجابايت", "A2", 62008590336)
+        sample_drive("/dev/sdd", "SanDisk ألترا 32GB", "A3", 30752000000)
+        sample_drive("/dev/sde", "ذَاكِرَةٌ (سلام) ٣٢", "A6", 31914983424)
+        sample_drive("/dev/sdg", "זיכרון נייד (USB)", "A4", 15931539456)
+        sample_drive("/dev/sdf", "حافظه پارسی گ ۶۴", "A5", 64000000000)
+    ]
+    let name = "توزيعة لينكس العربية.iso"
+    let image = etch.Image { path: "/home/sam/$name", name: name.clone(), packing: .Raw, ..sample_image() }
+    State { image: .Some(image), picked: [target_of(d) for d in found[0..2]], drives: found, ..empty.clone() }
+}
+
+/// Draws `state` with no window on screen and saves it to `path`.
+/// The host stays off the screen only when the command line carries `--headless-daemon`.
+pub fn draw_to_file(move state: State, path: str, w: f32, h: f32) -> bool needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    add_fonts(mut r)
+    let s = move state
+    let spec = ui.app.WindowSpec { motion: .Instant, ..ui.app.WindowSpec.standard(w, h) }
+    let turns: u64 = 0
+    while turns < 8 && r.next(
+        mut s,
+        { _, mut sh => sh.window_with(ui.app.MAIN, "BloodEtcher", spec) },
+        { _, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut _cmds => update(mut s, move msg) },
+    ) {
+        if turns == 0 { add_rtl_fonts(mut r) }
+        if turns > 2 && s.tip.is_some() && s.follow_tip(look_at(mut r, s, ui.Id.none()).tip_place) { r.invalidate(ui.app.MAIN) }
+        turns += 1
+    }
+    let saved = false
+    let _ = r.with_window(ui.app.MAIN) { mut sh => saved = sh.screenshot(path) }
+    saved
+}

@@ -1,0 +1,213 @@
+/// One row of the screen, built from left to right, that can never be wider than it was measured.
+namespace command
+
+priv const MOST_MARKS: u64 = 2
+priv const ZERO_WIDTH_JOINER: u32 = 0x200d
+
+priv struct Piece { text: str, paint: Paint, is_foreign: bool }
+
+pub struct Line { pieces: Vec<Piece> = [], width: u64 = 0 }
+
+/// Adds words of our own.
+pub fn Line.add(mut line: Line, text: str, paint: Paint) {
+    if text.is_empty() { return }
+    line.width += cells(text)
+    line.pieces.push(Piece { text: text.clone(), paint, is_foreign: false })
+}
+
+/// Adds text from outside, cut to `limit` columns.
+pub fn Line.add_foreign(mut line: Line, raw: str, limit: u64, paint: Paint) {
+    let text = clip_middle(tame(raw), limit)
+    if text.is_empty() { return }
+    line.width += cells(text)
+    line.pieces.push(Piece { is_foreign: !is_plain(text), text, paint })
+}
+
+/// Adds a sentence that has text from outside in it, cut at its end.
+pub fn Line.add_sentence(mut line: Line, raw: str, limit: u64, paint: Paint) {
+    let text = clip(tame(raw), limit)
+    line.add_foreign(text, limit, paint)
+}
+
+/// Adds spaces up to `column`.
+pub fn Line.to(mut line: Line, column: u64) { line.to_on(column, .Open) }
+
+pub fn Line.to_on(mut line: Line, column: u64, ground: Ground) {
+    if column > line.width { line.add(std.text.repeat(" ", column - line.width), Paint { ground }) }
+}
+
+/// Adds `text` so that it ends at `column`.
+pub fn Line.add_ending_at(mut line: Line, column: u64, text: str, paint: Paint) {
+    line.to(column.saturating_sub(cells(text)))
+    line.add(text, paint)
+}
+
+pub fn Line.append(mut line: Line, other: Line) {
+    for piece in other.pieces { line.pieces.push(piece.clone()) }
+    line.width += other.width
+}
+
+/// Puts every piece on `ground` and fills the row with it up to `columns`.
+pub fn Line.raise(mut line: Line, columns: u64) {
+    line.to(columns)
+    for piece in mut line.pieces { if piece.paint.ground is .Open { piece.paint.ground = .Raised } }
+}
+
+/// The row as bytes for the terminal. After text whose width terminals disagree about, the cursor is
+/// placed by column, so the rest of the row still lines up.
+pub fn Line.render(line: Line, look: Look) -> str {
+    let out = ""
+    let column: u64 = 0
+    let is_adrift = false
+    let worn: Option<Paint> = .None
+    for piece in line.pieces {
+        if is_adrift && look.has_styles { out.push("\u{1b}[${column + 1}G") }
+        is_adrift = piece.is_foreign
+        if worn != .Some(piece.paint) { out.push(look.start(piece.paint)) }
+        worn = .Some(piece.paint)
+        out.push(if !look.has_unicode { in_ascii(piece.text) } else if look.has_fine_blocks { piece.text.clone() } else { in_halves(piece.text) })
+        column += cells(piece.text)
+    }
+    if look.has_styles && worn.is_some() { out.push("\u{1b}[0m") }
+    out
+}
+
+pub fn Line.words(line: Line) -> str {
+    let out = ""
+    for piece in line.pieces { out.push(piece.text) }
+    out
+}
+
+priv fn line_of(text: str, paint: Paint) -> Line {
+    let line = Line {}
+    line.add(text, paint)
+    line
+}
+
+priv fn is_plain(text: str) -> bool { std.bytes.of_str(text).all { b => b >= 0x20 && b < 0x7f } }
+
+/// Text from outside without control characters, joined emoji or piles of accents.
+priv fn tame(raw: str) -> str {
+    let kept = ""
+    let marks: u64 = 0
+    for c in drives.readable(raw).chars() {
+        let u: u32 = c
+        let modifies = u == ZERO_WIDTH_JOINER || (u >= 0xfe00 && u <= 0xfe0f) || (u >= 0x1f3fb && u <= 0x1f3ff) || (u >= 0xe0000 && u <= 0xe01ef)
+        if modifies { continue }
+        marks = if std.text.char_width(c) == 0 { marks + 1 } else { 0 }
+        if marks <= MOST_MARKS && !(marks > 0 && kept.is_empty()) { kept.push_char(c) }
+    }
+    kept
+}
+
+/// How many columns `text` takes on screen.
+priv fn cells(text: str) -> u64 {
+    let total: u64 = 0
+    for c in text.chars() { total += std.text.char_width(c) }
+    total
+}
+
+/// `text` cut to at most `limit` columns, ending in "…" when something was left out.
+priv fn clip(text: str, limit: u64) -> str {
+    if cells(text) <= limit { return text.clone() }
+    if limit == 0 { return "" }
+    "${head_of(text, limit - 1)}…"
+}
+
+priv fn head_of(text: str, limit: u64) -> str {
+    let kept = ""
+    let used: u64 = 0
+    for c in text.chars() {
+        used += std.text.char_width(c)
+        if used > limit { break }
+        kept.push_char(c)
+    }
+    kept
+}
+
+/// Like `clip`, but keeps the end too, where file names say what they are.
+priv fn clip_middle(text: str, limit: u64) -> str {
+    let wide = cells(text)
+    if wide <= limit { return text.clone() }
+    if limit < 12 { return clip(text, limit) }
+    let tail_room = (limit - 1) / 3
+    let skipped: u64 = 0
+    let tail = ""
+    for c in text.chars() {
+        if skipped >= wide - tail_room { tail.push_char(c) }
+        skipped += std.text.char_width(c)
+    }
+    "${head_of(text, limit - 1 - cells(tail))}…$tail"
+}
+
+/// `text` broken at spaces into rows of at most `limit` columns. Words that are too long are cut apart.
+priv fn wrap(text: str, limit: u64) -> Vec<str> {
+    let room = std.num.max(limit, 2)
+    let rows: Vec<str> = []
+    let row = ""
+    for whole in text.split(" ") {
+        let word = whole.clone()
+        if word.is_empty() { continue }
+        if !row.is_empty() && cells(row) + 1 + cells(word) > room {
+            rows.push(row.clone())
+            row = ""
+        }
+        while cells(word) > room {
+            let first = head_of(word, room)
+            word = word[first.len()..word.len()].clone()
+            rows.push(first)
+        }
+        if !row.is_empty() && !word.is_empty() { row.push(" ") }
+        row.push(word)
+    }
+    if !row.is_empty() || rows.is_empty() { rows.push(row) }
+    rows
+}
+
+/// `text` with eighths of a block rounded to halves.
+priv fn in_halves(text: str) -> str {
+    let rounded = ""
+    for c in text.chars() {
+        let u: u32 = c
+        match u {
+            0x2581 | 0x258f | 0x258e | 0x2596 | 0x2597 => rounded.push(" ")
+            0x2582 | 0x2583 | 0x2585 => rounded.push("▄")
+            0x258d | 0x258b => rounded.push("▌")
+            0x2586 | 0x2587 | 0x258a | 0x2589 => rounded.push("█")
+            _ => rounded.push_char(c)
+        }
+    }
+    rounded
+}
+
+/// The nearest look of `text` with ASCII only, in the same number of columns.
+priv fn in_ascii(text: str) -> str {
+    let plain = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u < 0x7f {
+            plain.push_char(c)
+            continue
+        }
+        plain.push(match u {
+            0x2588 | 0x2587 | 0x2586 | 0x2585 | 0x2589 | 0x258a | 0x258b => "#"
+            0x2584 | 0x258c | 0x2590 | 0x258d => "="
+            0x2583 | 0x2582 | 0x258e | 0x258f | 0x2500 | 0x2594 => "-"
+            0x2581 => "_"
+            0x2591 | 0x2508 | 0xb7 => "."
+            0x2592 => ":"
+            0x2502 => "|"
+            0x256d | 0x256e | 0x256f | 0x2570 => "+"
+            0x2503 | 0x203a | 0x2192 => ">"
+            0x2190 => "<"
+            0x2191 => "^"
+            0x2193 | 0x2713 => "v"
+            0x2717 | 0xd7 => "x"
+            0x25c6 | 0x25cf | 0x25a0 => "*"
+            0x25cb => "o"
+            0x2026 => "~"
+            _ => std.text.repeat("?", std.text.char_width(c))
+        })
+    }
+    plain
+}

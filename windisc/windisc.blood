@@ -1,0 +1,384 @@
+/// Builds small Windows install images for tests, so that no real one is ever needed in the repository.
+namespace windisc
+
+priv const BLOCK: u64 = 2048
+priv const OLD_DESCRIPTOR_AT: u64 = 16
+priv const DESCRIPTORS_AT: u64 = 32
+priv const ANCHOR_AT: u64 = 256
+priv const PARTITION_AT: u64 = 257
+priv const EMBEDDED_UP_TO: u64 = 1000
+priv const WIM_HEADER: u64 = 208
+priv const WIM_ENTRY: u64 = 50
+
+/// A file on the disc, with its folders in `path`.
+pub struct File { pub path: str, pub bytes: Vec<u8> }
+
+/// How the disc stores its folders: beside the files, or in a file of their own as UDF 2.50 does.
+@derive(Copy, Eq, Show)
+pub enum Style { Plain, FoldersApart }
+
+priv struct Node { name: str, parent: u64, is_folder: bool, bytes: Vec<u8>, record: u64, listing_blocks: u64 }
+
+/// The files every Windows install image has, with `install` as its install.wim.
+pub fn windows_files(move install: Vec<u8>) -> Vec<File> {
+    [
+        File { path: "bootmgr", bytes: noise(40_100, 8) }
+        File { path: "bootmgr.efi", bytes: noise(5_000, 1) }
+        File { path: "boot/bcd", bytes: noise(16_384, 9) }
+        File { path: "setup.exe", bytes: noise(100, 2) }
+        File { path: "autorun.inf", bytes: [] }
+        File { path: "efi/boot/bootx64.efi", bytes: noise(70_000, 3) }
+        File { path: "efi/microsoft/boot/BCD", bytes: noise(16_384, 4) }
+        File { path: "sources/boot.wim", bytes: noise(1_500_000, 5) }
+        File { path: "sources/install.wim", bytes: move install }
+        File { path: "sources/a rather long name, with ünïcode 💿.dll", bytes: noise(3_000, 6) }
+        File { path: "sources/a rather long name too.dll", bytes: noise(3_001, 7) }
+    ]
+}
+
+/// `len` bytes that look random but are the same for the same `seed`.
+pub fn noise(len: u64, seed: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(len + 8)
+    let i: u64 = 0
+    while bytes.len() < len {
+        bytes.push_u64_le(std.hash.mix64(seed * 1_000_003 + i))
+        i += 1
+    }
+    bytes.truncate(len)
+    bytes
+}
+
+/// A UDF disc image that holds `files`.
+pub fn iso(files: [File], style: Style) -> Vec<u8> {
+    let nodes = plant(files)
+    let meta_blocks: u64 = 1
+    for i in 0..nodes.len() {
+        nodes[i].record = meta_blocks
+        nodes[i].listing_blocks = if nodes[i].is_folder { blocks(listing(nodes, i, style).len()) } else { 0 }
+        meta_blocks += 1 + nodes[i].listing_blocks
+    }
+    let data_at = 1 + meta_blocks
+    let meta = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    push_block(mut meta, file_set(nodes[0], style))
+    for i in 0..nodes.len() {
+        let node = nodes[i]
+        if node.is_folder {
+            let bytes = listing(nodes, i, style)
+            push_block(mut meta, record(4, bytes.len(), [Extent { block: node.record + 1 + base(style), len: bytes.len(), partition: home(style) }], style))
+            push_block(mut meta, bytes)
+        } else if node.bytes.len() <= EMBEDDED_UP_TO {
+            push_block(mut meta, embedded_record(node.bytes))
+        } else {
+            let first = data_at + data.len() / BLOCK
+            let half = blocks(node.bytes.len()) / 2 * BLOCK
+            let extents = [Extent { block: first, len: half, partition: 0 }, Extent { block: first + half / BLOCK, len: node.bytes.len() - half, partition: 0 }]
+            push_block(mut meta, record(5, node.bytes.len(), extents, style))
+            push_block(mut data, node.bytes)
+        }
+    }
+    let disc = std.bytes.Bytes.zeroed(DESCRIPTORS_AT * BLOCK)
+    overwrite(mut disc, OLD_DESCRIPTOR_AT * BLOCK, b"\x01CD001")
+    overwrite(mut disc, (OLD_DESCRIPTOR_AT + 1) * BLOCK, b"\xffCD001")
+    push_block(mut disc, partition_descriptor())
+    push_block(mut disc, volume_descriptor(style))
+    push_block(mut disc, tagged(8, 16).into_vec())
+    disc.resize(ANCHOR_AT * BLOCK, 0)
+    push_block(mut disc, anchor())
+    push_block(mut disc, record(250, meta.len(), [Extent { block: 1, len: meta.len(), partition: 0 }], .Plain))
+    disc.push_bytes(meta.view_of())
+    disc.push_bytes(data.view_of())
+    disc.into_vec()
+}
+
+@derive(Copy)
+priv struct Extent { block: u64, len: u64, partition: u64 }
+
+priv fn blocks(len: u64) -> u64 { (len + BLOCK - 1) / BLOCK }
+
+priv fn base(style: Style) -> u64 { if style is .Plain { 1 } else { 0 } }
+
+priv fn home(style: Style) -> u64 { if style is .Plain { 0 } else { 1 } }
+
+priv fn push_block(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_bytes(bytes)
+    out.resize(blocks(out.len()) * BLOCK, 0)
+}
+
+priv fn plant(files: [File]) -> Vec<Node> {
+    let nodes: Vec<Node> = [Node { name: "", parent: 0, is_folder: true, bytes: [], record: 0, listing_blocks: 0 }]
+    for file in files {
+        let steps = file.path.split("/")
+        let parent: u64 = 0
+        for i in 0..steps.len() {
+            let is_folder = i + 1 < steps.len()
+            let known = [n for n in 1..nodes.len() if nodes[n].parent == parent && nodes[n].name == steps[i]]
+            if is_folder && !known.is_empty() {
+                parent = known[0]
+                continue
+            }
+            nodes.push(Node { name: steps[i].clone(), parent, is_folder, bytes: if is_folder { [] } else { file.bytes.clone() }, record: 0, listing_blocks: 0 })
+            parent = nodes.len() - 1
+        }
+    }
+    nodes
+}
+
+/// A descriptor of `len` bytes with its kind filled in; `seal` completes it.
+priv fn tagged(kind: u16, len: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.zeroed(len)
+    bytes.put_u16_le(0, kind)
+    bytes.put_u16_le(2, 2)
+    seal(mut bytes)
+    bytes
+}
+
+priv fn seal(mut bytes: std.bytes.Bytes) {
+    let sum: u64 = 0
+    for i in 0..16 { if i != 4 { sum += bytes.view_of()[i].to_u64() } }
+    overwrite(mut bytes, 4, [(sum & 0xff).to_u8()])
+}
+
+priv fn overwrite(mut bytes: std.bytes.Bytes, at: u64, with: [u8]) {
+    let _ = std.slice.copy_bytes(mut bytes.slice_mut(at, at + with.len()), with)
+}
+
+priv fn anchor() -> Vec<u8> {
+    let bytes = tagged(2, 512)
+    bytes.put_u32_le(16, (4 * BLOCK).to_u32())
+    bytes.put_u32_le(20, DESCRIPTORS_AT.to_u32())
+    bytes.into_vec()
+}
+
+priv fn partition_descriptor() -> Vec<u8> {
+    let bytes = tagged(5, 512)
+    bytes.put_u32_le(188, PARTITION_AT.to_u32())
+    bytes.into_vec()
+}
+
+priv fn volume_descriptor(style: Style) -> Vec<u8> {
+    let bytes = tagged(6, 512)
+    bytes.put_u32_le(212, BLOCK.to_u32())
+    put_place(mut bytes, 248, base(style), home(style))
+    bytes.put_u32_le(268, (1 + home(style)).to_u32())
+    overwrite(mut bytes, 440, b"\x01\x06\x01\x00\x00\x00")
+    if style is .FoldersApart {
+        overwrite(mut bytes, 446, b"\x02\x40\x00\x00\x00*UDF Metadata Partition")
+    }
+    bytes.into_vec()
+}
+
+priv fn put_place(mut bytes: std.bytes.Bytes, at: u64, block: u64, partition: u64) {
+    bytes.put_u32_le(at, BLOCK.to_u32())
+    bytes.put_u32_le(at + 4, block.to_u32())
+    bytes.put_u16_le(at + 8, partition.to_u16())
+}
+
+priv fn file_set(root: Node, style: Style) -> Vec<u8> {
+    let bytes = tagged(256, 512)
+    put_place(mut bytes, 400, root.record + base(style), home(style))
+    bytes.into_vec()
+}
+
+priv fn record_head(kind: u8, form: u16, len: u64, table_len: u64) -> std.bytes.Bytes {
+    let bytes = tagged(261, 176)
+    overwrite(mut bytes, 27, [kind])
+    bytes.put_u16_le(34, form)
+    bytes.put_u64_le(56, len)
+    overwrite(mut bytes, 84, b"\x00\x10\xe8\x07\x09\x06\x0d\x25\x2b\x00\x00\x00")
+    bytes.put_u32_le(172, table_len.to_u32())
+    bytes
+}
+
+priv fn embedded_record(content: [u8]) -> Vec<u8> {
+    let bytes = record_head(5, 3, content.len(), content.len())
+    bytes.push_bytes(content)
+    bytes.into_vec()
+}
+
+priv fn record(kind: u8, len: u64, extents: [Extent], style: Style) -> Vec<u8> {
+    let is_long = style is .FoldersApart
+    let bytes = record_head(kind, if is_long { 1 } else { 0 }, len, extents.len() * if is_long { 16u64 } else { 8u64 })
+    for extent in extents {
+        bytes.push_u32_le(extent.len.to_u32())
+        bytes.push_u32_le(extent.block.to_u32())
+        if is_long { bytes.push_u64_le(extent.partition) }
+    }
+    bytes.into_vec()
+}
+
+priv fn listing(nodes: [Node], folder: u64, style: Style) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_name(mut out, [], 0x0a, nodes[nodes[folder].parent].record, style)
+    for i in 1..nodes.len() {
+        if nodes[i].parent != folder { continue }
+        push_name(mut out, encoded(nodes[i].name, style), if nodes[i].is_folder { 2 } else { 0 }, nodes[i].record, style)
+    }
+    out.into_vec()
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, name: [u8], traits: u8, record: u64, style: Style) {
+    let bytes = tagged(257, 38)
+    bytes.put_u16_le(18, traits.to_u16() | (name.len().to_u16() << 8))
+    put_place(mut bytes, 20, record + base(style), home(style))
+    bytes.push_bytes(name)
+    bytes.resize((bytes.len() + 3) / 4 * 4, 0)
+    out.push_bytes(bytes.view_of())
+}
+
+priv fn encoded(name: str, style: Style) -> Vec<u8> {
+    if style is .FoldersApart && (std.bytes.of_str(name).all { byte => byte < 0x80 }) {
+        let plain: Vec<u8> = [8]
+        plain.push_bytes(std.bytes.of_str(name))
+        return plain
+    }
+    let bytes = std.bytes.Bytes.from_vec([16u8])
+    for c in name.chars() {
+        let code: u32 = c
+        if code < 0x10000 {
+            bytes.push_u16_be(code.to_u16())
+        } else {
+            bytes.push_u16_be((0xd800 + ((code - 0x10000) >> 10)).to_u16())
+            bytes.push_u16_be((0xdc00 + ((code - 0x10000) & 0x3ff)).to_u16())
+        }
+    }
+    bytes.into_vec()
+}
+
+/// How a disc without UDF keeps the real file names, next to the ISO 9660 ones in capitals.
+@derive(Copy, Eq, Show)
+pub enum Names { CapitalsOnly, Joliet, RockRidge }
+
+/// A disc image that lists `files` only in the older ISO 9660 way. Files over 4 kB are stored in two pieces.
+pub fn rebuilt_iso(files: [File], names: Names) -> Vec<u8> {
+    let nodes = plant(files)
+    let first_listing = OLD_DESCRIPTOR_AT + 3
+    let listings = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    let data_at = first_listing + 2 * nodes.len()
+    for i in 0..nodes.len() {
+        let old = std.bytes.Bytes.new()
+        let real = std.bytes.Bytes.new()
+        for n in 1..nodes.len() {
+            if nodes[n].parent != i { continue }
+            let pieces: Vec<Extent> = []
+            if nodes[n].is_folder {
+                pieces.push(Extent { block: first_listing + 2 * n, len: BLOCK, partition: 0 })
+            } else {
+                let half: u64 = if nodes[n].bytes.len() > 4096 { 4096 } else { 0 }
+                let at = data_at + data.len() / BLOCK
+                if half > 0 { pieces.push(Extent { block: at, len: half, partition: 1 }) }
+                pieces.push(Extent { block: at + half / BLOCK, len: nodes[n].bytes.len() - half, partition: 0 })
+                push_block(mut data, nodes[n].bytes)
+            }
+            let capitals = std.text.ascii_upper_str(nodes[n].name)
+            let old_name = std.bytes.of_str(if nodes[n].is_folder { capitals } else { "$capitals;1" })
+            let extra = if names is .RockRidge { rock_ridge_field(nodes[n].name) } else { [] }
+            for piece in pieces {
+                push_record(mut old, old_name, piece, nodes[n].is_folder, extra)
+                let moved = if nodes[n].is_folder { Extent { block: piece.block + 1, ..piece } } else { piece }
+                push_record(mut real, encoded(nodes[n].name, .Plain)[1..], moved, nodes[n].is_folder, [])
+            }
+        }
+        push_block(mut listings, old.view_of())
+        listings.resize((2 * i + 1) * BLOCK, 0)
+        push_block(mut listings, real.view_of())
+        listings.resize((2 * i + 2) * BLOCK, 0)
+    }
+    let disc = std.bytes.Bytes.zeroed(OLD_DESCRIPTOR_AT * BLOCK)
+    push_block(mut disc, old_descriptor(b"\x01CD001\x01", first_listing))
+    if names is .Joliet { push_block(mut disc, old_descriptor(b"\x02CD001\x01", first_listing + 1)) }
+    push_block(mut disc, b"\xffCD001\x01")
+    disc.resize(first_listing * BLOCK, 0)
+    disc.push_bytes(listings.view_of())
+    disc.push_bytes(data.view_of())
+    disc.into_vec()
+}
+
+priv fn old_descriptor(start: [u8], listing: u64) -> Vec<u8> {
+    let bytes = std.bytes.Bytes.from_vec(start.to_vec())
+    bytes.resize(156, 0)
+    overwrite(mut bytes, 88, b"%/E")
+    bytes.put_u16_le(128, BLOCK.to_u16())
+    push_record(mut bytes, [0u8], Extent { block: listing, len: BLOCK, partition: 0 }, true, [])
+    bytes.into_vec()
+}
+
+priv fn rock_ridge_field(name: str) -> Vec<u8> {
+    let field = std.bytes.Bytes.from_vec(b"NM")
+    field.push_byte((name.len() + 5).to_u8())
+    field.push_bytes([1u8, 0u8])
+    field.push_str(name)
+    field.into_vec()
+}
+
+/// `piece.partition` is 1 when the file goes on in the next record.
+priv fn push_record(mut out: std.bytes.Bytes, name: [u8], piece: Extent, is_folder: bool, extra: [u8]) {
+    let record = std.bytes.Bytes.zeroed(33)
+    record.put_u32_le(2, piece.block.to_u32())
+    record.put_u32_le(10, piece.len.to_u32())
+    overwrite(mut record, 18, b"\x7e\x09\x0d\x13\x11\x00")
+    overwrite(mut record, 25, [(if is_folder { 2u8 } else { 0u8 }) | (if piece.partition == 1 { 0x80u8 } else { 0u8 })])
+    overwrite(mut record, 32, [name.len().to_u8()])
+    record.push_bytes(name)
+    if record.len() % 2 == 1 { record.push_byte(0) }
+    record.push_bytes(extra)
+    if record.len() % 2 == 1 { record.push_byte(0) }
+    overwrite(mut record, 0, [record.len().to_u8()])
+    out.push_bytes(record.view_of())
+}
+
+/// A WIM with one unpacked resource per entry of `contents`, the first of them an image's metadata.
+/// `span` is how many bytes each integrity hash covers, or 0 for none.
+pub fn wim(contents: [Vec<u8>], span: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.zeroed(WIM_HEADER)
+    let table = std.bytes.Bytes.new()
+    for i in 0..contents.len() {
+        let flags: u64 = if i == 0 { 2 } else { 0 }
+        table.push_u64_le(contents[i].len() | (flags << 56))
+        table.push_u64_le(out.len())
+        table.push_u64_le(contents[i].len())
+        table.push_u16_le(1)
+        table.push_u32_le(1)
+        table.push_bytes(std.crypto.sha1(contents[i]))
+        out.push_bytes(contents[i])
+    }
+    let table_at = out.len()
+    out.push_bytes(table.view_of())
+    let xml_at = out.len()
+    let xml = b"\xff\xfe<\x00W\x00I\x00M\x00/\x00>\x00"
+    out.push_bytes(xml)
+    let integrity_at = out.len()
+    if span > 0 { out.push_bytes(integrity(out.view_range(WIM_HEADER, xml_at), span)) }
+    overwrite(mut out, 0, b"MSWIM\0\0\0")
+    out.put_u32_le(8, WIM_HEADER.to_u32())
+    out.put_u32_le(12, 0x10d00)
+    out.put_u32_le(20, 32768)
+    out.put_u16_le(40, 1)
+    out.put_u16_le(42, 1)
+    out.put_u32_le(44, 1)
+    put_slot(mut out, 48, table_at, xml_at)
+    put_slot(mut out, 72, xml_at, integrity_at)
+    if span > 0 { put_slot(mut out, 124, integrity_at, out.len()) }
+    out.into_vec()
+}
+
+priv fn put_slot(mut out: std.bytes.Bytes, slot_at: u64, from: u64, to: u64) {
+    out.put_u64_le(slot_at, (to - from) | (2u64 << 56))
+    out.put_u64_le(slot_at + 8, from)
+    out.put_u64_le(slot_at + 16, to - from)
+}
+
+/// The integrity list of `covered`: one SHA-1 for every `span` bytes.
+pub fn integrity(covered: [u8], span: u32) -> Vec<u8> {
+    let list = std.bytes.Bytes.new()
+    let count = (covered.len() + span.to_u64() - 1) / span.to_u64()
+    list.push_u32_le((12 + count * 20).to_u32())
+    list.push_u32_le(count.to_u32())
+    list.push_u32_le(span)
+    for i in 0..count {
+        let from = i * span.to_u64()
+        list.push_bytes(std.crypto.sha1(covered[from..std.num.min(from + span.to_u64(), covered.len())]))
+    }
+    list.into_vec()
+}

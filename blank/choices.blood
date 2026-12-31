@@ -1,0 +1,118 @@
+namespace blank
+
+priv const KIBIBYTE: u64 = 1024
+priv const MEBIBYTE: u64 = 1024 * KIBIBYTE
+priv const GIBIBYTE: u64 = 1024 * MEBIBYTE
+priv const TEBIBYTE: u64 = 1024 * GIBIBYTE
+priv const FAT32_UP_TO: u64 = 32 * GIBIBYTE
+priv const MOST_CLUSTERS: u64 = 268_435_444
+priv const FEWEST_FAT32_CLUSTERS: u64 = 65_525
+priv const MOST_SECTOR_NUMBERS: u64 = 0xffff_ffff
+
+/// One file system that fits a drive, and what can be set for it.
+@derive(Eq, Show)
+pub struct Choice {
+    pub file_system: etch.FileSystem
+    /// Bytes a cluster can have. Empty when the file system has nothing to choose.
+    pub cluster_sizes: Vec<u64>
+    /// The cluster size that automatic picks, or 0 when there is nothing to choose.
+    pub automatic_cluster: u64
+    /// Whether the drive can also have an MBR partition table.
+    pub fits_mbr: bool
+    /// The package with the tool this file system needs, or empty when BloodEtcher makes it alone.
+    pub package: str
+    /// Whether that tool is on this computer.
+    pub is_ready: bool
+}
+
+/// Every file system a drive can get here. ReFS is left out, because only Windows can make it.
+pub fn choices(drive: etch.Drive) -> Vec<Choice> needs { std.sys.Fs } {
+    [Choice { is_ready: tool_for(choice.file_system).is_none() || find_tool(choice.file_system).is_some(), ..choice.clone() }
+        for choice in choices_for(drive.size, sector_of(drive))]
+}
+
+/// Bytes in one sector as the drive counts them.
+pub fn sector_of(drive: etch.Drive) -> u64 needs { std.sys.Fs } {
+    if drive.practice { return winstick.SECTOR }
+    if drive.sector != 0 { return drive.sector }
+    let name = std.path.file_name(drive.path) ?? ""
+    let text: Option<str> = try std.sys.Fs.read_text("/sys/class/block/$name/queue/logical_block_size")
+    std.text.parse_u64((text ?? "").trim()) ?? winstick.SECTOR
+}
+
+/// The file system that automatic picks: one that computers, televisions and cars all read.
+pub fn automatic_file_system(capacity: u64, sector: u64) -> etch.FileSystem {
+    if capacity <= FAT32_UP_TO && !cluster_sizes(.Fat32, capacity, sector).is_empty() { .Fat32 } else { .ExFat }
+}
+
+/// Every file system a drive of `capacity` bytes can get, whether or not this computer has the tool for it.
+pub fn choices_for(capacity: u64, sector: u64) -> Vec<Choice> {
+    let found: Vec<Choice> = []
+    for file_system in [etch.FileSystem.Fat32, .ExFat, .Ntfs, .Udf, .Ext4] {
+        if !fits(file_system, capacity, sector) { continue }
+        found.push(Choice {
+            file_system
+            cluster_sizes: cluster_sizes(file_system, capacity, sector)
+            automatic_cluster: automatic_cluster(file_system, capacity, sector)
+            fits_mbr: fits_mbr(capacity, sector)
+            package: tool_for(file_system).map { move tool => tool.package } ?? ""
+            is_ready: true
+        })
+    }
+    found
+}
+
+priv fn fits(file_system: etch.FileSystem, capacity: u64, sector: u64) -> bool {
+    if capacity < 16 * MEBIBYTE || (std.os.target() is .Windows && file_system is .Ext4) { return false }
+    match file_system {
+        .Udf => partition_len(capacity) / sector <= MOST_SECTOR_NUMBERS
+        .Automatic => true
+        .ReFs => false
+        .Fat32 | .ExFat | .Ntfs | .Ext4 => !cluster_sizes(file_system, capacity, sector).is_empty()
+    }
+}
+
+priv fn fits_mbr(capacity: u64, sector: u64) -> bool { (PARTITION_AT + partition_len(capacity)) / sector <= MOST_SECTOR_NUMBERS }
+
+/// Bytes from the first megabyte to the last whole one that leaves room for the spare partition table.
+priv fn partition_len(capacity: u64) -> u64 { (capacity / MEBIBYTE).saturating_sub(2) * MEBIBYTE }
+
+/// Every cluster size that works on a drive of `capacity` bytes, smallest first.
+pub fn cluster_sizes(file_system: etch.FileSystem, capacity: u64, sector: u64) -> Vec<u64> {
+    let len = partition_len(capacity)
+    let (smallest, largest) = match file_system {
+        .Fat32 => (sector, 128 * sector)
+        .ExFat => (sector, 32 * MEBIBYTE)
+        .Ntfs => (sector, 64 * KIBIBYTE)
+        .Ext4 => (std.num.max(sector, KIBIBYTE), 4 * KIBIBYTE)
+        .Automatic | .Udf | .ReFs => return []
+    }
+    let sizes: Vec<u64> = []
+    let size = smallest
+    while size <= std.num.min(largest, if file_system is .Fat32 { 64 * KIBIBYTE } else { largest }) {
+        let is_possible = match file_system {
+            .Fat32 => fat_layout(len, size, sector).is_some()
+            .ExFat => len / size <= MOST_CLUSTERS && size <= len / 64
+            .Ntfs | .Ext4 | .Automatic | .Udf | .ReFs => len / size <= MOST_SECTOR_NUMBERS
+        }
+        if is_possible { sizes.push(size) }
+        size *= 2
+    }
+    sizes
+}
+
+/// The size Windows picks for a drive this big, or the nearest one that works.
+priv fn automatic_cluster(file_system: etch.FileSystem, capacity: u64, sector: u64) -> u64 {
+    let sizes = cluster_sizes(file_system, capacity, sector)
+    if sizes.is_empty() { return 0 }
+    let wanted = match file_system {
+        .Fat32 => if capacity <= 8 * GIBIBYTE { 4 * KIBIBYTE } else if capacity <= 16 * GIBIBYTE { 8 * KIBIBYTE } else if capacity <= FAT32_UP_TO { 16 * KIBIBYTE } else { 32 * KIBIBYTE }
+        .ExFat => if capacity <= 256 * MEBIBYTE { 4 * KIBIBYTE } else if capacity <= 32 * GIBIBYTE { 32 * KIBIBYTE } else { 128 * KIBIBYTE }
+        .Ntfs => if capacity <= 16 * TEBIBYTE { 4 * KIBIBYTE } else { 64 * KIBIBYTE }
+        .Automatic | .Udf | .Ext4 | .ReFs => 4 * KIBIBYTE
+    }
+    if wanted < sizes[0] { return sizes[0] }
+    let best = sizes[0]
+    for size in sizes { if size <= wanted { best = size } }
+    best
+}

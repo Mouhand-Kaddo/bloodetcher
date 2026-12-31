@@ -1,0 +1,40 @@
+namespace source
+
+/// Reads a packed file from start to end and keeps the part that is being unpacked in memory.
+struct PackedFile {
+    size: u64
+    at: u64
+    held: std.bytes.Bytes
+    used: u64
+    piece: std.bytes.Bytes
+}
+
+fn PackedFile.new(size: u64) -> PackedFile {
+    PackedFile { size, at: 0, held: std.bytes.Bytes.new(), used: 0, piece: std.bytes.Bytes.with_capacity(PACKED_CHUNK) }
+}
+
+/// Holds the next `len` bytes ready, or all that are left when the file ends sooner.
+fn PackedFile.prepare(mut file: PackedFile, fd: std.os.Fd, len: u64, name: str) needs { std.sys.Fs } fails { Unreadable } {
+    if file.held.len() - file.used >= len { return }
+    file.held.consume(file.used)
+    file.used = 0
+    while file.held.len() < len && file.at < file.size {
+        let got = read_into(fd, file.at, std.num.min(file.size - file.at, PACKED_CHUNK), name, mut file.piece)?
+        if got == 0 { fail changed(name) }
+        file.held.push_bytes(file.piece.view_of())
+        file.at += got
+    }
+}
+
+/// The bytes that are ready and not yet passed.
+fn PackedFile.ready(file: PackedFile) -> [u8] { file.held.view_of()[file.used..] }
+
+fn PackedFile.pass(mut file: PackedFile, count: u64) { file.used += count }
+
+/// The next `len` bytes, which must exist.
+fn PackedFile.need(mut file: PackedFile, fd: std.os.Fd, len: u64, name: str) needs { std.sys.Fs } fails { Unreadable } {
+    file.prepare(fd, len, name)?
+    if file.ready().len() < len { fail damaged(name) }
+}
+
+fn PackedFile.is_over(file: PackedFile) -> bool { file.at == file.size && file.used == file.held.len() }

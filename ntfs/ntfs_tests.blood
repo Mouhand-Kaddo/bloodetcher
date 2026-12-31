@@ -1,0 +1,76 @@
+namespace ntfs
+
+test "a run is written with the fewest signed bytes" {
+    assert run_map(Run { first: 0x80, count: 0x7f }) == [0x21, 0x7f, 0x80, 0, 0]
+    assert run_map(Run { first: 0x1234, count: 0x1_0000 }) == [0x23, 0, 0, 1, 0x34, 0x12, 0]
+}
+
+test "every name of a crowded folder is found by walking its index in order" {
+    for count in [1u64, 5, 40, 41, 42, 43, 2_000, 30_000] {
+        let listings = [Listing { capitals: units_of("FILE $i"), body: name_entry(i, name_attribute(5, "file $i", 0, (0, 0), 0, 1)) } for i in 0..count]
+        let tree = plant(move listings, 4096)
+        let seen: Vec<u64> = []
+        let start = walk(tree, tree.root[32..], mut seen)
+        assert start && seen.len() == count
+        for i in 1..seen.len() { assert compare_units(units_of("FILE ${seen[i - 1]}"), units_of("FILE ${seen[i]}")) == Ordering.Less }
+    }
+}
+
+/// Adds the record of every entry from the first one in `entries`, going down into child blocks first.
+priv fn walk(tree: Tree, entries: [u8], mut seen: Vec<u64>) -> bool {
+    let at: u64 = 0
+    loop {
+        let len = std.bytes.load_u16_le(entries, at + 8).to_u64()
+        let flags = std.bytes.load_u16_le(entries, at + 12)
+        if (flags & HAS_CHILD) != 0 {
+            let child = std.bytes.load_u64_le(entries, at + len - 8)
+            let block = std.bytes.Bytes.from_vec(tree.blocks[child].view_of().to_vec())
+            for i in 1..BLOCK / SECTOR + 1 { block.put_u16_le(i * SECTOR - 2, std.bytes.load_u16_le(block.view_of(), BLOCK_GUARD + i * 2)) }
+            if !walk(tree, block.view_of()[BLOCK_ENTRIES..], mut seen) { return false }
+        }
+        if (flags & IS_LAST) != 0 { return at > 0 || (flags & HAS_CHILD) != 0 }
+        seen.push(std.bytes.load_u64_le(entries, at) & 0xffff_ffff_ffff)
+        at += len
+    }
+}
+
+test "a volume that is too small is refused, and the end of the bitmap belongs to nobody" {
+    let entries = [Entry { name: "", parent: 0, size: 0, is_folder: true, ticks: 0 }, Entry { name: "a", parent: 0, size: 9_000_000, is_folder: false, ticks: 0 }]
+    let partition = Partition { first_sector: 2048, sectors: 40_960, cluster: 4096, label: "x", serial: 1, ticks: 0 }
+    let .Some(volume) = Volume.plan(entries, partition)? else { assert false; return }
+    assert volume.runs[1].count == 2198 && volume.runs[0].count == 0
+    let used = volume.runs[1].first + volume.runs[1].count
+    assert volume.front.len() == volume.runs[1].first * 4096 && used < 40_960 / 8
+    assert Volume.plan(entries, Partition { sectors: 20_480, ..partition })?.is_none()
+    assert bits_until(9, 12) == [0xff, 0xf1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+    assert capitals().len() == 65_536 && capitals()[0x61] == 0x41 && capitals()[0xe9] == 0xc9
+}
+
+test "a folder's own long name leaves its list of names room or sends it elsewhere" {
+    let partition = Partition { first_sector: 2048, sectors: 204_800, cluster: 4096, label: "x", serial: 1, ticks: 0 }
+    for (own, child) in [(1u64, 86u64), (100, 86), (180, 86), (192, 60), (193, 86), (250, 1), (250, 60), (250, 86), (255, 86), (255, 255)] {
+        let entries = [
+            Entry { name: "", parent: 0, size: 0, is_folder: true, ticks: 0 }
+            Entry { name: "a".repeat(own), parent: 0, size: 0, is_folder: true, ticks: 0 }
+            Entry { name: "b".repeat(child), parent: 1, size: 9, is_folder: false, ticks: 0 }
+        ]
+        let .Some(volume) = Volume.plan(entries, partition)? else { assert false; return }
+        assert volume.runs[2].count == 1
+    }
+}
+
+test "a volume with more clusters than Windows can count is refused" {
+    let entries = [Entry { name: "", parent: 0, size: 0, is_folder: true, ticks: 0 }]
+    assert Volume.plan(entries, Partition { first_sector: 2048, sectors: 0x1_0000_0001, cluster: 512, label: "x", serial: 1, ticks: 0 })?.is_none()
+}
+
+test "a folder whose lists outgrow its file record is refused" {
+    let partition = Partition { first_sector: 2048, sectors: 2_048_000, cluster: 4096, label: "x", serial: 1, ticks: 0 }
+    for (count, fits) in [(2_000u64, true), (4_000, false)] {
+        let entries: Vec<Entry> = [Entry { name: "", parent: 0, size: 0, is_folder: true, ticks: 0 }, Entry { name: "a".repeat(255), parent: 0, size: 0, is_folder: true, ticks: 0 }]
+        for i in 0..count { entries.push(Entry { name: "${"b".repeat(250)}${10_000 + i}", parent: 1, size: 0, is_folder: false, ticks: 0 }) }
+        assert (try Volume.plan(entries, partition)).is_ok() == fits
+    }
+    assert (try file_record(64, 1, 1, [Vec.filled(RECORD - RECORD_ATTRIBUTES - RECORD_END, 0u8)])).is_ok()
+    assert (try file_record(64, 1, 1, [Vec.filled(RECORD - RECORD_ATTRIBUTES, 0u8)])).is_err()
+}

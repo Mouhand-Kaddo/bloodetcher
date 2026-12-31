@@ -1,0 +1,22 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    windows: Windows { icon: "icon.ico", product: "BloodEtcher", description: "BloodEtcher", company: "Mouhand-Kaddo", copyright: "Copyright (c) 2026 Mouhand-Kaddo. MIT licence." }
+    ffi: Ffi {
+        symbols: ["bloodetcher_files_*"]
+        common: Link { c_sources: ["native/files.c"], c_flags: ["-std=c23", "-Wall", "-Wextra"] }
+        windows: Link { c_sources: ["native/dropped.c"], libs: ["libvcruntime", "user32", "shell32", "ole32"] }
+    }
+    deps: [
+        Dep { name: "etch" }
+        Dep { name: "drives" }
+        Dep { name: "source" }
+        Dep { name: "engine", allow_ffi: true }
+        Dep { name: "command", allow_ffi: true }
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

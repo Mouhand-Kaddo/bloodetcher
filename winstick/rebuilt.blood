@@ -1,0 +1,228 @@
+namespace winstick
+
+/// How much of a disc `names_windows_files` needs to see.
+pub const DISC_HEAD: u64 = 8_388_608
+
+priv const FIRST_DESCRIPTOR: u64 = 16
+priv const LAST_DESCRIPTOR: u64 = 32
+priv const PRIMARY: u8 = 1
+priv const SUPPLEMENTARY: u8 = 2
+priv const RECORD_HEAD: u64 = 33
+priv const IS_FOLDER: u8 = 0x02
+priv const GOES_ON: u8 = 0x80
+priv const SHORT_JOLIET_NAME: u64 = 64
+priv const LONG_JOLIET_NAME: u64 = 103
+priv const LONG_PLAIN_NAME: u64 = 30
+priv const MOST_CONTINUATIONS: u64 = 16
+priv const CUT_NAMES: str = "This Windows ISO was rebuilt with cut-off file names, so Windows could not be installed from it. Download the original ISO from Microsoft instead."
+
+/// How a disc without UDF spells its file names.
+@derive(Copy, Eq, Show)
+priv enum Spelling { Joliet, RockRidge, Plain }
+
+/// Everything on a Windows disc that has no UDF, under names that are whole. Nothing for any other disc.
+priv fn list_rebuilt(fd: std.os.Fd, size: u64) -> Option<Vec<Node>> needs { std.sys.Fs } fails { Unusable } {
+    if !is_rebuilt_windows(fd, size) { return .None }
+    for spelling in [Spelling.Joliet, .RockRidge, .Plain] {
+        let .Some(root) = find_root(fd, size, spelling) else { continue }
+        let .Some(nodes) = walk_rebuilt(fd, size, root, spelling)? else { continue }
+        if has_whole_names(nodes, spelling) { return .Some(move nodes) }
+    }
+    fail Unusable { message: CUT_NAMES }
+}
+
+/// Whether the ISO 9660 listing holds a Windows installation. Those few names survive every rebuild.
+priv fn is_rebuilt_windows(fd: std.os.Fd, size: u64) -> bool needs { std.sys.Fs } {
+    let .Some(root) = find_root(fd, size, .Plain) else { return false }
+    let top = (try read_run(fd, size, root)).ok() ?? []
+    INSTALL_FOLDERS.any { folder =>
+        let listing = top.clone()
+        for step in folder.split("/") {
+            let .Some(run) = find_record(listing, step) else { return false }
+            listing = (try read_run(fd, size, run)).ok() ?? []
+        }
+        find_record(listing, "boot.wim").is_some() && INSTALL_FILES.any { file => find_record(listing, file).is_some() }
+    }
+}
+
+priv fn find_root(fd: std.os.Fd, size: u64, spelling: Spelling) -> Option<Run> needs { std.sys.Fs } {
+    for block in FIRST_DESCRIPTOR..LAST_DESCRIPTOR {
+        let descriptor = (try read_exactly(fd, block * BLOCK, BLOCK)).ok() ?? []
+        if descriptor.is_empty() || !std.bytes.starts_with(descriptor[1..], b"CD001") || u16_at(descriptor, 128) != BLOCK { return .None }
+        let is_joliet = descriptor[0] == SUPPLEMENTARY && descriptor[88] == '%' && descriptor[89] == '/'
+        if if spelling is .Joliet { is_joliet } else { descriptor[0] == PRIMARY } { return .Some(record_run(descriptor[156..])) }
+    }
+    .None
+}
+
+priv fn record_run(record: [u8]) -> Run { Run { at: .Some((u32_at(record, 2) + record[1].to_u64()) * BLOCK), len: u32_at(record, 10) } }
+
+priv fn read_run(fd: std.os.Fd, size: u64, run: Run) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    let at = run.at ?? size
+    if run.len > MAX_FOLDER_BYTES || at + run.len > size { fail damaged() }
+    read_exactly(fd, at, run.len)?
+}
+
+/// Cuts a folder listing into its records. Fails when one does not fit.
+priv fn records_of(listing: [u8]) -> Vec<Vec<u8>> fails { Unusable } {
+    let found: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at + RECORD_HEAD < listing.len() {
+        let len = listing[at].to_u64()
+        if len == 0 {
+            at = (at / BLOCK + 1) * BLOCK
+            continue
+        }
+        if at + len > listing.len() || len <= RECORD_HEAD || RECORD_HEAD + listing[at + 32].to_u64() > len { fail damaged() }
+        found.push(listing[at..at + len].to_vec())
+        at += len
+    }
+    found
+}
+
+priv fn raw_name(record: [u8]) -> [u8] from { record } { record[RECORD_HEAD..RECORD_HEAD + record[32].to_u64()] }
+
+priv fn is_self_or_parent(record: [u8]) -> bool { record[32] == 1 && record[RECORD_HEAD] <= 1 }
+
+priv fn find_record(listing: [u8], wanted: str) -> Option<Run> {
+    for record in (try records_of(listing)).ok() ?? [] {
+        if std.text.ascii_lower_str(plain_name(record)) == wanted { return .Some(record_run(record)) }
+    }
+    .None
+}
+
+/// The name without the version number and the dot that ISO 9660 adds.
+priv fn plain_name(record: [u8]) -> str { without_version(std.text.from_utf8_lossy(raw_name(record))) }
+
+priv fn without_version(name: str) -> str {
+    let end = name.find(";") ?? name.len()
+    let kept: str = name[..end].clone()
+    if kept.ends_with(".") { kept[..kept.len() - 1].clone() } else { kept }
+}
+
+/// Walks every folder. Nothing when the disc does not use this spelling.
+priv fn walk_rebuilt(fd: std.os.Fd, size: u64, root: Run, spelling: Spelling) -> Option<Vec<Node>> needs { std.sys.Fs } fails { Unusable } {
+    let nodes: Vec<Node> = [Node { name: "", parent: 0, is_folder: true, size: root.len, stamp: LABEL_DATE, runs: [root] }]
+    let entered: Set<u64> = Set.new()
+    let left = Allowance {}
+    let next: u64 = 0
+    while next < nodes.len() {
+        if nodes[next].is_folder {
+            let path_len = check_depth(nodes, next)?
+            let run = nodes[next].runs[0]
+            if !enter(mut entered, [run]) { fail damaged() }
+            let is_unfinished = false
+            left.spend(0, run.len)?
+            for record in records_of(read_run(fd, size, run)?)? {
+                left.spend(1, path_len)?
+                if is_self_or_parent(record) { continue }
+                let .Some(name) = spell_name(fd, size, record, spelling, mut left)? else { return .None }
+                let content = record_run(record)
+                if content.len > 0 && (content.at ?? size) + content.len > size { fail damaged() }
+                if is_unfinished {
+                    let last = nodes.len() - 1
+                    if nodes[last].name != name { fail damaged() }
+                    nodes[last].size += content.len
+                    add_run(mut nodes[last].runs, content)
+                } else {
+                    if nodes.len() >= MAX_ENTRIES { fail damaged() }
+                    nodes.push(Node { name, parent: next, is_folder: (record[25] & IS_FOLDER) != 0, size: content.len, stamp: record_stamp(record), runs: [content] })
+                }
+                is_unfinished = (record[25] & GOES_ON) != 0
+            }
+            if is_unfinished { fail damaged() }
+        }
+        next += 1
+    }
+    .Some(nodes)
+}
+
+priv fn record_stamp(record: [u8]) -> Stamp {
+    Stamp {
+        year: 1900 + record[18].to_u64(), month: record[19].to_u64(), day: record[20].to_u64()
+        hour: record[21].to_u64(), minute: record[22].to_u64(), second: record[23].to_u64()
+    }
+}
+
+priv fn spell_name(fd: std.os.Fd, size: u64, record: [u8], spelling: Spelling, mut left: Allowance) -> Option<str> needs { std.sys.Fs } fails { Unusable } {
+    match spelling {
+        .Plain => .Some(plain_name(record))
+        .RockRidge => rock_ridge_name(fd, size, record, mut left)?
+        .Joliet => {
+            let raw = raw_name(record)
+            let .Some(name) = decode_units([std.bytes.load_u16_be(raw, i * 2) for i in 0..raw.len() / 2]) else { fail damaged() }
+            .Some(without_version(name))
+        }
+    }
+}
+
+/// The name that Rock Ridge keeps behind the ISO 9660 one. Nothing without one, or for a folder moved elsewhere.
+priv fn rock_ridge_name(fd: std.os.Fd, size: u64, record: [u8], mut left: Allowance) -> Option<str> needs { std.sys.Fs } fails { Unusable } {
+    let name_len = record[32].to_u64()
+    let area = record[std.num.min(RECORD_HEAD + name_len + (name_len + 1) % 2, record.len())..].to_vec()
+    let name = std.bytes.Bytes.new()
+    for _ in 0..MOST_CONTINUATIONS {
+        let more: Option<Run> = .None
+        let at: u64 = 0
+        while at + 4 <= area.len() {
+            let len = area[at + 2].to_u64()
+            if len < 4 || at + len > area.len() { break }
+            let field = area[at..at + len]
+            if std.bytes.starts_with(field, b"NM") && len > 5 { name.push_bytes(field[5..]) }
+            if std.bytes.starts_with(field, b"CL") || std.bytes.starts_with(field, b"RE") { return .None }
+            if std.bytes.starts_with(field, b"CE") && len >= 28 { more = .Some(Run { at: .Some(u32_at(field, 4) * BLOCK + u32_at(field, 12)), len: u32_at(field, 20) }) }
+            at += len
+        }
+        let .Some(run) = more else { break }
+        left.spend(0, run.len)?
+        area = read_run(fd, size, run)?
+    }
+    if name.is_empty() { return .None }
+    let text = name.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+/// Whether no name was cut off at the length its format allows, and no two in one folder became the same.
+priv fn has_whole_names(nodes: [Node], spelling: Spelling) -> bool {
+    let seen: Set<str> = Set.new()
+    let longest: u64 = 0
+    for node in nodes {
+        if !seen.insert("${node.parent}/${std.text.ascii_lower_str(node.name)}") { return false }
+        longest = std.num.max(longest, to_units(node.name).len())
+    }
+    match spelling {
+        .RockRidge => true
+        .Joliet => longest != SHORT_JOLIET_NAME && longest < LONG_JOLIET_NAME
+        .Plain => longest < LONG_PLAIN_NAME && nodes.any { node => last_dot(node.name) > 8 } && nodes.all { node => !node.name.contains("_") }
+    }
+}
+
+/// Whether the start of a disc lists the files of a Windows installation, as UDF or as ISO 9660.
+/// Both write a byte in front of each name, so text that merely mentions the files does not count.
+pub fn names_windows_files(head: [u8]) -> bool {
+    if head.len() < (FIRST_DESCRIPTOR + 1) * BLOCK || !has_disc_mark(head) { return false }
+    lists(head, "boot.wim") && INSTALL_FILES.any { file => lists(head, file) }
+}
+
+priv fn has_disc_mark(head: [u8]) -> bool {
+    let mark = head[FIRST_DESCRIPTOR * BLOCK + 1..]
+    std.bytes.starts_with(mark, b"CD001") || std.bytes.starts_with(mark, b"BEA01")
+}
+
+priv fn lists(head: [u8], file: str) -> bool {
+    let len = file.len().to_u8()
+    let wide: Vec<u8> = [16]
+    for unit in to_units(file) { wide.push_u16_be(unit) }
+    if contains(head, wide) { return true }
+    [file.clone(), std.text.ascii_upper_str(file)].any { name =>
+        contains(head, marked(8, name)) || contains(head, marked(len, name)) || contains(head, marked(len + 2, "$name;1"))
+    }
+}
+
+priv fn marked(mark: u8, name: str) -> Vec<u8> {
+    let bytes: Vec<u8> = [mark]
+    bytes.push_bytes(std.bytes.of_str(name))
+    bytes
+}
+
+priv fn contains(head: [u8], wanted: [u8]) -> bool { std.bytes.find(head, 0, head.len(), wanted) < head.len() }

@@ -1,0 +1,187 @@
+/// Turns `etch.SetupAnswers` into the answer file that Windows Setup looks for on the stick.
+/// It answers only what was asked for, and never where to install: Windows Setup always asks that.
+namespace setupanswers
+
+/// The name Windows Setup looks for in the top folder of the stick.
+pub const FILE_NAME: str = "autounattend.xml"
+
+/// The processors that Windows install images are made for, as Windows Setup calls them.
+priv const PROCESSORS: [str; 3] = ["amd64", "arm64", "x86"]
+
+/// An answer that Windows would not accept. `message` is shown to the user as it is.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+priv const MAX_COMMAND: u64 = 259
+priv const MAX_LATE_COMMAND: u64 = 1024
+priv const COMPONENT_TRAITS: str = "publicKeyToken=\"31bf3856ad364e35\" language=\"neutral\" versionScope=\"nonSxS\""
+/// Accounts from an answer file would otherwise need a new password every 42 days, unlike those made by hand.
+priv const KEEP_PASSWORDS: str = "net.exe accounts /maxpwage:unlimited"
+priv const NO_PASSWORD: str = "This computer has an account without a password"
+priv const SET_PASSWORD: str = "Anyone can sign in to it. Choose a password in Settings, under Accounts and Sign-in options."
+priv const UNKNOWN_LOCALE: str = "Windows does not know this language and region. Use a name such as en-GB."
+priv const UNKNOWN_TIME_ZONE: str = "Windows does not know this time zone. Use a name such as GMT Standard Time."
+
+/// Fails when an answer is one that Windows would stumble over, long before anything is erased.
+pub fn check(answers: etch.SetupAnswers) fails { Refused } {
+    check_account_name(answers.account_name)?
+    if !answers.locale.is_empty() && !is_listed(LOCALES, answers.locale) { fail Refused { message: UNKNOWN_LOCALE } }
+    if !answers.time_zone.is_empty() && !is_listed(TIME_ZONES, answers.time_zone) { fail Refused { message: UNKNOWN_TIME_ZONE } }
+}
+
+priv fn is_listed(known: [str], name: str) -> bool { known.any { one => one == name } }
+
+/// Writes the answer file, or answers nothing when every question is left to Windows Setup.
+/// It holds the answers once for each processor, and Windows Setup reads only those for its own.
+pub fn answer_file(answers: etch.SetupAnswers) -> Option<str> fails { Refused } {
+    check(answers)?
+    if answers.is_untouched() { return .None }
+    let passes: Vec<str> = [
+        settings("windowsPE", [component("Microsoft-Windows-Setup", run_in_order(commands_before_setup(answers)))])
+        settings("specialize", [
+            component("Microsoft-Windows-Deployment", run_in_order(commands_after_copying(answers)))
+            component("Microsoft-Windows-Shell-Setup", element("TimeZone", answers.time_zone))
+        ])
+        settings("oobeSystem", [
+            component("Microsoft-Windows-International-Core", regional_answers(answers.locale))
+            component("Microsoft-Windows-Shell-Setup", first_start_answers(answers))
+        ])
+    ]
+    .Some("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<unattend xmlns=\"urn:schemas-microsoft-com:unattend\">\n${std.text.join(passes, "")}</unattend>\n")
+}
+
+/// Runs before Windows Setup looks at the computer.
+priv fn commands_before_setup(answers: etch.SetupAnswers) -> Vec<str> {
+    if !answers.skips_requirements { return [] }
+    [turn_on(LAB_CONFIG, check) for check in REQUIREMENTS]
+}
+
+/// Runs once Windows is on the disk, before its first start is finished and before anyone has an account.
+priv fn commands_after_copying(answers: etch.SetupAnswers) -> Vec<str> {
+    let commands: Vec<str> = []
+    if answers.skips_online_account { commands.push(turn_on(OOBE, "BypassNRO")) }
+    if answers.skips_device_encryption { commands.push(turn_on(ENCRYPTION, "PreventDeviceEncryption")) }
+    if answers.skips_extras {
+        for arrival in LATE_ARRIVALS { commands.push("reg.exe delete \"$LATE_ARRIVALS_FOLDER\\$arrival\" /f") }
+        for extra in EXTRAS { commands.push(removal(extra)) }
+    }
+    commands.append_move(commands_for_new_users(answers))
+    if !answers.account_name.is_empty() { commands.push(KEEP_PASSWORDS.clone()) }
+    commands
+}
+
+/// Changes the profile that every new account is copied from.
+priv fn commands_for_new_users(answers: etch.SetupAnswers) -> Vec<str> {
+    if !answers.skips_extras && !answers.declines_data_collection { return [] }
+    let commands = ["reg.exe load $NEW_USERS $NEW_USERS_FILE"]
+    if answers.skips_extras { commands.push("reg.exe delete \"$NEW_USERS\\$RUN_AT_SIGN_IN\" /v OneDriveSetup /f") }
+    if answers.declines_data_collection {
+        for (folder, name, number) in PERSONAL_CHOICES { commands.push(set_number("$NEW_USERS\\$folder", name, number)) }
+    }
+    commands.push("reg.exe unload $NEW_USERS")
+    commands
+}
+
+priv fn removal(app: str) -> str {
+    powershell("Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq '$app' | Remove-AppxProvisionedPackage -Online")
+}
+
+/// An administrator without a password, so none is ever stored on the stick. Windows lets nobody use such an account over the network.
+priv fn account(name: str) -> str {
+    if name.is_empty() { return "" }
+    let password = wrapped("Password", "<Value></Value>\n${element("PlainText", "true")}")
+    let details = "$password${element("Group", "Administrators")}${element("Name", name)}"
+    wrapped("UserAccounts", wrapped("LocalAccounts", "<LocalAccount wcm:action=\"add\">\n$details</LocalAccount>\n"))
+}
+
+/// Runs with administrator rights when someone signs in for the first time, after every question of Windows.
+priv fn commands_at_first_sign_in(answers: etch.SetupAnswers) -> Vec<str> {
+    let commands: Vec<str> = []
+    if !answers.locale.is_empty() { commands.push(powershell(region_script(answers.locale))) }
+    if !answers.account_name.is_empty() {
+        commands.append_move(commands_for_warning())
+        commands.push(powershell(password_script()))
+    }
+    commands
+}
+
+/// Sets region and keyboard once more, because the first start of Windows puts back those of its own language.
+/// The new keyboard comes first, also where a password is typed before signing in. The one that was there stays second,
+/// for letters that the new one lacks.
+priv fn region_script(locale: str) -> str {
+    std.text.join([
+        "$$name = '$locale'; Set-Culture $$name; Set-WinSystemLocale $$name; Set-WinHomeLocation ([Globalization.RegionInfo]$$name).GeoId"
+        "$$list = Get-WinUserLanguageList; $$keys = (New-WinUserLanguageList $$name)[0].InputMethodTips[0]"
+        "if ($$keys -match '{') { $$list.Add($$name) } elseif ($$keys -notin $$list[0].InputMethodTips) { $$list[0].InputMethodTips.Add($$keys) }"
+        "Set-WinUserLanguageList $$list -Force; Set-WinDefaultInputMethodOverride $$keys"
+        "Copy-UserInternationalSettingsToSystem -WelcomeScreen $$true -NewUser $$true; reg.exe copy 'HKCU\\Keyboard Layout' 'HKU\\.DEFAULT\\Keyboard Layout' /s /f"
+    ], "; ")
+}
+
+/// Puts up a warning that shows before every sign-in from the next one on.
+priv fn commands_for_warning() -> Vec<str> { [set_text(NOTICE, NOTICE_TITLE, NO_PASSWORD), set_text(NOTICE, NOTICE_TEXT, SET_PASSWORD)] }
+
+/// Makes Windows ask the account that is signed in for a password at its next sign-in, and takes the warning down once
+/// Windows confirms that. Windows itself says which account it is, so no name is ever part of a command.
+priv fn password_script() -> str {
+    std.text.join([
+        "$$ErrorActionPreference = 'Stop'; $$user = [ADSI]('WinNT://./' + [Environment]::UserName + ',user')"
+        "$$user.PasswordExpired = 1; $$user.SetInfo(); $$user.RefreshCache()"
+        "if ($$user.PasswordExpired.Value -eq 1) { '$NOTICE_TITLE', '$NOTICE_TEXT' | ForEach-Object { Set-ItemProperty 'Registry::$NOTICE' $$_ '' } }"
+    ], "; ")
+}
+
+priv fn run_at_first_sign_in(commands: [str]) -> str {
+    let list = ""
+    for i in 0..commands.len() {
+        list.push("<SynchronousCommand wcm:action=\"add\">${element("Order", "${i + 1}")}${element("CommandLine", commands[i])}</SynchronousCommand>\n")
+    }
+    wrapped("FirstLogonCommands", list)
+}
+
+priv fn powershell(script: str) -> str { "powershell.exe -NoProfile -Command \"$script\"" }
+
+priv fn regional_answers(locale: str) -> str {
+    std.text.join([element(name, locale) for name in ["InputLocale", "SystemLocale", "UserLocale"]], "")
+}
+
+priv fn first_start_answers(answers: etch.SetupAnswers) -> str {
+    let screens = ""
+    if answers.skips_online_account { screens.push(element("HideOnlineAccountScreens", "true")) }
+    if answers.declines_data_collection { screens.push(element("ProtectYourPC", "3")) }
+    "${wrapped("OOBE", screens)}${account(answers.account_name)}${run_at_first_sign_in(commands_at_first_sign_in(answers))}"
+}
+
+priv fn run_in_order(commands: [str]) -> str {
+    let list = ""
+    for i in 0..commands.len() {
+        list.push("<RunSynchronousCommand wcm:action=\"add\">${element("Order", "${i + 1}")}${element("Path", commands[i])}</RunSynchronousCommand>\n")
+    }
+    wrapped("RunSynchronous", list)
+}
+
+priv fn settings(pass: str, components: Vec<str>) -> str {
+    let body = std.text.join(components, "")
+    if body.is_empty() { "" } else { "<settings pass=\"$pass\">\n$body</settings>\n" }
+}
+
+priv fn component(name: str, body: str) -> str {
+    if body.is_empty() { return "" }
+    std.text.join(["<component name=\"$name\" processorArchitecture=\"$processor\" $COMPONENT_TRAITS xmlns:wcm=\"http://schemas.microsoft.com/WMIConfig/2002/State\">\n$body</component>\n" for processor in PROCESSORS], "")
+}
+
+priv fn wrapped(name: str, body: str) -> str { if body.is_empty() { "" } else { "<$name>\n$body</$name>\n" } }
+
+/// One answer, or nothing when it is empty.
+priv fn element(name: str, value: str) -> str { if value.is_empty() { "" } else { "<$name>${escaped(value)}</$name>\n" } }
+
+/// Leaves only plain ASCII. Windows Setup copies the file to the disk and turns every other letter into a question mark.
+priv fn escaped(text: str) -> str {
+    let safe = ""
+    for c in text.chars() {
+        let code: u32 = c
+        let is_plain = code >= 0x20 && code < 0x7f && code != '&' && code != '<' && code != '>' && code != '"' && code != '\''
+        safe.push(if is_plain { std.text.from_scalar(code) } else { "&#$code;" })
+    }
+    safe
+}

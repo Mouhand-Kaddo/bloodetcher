@@ -1,0 +1,248 @@
+namespace command
+
+priv const PLAIN_LOOK: Look = Look { depth: .True, backdrop: .Dark }
+
+priv fn hostile_texts() -> Vec<str> {
+    [
+        std.text.repeat("W", 300), "\u{1b}[2J\u{1b}]0;pwned\u{7}\u{9b}31m", "\u{202e}gnp.exe \u{630}\u{627}\u{643}\u{631}\u{629}"
+        std.text.repeat("\u{95ea}", 200), "\u{1f9db}\u{200d}\u{2642}\u{fe0f} \u{1fa78}", "Z\u{337}\u{322}\u{31b}\u{316}\u{317}a", "\u{200b}", "SanDisk Ultra"
+    ]
+}
+
+priv fn sample_drive(i: u64, name: str) -> etch.Drive {
+    etch.Drive {
+        path: "/dev/sd$i", model: name.clone(), vendor: "", serial: name.clone(), transport: "usb", size: 32_000_000_000 + i, removable: i != 2
+        read_only: i == 1, system: false, practice: false, mounts: ["/media/$name"], volumes: [name.clone()]
+    }
+}
+
+priv fn sample_plan(names: [str]) -> Plan {
+    let image = etch.Image { path: "/x/${names[0]}", name: names[0].clone(), packing: .Xz, packed_size: 2_000_000_000, unpacked_size: .Some(6_000_000_000), bootable: false }
+    Plan { id: "0123456789abcdef0123456789abcdef", checksum: .None, checksum_beside: .None, image: .Some(image), drives: [sample_drive(i, names[i]) for i in 0..names.len()], verify: true, eject: true, practice_dir: "" }
+}
+
+priv fn sample_tracks(plan: Plan) -> Vec<Track> {
+    let stages = [etch.Stage.Writing, .Verifying, .Failed, .Done, .Flushing, .Waiting, .Cancelled, .Testing]
+    let tracks: Vec<Track> = []
+    for i in 0..plan.drives.len() {
+        let track = Track { path: plan.drives[i].path.clone(), name: drive_name(plan.drives[i]), stage: stages[i % stages.len()], bytes: 3_000_000_000, total: 6_000_000_000, speed: 123_400_000 * (i + 1) }
+        if track.stage is .Failed { track.message = "$${plan.drives[i].model} stopped answering. ${std.text.repeat("x", 200)}" }
+        for t in 0..90 { track.history.note((t + 1) * 2_000_000, if t > 50 { .Check } else { .Work }, t * FIRST_INTERVAL_NS) }
+        tracks.push(track)
+    }
+    tracks
+}
+
+priv fn assert_fits(lines: [Line], columns: u64, rows: u64) {
+    assert lines.len() <= rows
+    for line in lines {
+        assert line.width <= columns && cells(line.words()) == line.width
+        for c in line.words().chars() { assert std.text.char_width(c) > 0 || c >= 0x300 }
+        assert !line.words().contains("\u{1b}") && !line.words().contains("\u{202e}")
+        let ascii = line.render(Look { has_styles: false, has_unicode: false })
+        assert is_plain(ascii) && ascii.len() == line.width
+        assert cells(line.render(Look { has_styles: false, has_fine_blocks: false })) == line.width
+    }
+}
+
+test "no screen is wider or higher than the window, whatever the names are" {
+    let names = hostile_texts()
+    let plan = sample_plan(names)
+    let one = sample_plan([names[0].clone()])
+    for columns in [40u64, 47, 55, 60, 69, 72, 80, 92, 100, 200] {
+        for rows in [4u64, 6, 9, 12, 14, 18, 21, 30, 60] {
+            for shown_plan in [plan.clone(), one.clone()] {
+                let view = new_dashboard(shown_plan, "")
+                let tracks = sample_tracks(shown_plan)
+                for phase in [Phase.Waiting, .Running, .Stopping, .Over] {
+                    view.phase = phase
+                    view.is_asking = phase is .Running
+                    view.focus = tracks.len() - 1
+                    assert_fits(view.lines(tracks, columns, rows, PLAIN_LOOK), columns, rows)
+                }
+                let review = review_panel(shown_plan, false, true)
+                review.has_details = true
+                assert_fits(review.lines(columns, rows, PLAIN_LOOK), columns, rows)
+                review.unnamed = []
+                assert_fits(review.lines(columns, rows, PLAIN_LOOK), columns, rows)
+                let picks = DrivesPanel { task: .Write, image: shown_plan.image.clone(), rows: [DriveRow { drive: d.clone(), name: drive_name(d), key: d.path.clone(), port: "2-1.4", concerns: drives.concerns(d, shown_plan.image) } for d in shown_plan.drives] }
+                assert_fits(picks.lines(columns, rows, PLAIN_LOOK), columns, rows)
+            }
+            let images = ImagePanel { recent: [], home: "/x", now_ns: 0, typed: names[0].clone(), message: names[0].clone(), offered: [Found { path: "/x/$name", name: name.clone(), size: 5 } for name in names] }
+            assert_fits(images.lines(columns, rows, PLAIN_LOOK), columns, rows)
+            let options = OptionsPanel { wishes: Wishes {}, subject: Subject.about(.Format, .None, plan.drives), own: Region {} }
+            assert_fits(options.lines(columns, rows, PLAIN_LOOK), columns, rows)
+            open_topic(mut options)
+            assert_fits(options.lines(columns, rows, PLAIN_LOOK), columns, rows)
+        }
+        if columns >= 40 { for line in plan_report(plan, columns) { assert !line.words().contains("\u{1b}") } }
+    }
+}
+
+test "the question is on every screen, however short" {
+    let review = review_panel(sample_plan(["Bone Stick"]), true, true)
+    for rows in [4u64, 8, 12, 20, 40] {
+        let text = std.text.join([line.words() for line in review.lines(80, rows, PLAIN_LOOK)], "\n")
+        assert text.contains("Erase Bone Stick and write Bone Stick? [y/N]")
+    }
+}
+
+priv fn drive_row(name: str, is_open: bool) -> DriveRow {
+    DriveRow { drive: sample_drive(0, name), name: name.clone(), key: name.clone(), port: "", concerns: if is_open { [] } else { [.ReadOnly] } }
+}
+
+test "a drive that was swapped or got blocked loses its tick" {
+    let panel = DrivesPanel { task: .Write, image: .None, rows: [drive_row("b", true), drive_row("c", false), drive_row("d", true)] }
+    for press in [Press.Char { c: 0x20 }, .Down, .Char { c: 0x20 }, .Down, .Char { c: 0x20 }] { assert panel.press(press) == .None }
+    assert panel.ticked == ["b", "d"]
+    renew(mut panel, [drive_row("a", true), drive_row("b", false), drive_row("d", true)])
+    assert panel.ticked == ["d"] && panel.at == 2
+    renew(mut panel, [])
+    assert panel.press(.Enter) == .None && picked(panel).is_empty()
+}
+
+priv fn presses_in(text: str, is_settled: bool) -> Vec<Press> {
+    let unread = Unread { bytes: std.bytes.Bytes.new() }
+    unread.bytes.push_str(text)
+    take_presses(mut unread, is_settled)
+}
+
+/// Feeds `pieces` with a long pause after each, and answers what was pressed.
+priv fn presses_apart(pieces: [str]) -> Vec<Press> {
+    let unread = Unread { bytes: std.bytes.Bytes.new() }
+    let presses: Vec<Press> = []
+    for piece in pieces {
+        unread.bytes.push_str(piece)
+        presses.append_move(take_presses(mut unread, false))
+        presses.append_move(take_presses(mut unread, true))
+    }
+    presses
+}
+
+test "a paste is never read as keys, however slow or long it is" {
+    assert presses_apart(["\u{1b}[200~http://x/", "my file\u{1b}[201~", "n"]) == [.Paste { text: "http://x/my file" }, .Char { c: 0x6e }]
+    let whole = "\u{1b}[200~y\r\u{1b}[201~"
+    for cut in 2..whole.len() { assert presses_apart([whole[0..cut].clone(), whole[cut..whole.len()].clone()]) == [.Paste { text: "y\r" }] }
+    let long = std.text.repeat("y", LONGEST_PASTE)
+    assert presses_apart(["\u{1b}[200~$long", long.clone(), "y\r\u{1b}[20", "1~n"]) == [.Other, .Char { c: 0x6e }]
+    assert presses_apart(["\u{1b}[200~$long", long, "y", "\r", "y"]).is_empty()
+    assert presses_in("\u{1b}[\u{3}", false) == [.Other, .Interrupt]
+    let unread = Unread { bytes: std.bytes.Bytes.new() }
+    unread.bytes.push_str("n\u{1b}[200~half")
+    unread.forget()
+    unread.bytes.push_str("y\u{1b}[201~")
+    assert take_presses(mut unread, true) == [.Paste { text: "halfy" }]
+}
+
+/// Presses the keys in `typed` at the last question, where a dot is a quiet moment, until one answers.
+priv fn answer_to(typed: str) -> Option<Move> {
+    let review = review_panel(sample_plan(["Bone Stick"]), true, true)
+    for c in "..$typed".chars() {
+        let answer = review.press(if c == 0x2e { Press.Idle } else if c == 0x0d { .Enter } else { .Char { c } })
+        if answer.is_some() { return answer }
+    }
+    .None
+}
+
+test "yes answers only when it stands alone" {
+    assert answer_to("y.") == .Some(.Next) && answer_to("d..Y.") == .Some(.Next) && answer_to("n") == .Some(.Leave)
+    assert answer_to("y\r.") == .Some(.Next) && answer_to("..\r") == .Some(.Leave) && answer_to("y\r").is_none()
+    for burst in ["y", "ye...", "my...", "m.y...", "yy...", "y\rx...", "http://x/my file..."] { assert answer_to(burst).is_none() }
+}
+
+test "keys, pastes and answers are told apart, and garbage does nothing" {
+    assert presses_in("\u{1b}[A\u{1b}OB\r\u{7f}", true) == [.Up, .Down, .Enter, .Backspace]
+    assert presses_in("\u{1b}[200~y\r\u{1b}[201~", false) == [.Paste { text: "y\r" }]
+    assert presses_in("\u{1b}[200~never ends", false).is_empty() && presses_in("\u{1b}[", false).is_empty()
+    assert presses_in("\u{1b}", true) == [.Escape] && presses_in("\u{1b}[12", true) == [.Other]
+    assert presses_in("\u{1b}]11;rgb:fbfb/f8f8/f3f3\u{1b}\\é", true) == [.Backdrop { is_light: true }, .Char { c: 0xe9 }]
+    assert presses_in("\u{1b}]11;rgb:1414/1111/0f0f\u{7}", true) == [.Backdrop { is_light: false }]
+    assert presses_in("\u{3}\u{1b}[1;5C\u{0}", true) == [.Interrupt, .Right, .Other]
+}
+
+test "every colour depth and plain terminals are told apart" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        for (term, claimed, wanted) in [("xterm-256color", "truecolor", Depth.True), ("xterm-256color", "", .Palette), ("xterm", "", .Sixteen)] {
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", term.clone()), ("COLORTERM", claimed.clone()), ("LANG", "en_GB.UTF-8")])?) } {
+                assert look_here().depth == wanted && look_here().has_unicode
+            }
+        }
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("TERM", "xterm"), ("LC_ALL", "C"), ("LANG", "en_GB.UTF-8")])?) } { assert !look_here().has_unicode }
+    }
+    assert nearest_of_256(0, 0, 0) == 16 && nearest_of_256(255, 255, 255) == 231 && nearest_of_256(0x82, 0x82, 0x82) == 244
+}
+
+test "a console without eighths of a block gets halves" {
+    let halves = line_of("▁▂▃▄▅▆▇█ ▏▎▍▌▋▊▉ ▗▄▖é", TEXT).render(Look { has_styles: false, has_fine_blocks: false })
+    assert halves == " ▄▄▄▄███   ▌▌▌██  ▄ é"
+}
+
+test "a long history keeps its shape and its size" {
+    let history = History {}
+    for t in 0..5000 { history.note(if t < 2500 { 100_000_000 } else { 200_000_000 }, if t < 2500 { .Work } else { .Check }, t * FIRST_INTERVAL_NS) }
+    assert history.samples.len() <= MOST_SAMPLES && history.peak == 200_000_000
+    assert history.wrote.average() == 100_000_000 && history.checked.average() == 200_000_000
+    assert history.seconds() >= 1200 && history.seconds() <= 1300
+    for width in [1u64, 7, 90, 720, 1000] { assert history.spread(width).len() == width }
+    assert history.spread(100)[10].pass is .Work && history.spread(100)[90].pass is .Check
+    assert round_up(103_000_000) == 120_000_000 && round_up(7) == 100
+}
+
+test "long text is cut and wrapped by columns, not by letters" {
+    assert clip("abcd", 3) == "ab…" && clip("\u{9aa8}\u{9aa8}", 3) == "\u{9aa8}…" && clip("abc", 0) == ""
+    assert clip_middle("ubuntu-26.04-desktop-amd64.iso", 20).ends_with("64.iso")
+    for row in wrap("a \u{9aa8}\u{9aa8}\u{9aa8} ${std.text.repeat("y", 30)}", 7) { assert cells(row) <= 7 }
+}
+
+priv fn words_at(mut view: Dashboard, mut board: Board, stage: etch.Stage, bytes: u64, at_ns: u64) -> str {
+    for target in 0..board.tracks.len() {
+        board.apply(.Progress { target, stage, bytes, total: 6_000_000_000, bytes_per_second: 100_000_000 }, at_ns)
+    }
+    for i in 0..40 { view.follow(mut board, at_ns + i * FIRST_INTERVAL_NS) }
+    for columns in [40u64, 60, 100] {
+        for rows in [4u64, 12, 30] { assert_fits(view.lines(board.tracks, columns, rows, PLAIN_LOOK), columns, rows) }
+    }
+    std.text.join([line.words() for line in view.lines(board.tracks, 100, 30, PLAIN_LOOK)], "\n")
+}
+
+test "testing and unpacking are phases of their own, and stay out of the figures of the write" {
+    for (names, unpacking, testing, writing) in [
+        (["A"].to_vec(), "Unpacking 3 GB of 6 GB, then writing", "Testing 3 GB of 6 GB, then writing", "Writing 600 MB of 6 GB, then checking")
+        (["A", "B"].to_vec(), "Unpacking the image, then writing", "Testing 2 drives, then writing", "Writing to 2 drives, then checking")
+    ] {
+        for (stage, wanted, word) in [(etch.Stage.Unpacking, unpacking.clone(), "■ unpacking"), (.Testing, testing.clone(), "■ testing")] {
+            let plan = sample_plan(names)
+            let view = new_dashboard(plan, "")
+            let board = new_board(plan.task, plan.drives, .Live)
+            let early = words_at(mut view, mut board, stage, 3_000_000_000, 0)
+            assert early.contains(wanted) && early.contains(word) && early.contains("100 MB/s")
+            assert board.tracks[0].fill.early == WHOLE / 2 && board.tracks[0].fill.written == 0
+            let later = words_at(mut view, mut board, .Writing, 600_000_000, 60 * NS_PER_SECOND)
+            assert later.contains(writing) && later.contains("■ writing")
+            assert board.tracks[0].fill.early == 0 && !board.tracks[0].history.is_early()
+        }
+    }
+}
+
+priv fn shown_text(panel: OptionsPanel) -> str { std.text.join([line.words() for line in panel.lines(100, 30, PLAIN_LOOK)], "\n") }
+
+test "an option is explained only when that is asked for" {
+    let panel = OptionsPanel { wishes: Wishes {}, subject: Subject.about(.Write, sample_plan(["A"]).image, sample_plan(["A"]).drives), own: Region {} }
+    panel.at = topics_of(panel).find_index({ topic => topic is .Test }) ?? 0
+    let hint = Topic.Test.hint(.Write)
+    assert !shown_text(panel).contains(hint)
+    assert panel.press(.Char { c: 0x3f }) == .None && shown_text(panel).contains(hint)
+    assert panel.press(.Char { c: 0x3f }) == .None && !shown_text(panel).contains(hint)
+}
+
+test "unpacking an image of unknown size claims no share, and stopping it threatens no drive" {
+    let plan = sample_plan(["A"])
+    let view = new_dashboard(plan, "")
+    let board = new_board(plan.task, plan.drives, .Live)
+    board.apply(.Progress { target: 0, stage: .Unpacking, bytes: 23_000_000, total: 0, bytes_per_second: 16_000_000 }, 0)
+    view.follow(mut board, 0)
+    view.press(.Interrupt)
+    let text = std.text.join([line.words() for line in view.lines(board.tracks, 100, 8, PLAIN_LOOK)], "\n")
+    assert text.contains("Unpacking 23 MB so far") && !text.contains("%") && text.contains("Stop? Nothing has been written yet. [y/N]")
+}

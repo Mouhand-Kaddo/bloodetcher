@@ -1,0 +1,101 @@
+namespace winstick
+
+priv const BOOT_TOPS: [str; 7] = ["bootmgr", "bootmgr.efi", "boot", "efi", "sources", "x64", "x86"]
+priv const NTFS_KIND: u8 = 0x07
+priv const NTFS_NAME: str = "Windows files"
+priv const NTFS_CLUSTER: u64 = 4096
+priv const CROWDED_FOLDER: str = "This Windows image has a folder with too many files for its long name. Download the ISO from Microsoft instead."
+priv const UNIX_START_DAYS: u64 = 134_774
+
+/// The NTFS partition with every file of the image, on a stick whose FAT32 partition holds only what starts a computer.
+/// It lies behind the FAT32 one but comes first in the partition table, where older versions of Windows look.
+struct Annex { contents: Contents, volume: ntfs.Volume, first_sector: u64, sectors: u64 }
+
+fn Annex.at(annex: Annex) -> u64 { annex.first_sector * SECTOR }
+
+fn Annex.end(annex: Annex) -> u64 {
+    let end = annex.volume.front.len()
+    for run in annex.volume.runs { end = std.num.max(end, (run.first + run.count) * annex.volume.cluster) }
+    annex.at() + end
+}
+
+/// Only the files that Microsoft signed or made for starting a computer, all of which fit on FAT32.
+fn Contents.only_starters(contents: Contents) -> Contents {
+    let paths = [std.text.ascii_lower_str(path) for path in paths_of([Step { name: item.name.clone(), parent: item.parent } for item in contents.items])]
+    let items: Vec<Item> = []
+    let moved: Vec<u64> = []
+    for i in 0..paths.len() {
+        moved.push(items.len())
+        let item = contents.items[i]
+        if i == 0 || is_starter(paths[i], item.is_folder()) { items.push(Item { parent: moved[item.parent], ..item.clone() }) }
+    }
+    Contents { items: move items, splits: [], name: contents.name.clone() }
+}
+
+priv fn is_starter(path: str, is_folder: bool) -> bool {
+    let steps = path.split("/")
+    if !BOOT_TOPS.any({ top => top == steps[0] }) { return false }
+    let rest = if steps[0] == "x64" || steps[0] == "x86" { steps[1..].to_vec() } else { steps }
+    if rest.is_empty() { return is_folder }
+    if rest[0] == "sources" { return rest.len() == 1 || (rest.len() == 2 && rest[1] == "boot.wim") }
+    rest[0] == "boot" || rest[0] == "efi" || rest[0] == "bootmgr" || rest[0] == "bootmgr.efi"
+}
+
+priv fn plan_annex(move contents: Contents, first_sector: u64, capacity: u64, recipe: Recipe) -> Option<Annex> fails { Unusable } {
+    let end = (capacity - TABLE_SECTORS * SECTOR) / MEBIBYTE * MEBIBYTE / SECTOR
+    if end < first_sector + 16 * MEBIBYTE / SECTOR { return .None }
+    let sectors = end - first_sector
+    let entries = [ntfs.Entry { name: item.name.clone(), parent: item.parent, size: item.size, is_folder: item.is_folder(), ticks: item.stamp.ticks() } for item in contents.items]
+    let serial = std.bytes.load_u64_le(std.hash.blake3(std.bytes.of_str(std.text.join(["${item.name}:${item.size}" for item in contents.items], "\n"))), 0)
+    let cluster = if recipe.cluster_bytes == 0 { NTFS_CLUSTER } else { recipe.cluster_bytes }
+    while recipe.cluster_bytes == 0 && sectors * SECTOR / cluster > 0xffff_ffff { cluster *= 2 }
+    let partition = ntfs.Partition { first_sector, sectors, cluster, label: recipe.long_label.clone(), serial, ticks: LABEL_DATE.ticks() }
+    let planned = ntfs.Volume.plan(entries, partition) catch { ntfs.Crowded {} => fail Unusable { message: CROWDED_FOLDER } }
+    let .Some(volume) = move planned else { return .None }
+    .Some(Annex { contents: move contents, volume: move volume, first_sector, sectors })
+}
+
+/// Tenths of a microsecond since 1601, as NTFS counts time. Odd dates move into the years that FAT32 can hold too.
+fn Stamp.ticks(stamp: Stamp) -> u64 {
+    let month = std.num.clamp(stamp.month, 1, 12)
+    let year = std.num.clamp(stamp.year, 1980, 2107) - if month <= 2 { 1 } else { 0 }
+    let since_march = (month + 9) % 12
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + (since_march * 153 + 2) / 5 + std.num.clamp(stamp.day, 1, 31) - 1
+    let from_1970 = days - 719_468
+    let seconds = std.num.min(stamp.hour, 23) * 3_600 + std.num.min(stamp.minute, 59) * 60 + std.num.min(stamp.second, 59)
+    ((from_1970 + UNIX_START_DAYS) * 86_400 + seconds) * 10_000_000
+}
+
+fn Pump.write_annex(mut pump: Pump, fd: std.os.Fd, annex: Annex, sink: |[u8]| -> bool from {}) needs { std.sys.Fs } fails { Unusable } {
+    pump.fill_to(annex.at(), sink)
+    let front = annex.volume.front.view_of()
+    let at: u64 = 0
+    while at < front.len() {
+        let end = std.num.min(at + BUFFER_BYTES, front.len())
+        pump.hand_over(front[at..end], sink)
+        at = end
+    }
+    let untallied = Tally.new(0)
+    for i in 0..annex.contents.items.len() {
+        if !pump.is_wanted { return }
+        if annex.volume.runs[i].count == 0 { continue }
+        pump.fill_to(annex.at() + annex.volume.runs[i].first * annex.volume.cluster, sink)
+        match annex.contents.items[i].body {
+            .Copied(runs) => pump.pour(fd, runs, mut untallied, sink)?
+            .Extra(bytes) => pump.hand_over(bytes, sink)
+            .Folder | .Piece { .. } => {}
+        }
+    }
+}
+
+/// Checks both ends of the NTFS partition and the files that are not from the image. Everything else between them was
+/// compared with the image already.
+priv fn audit_annex(annex: Annex, read: (u64, u64) -> Option<Vec<u8>> from {}) fails { Unusable } {
+    expect(fetch(read, annex.at(), SECTOR)? == annex.volume.spare)?
+    expect(fetch(read, (annex.first_sector + annex.sectors - 1) * SECTOR, SECTOR)? == annex.volume.spare)?
+    for i in 0..annex.contents.items.len() {
+        let .Extra(bytes) = annex.contents.items[i].body else { continue }
+        let run = annex.volume.runs[i]
+        if run.count > 0 { expect(fetch(read, annex.at() + run.first * annex.volume.cluster, bytes.len())? == bytes)? }
+    }
+}

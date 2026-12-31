@@ -1,0 +1,191 @@
+namespace source
+
+priv const OVER_QUOTA: i32 = 122
+priv const OWNER_ONLY: u32 = 0o700
+priv const SPARE_BYTES: u64 = 67_108_864
+priv const MOST_TRIES: u64 = 16
+priv const OPEN_FILES: str = "/proc/"
+
+/// A packed image, unpacked to a file that has no name any more. The disk space comes back by itself when this
+/// program ends, whatever ends it. `image.path` opens the file for as long as this value lives.
+pub linear struct Unpacked {
+    pub image: etch.Image
+    priv fd: std.os.Fd
+    /// On Windows, the program whose end makes the file go away.
+    priv keepers: Vec<std.sys.IoChild>
+}
+
+/// The hidden option with which this program keeps such a file on Windows.
+pub const HOLD_OPTION: str = "--hold-file"
+pub const ROOM_OPTION: str = "--free-space"
+priv const HOLD_NS: u64 = 10_000_000_000
+
+/// Gives the disk space back.
+pub fn Unpacked.release(move unpacked: Unpacked) needs { std.sys.Fs, std.sys.Process } {
+    let Unpacked { fd, keepers, .. } = move unpacked
+    std.sys.Fs.close_quiet(move fd)
+    let_go(move keepers)
+}
+
+priv fn let_go(move keepers: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    Vec.drain_with(move keepers) { move keeper =>
+        keeper.close_stdin()
+        let _ended = try std.sys.IoChild.wait(move keeper)
+    }
+}
+
+/// A file being unpacked, and the path that opens it.
+priv linear struct Draft { fd: std.os.Fd, path: str, keepers: Vec<std.sys.IoChild> }
+
+priv fn Draft.drop(move draft: Draft) needs { std.sys.Fs, std.sys.Process } {
+    let Draft { fd, keepers, .. } = move draft
+    std.sys.Fs.close_quiet(move fd)
+    let_go(move keepers)
+}
+
+/// Makes a file in `folder` that goes away by itself when this program ends.
+priv fn make_draft(folder: str) -> Draft needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if std.os.target() is .Windows { return make_held(folder)? }
+    let owner = std.sys.Fs.read_link("/proc/self")?
+    let fd = open_nameless(folder)?
+    let path = "$OPEN_FILES$owner/fd/${fd.borrow().raw_fd()}"
+    Draft { fd: move fd, path, keepers: Vec.new_linear() }
+}
+
+priv fn make_held(folder: str) -> Draft needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ask = std.sys.command(std.sys.Process.self_path()?)
+    ask.args = [HOLD_OPTION.clone(), folder.clone()]
+    let keepers: Vec<std.sys.IoChild> = Vec.new_linear()
+    errdefer let_go(move keepers)
+    let keeper = std.sys.spawn_io(ask, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+    let said = std.bytes.Bytes.new()
+    let is_read = (try keeper.read_stdout_within(mut said, HOLD_NS)).is_ok()
+    keepers.push_linear(move keeper)
+    let path = std.text.from_utf8_lossy(said.view_of()).trim().clone()
+    if !is_read || path.is_empty() { fail std.sys.io(.NotFound, folder) }
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    Draft { fd: move fd, path, keepers: move keepers }
+}
+
+/// Ends the writing, so that others can rely on the file not changing any more.
+priv fn Draft.seal(mut draft: Draft) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) { return }
+    let sealed = std.sys.Fs.open(draft.path, .ReadNonBlock)?
+    std.sys.Fs.close(std.mem.replace(mut draft.fd, move sealed))?
+}
+
+/// Unpacks `image` into the user's cache folder. `report` hears how many bytes are done and answers false to stop,
+/// which gives nothing. Fails when the file changed since it was described.
+pub fn unpack(image: etch.Image, cache: str, report: |u64| -> bool from {}) -> Option<Unpacked>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { Unreadable }
+{
+    let folder = cache_folder(cache, image.name)?
+    refuse_without_room(folder, image)?
+    refuse_changed(image)?
+    let draft = make_draft(folder) catch { std.sys.IoError { .. } => fail no_folder(folder) }
+    errdefer draft.drop()
+    let done: u64 = 0
+    let problem: Option<std.sys.IoKind> = .None
+    let is_stopped = !report(0)
+    if !is_stopped {
+        let _ = stream_fast(image, { bytes =>
+            if (try std.sys.Fs.write_all(draft.fd, bytes)) is .Err(refusal) {
+                problem = .Some(refusal.kind)
+                return false
+            }
+            done += bytes.len()
+            is_stopped = !report(done)
+            !is_stopped
+        })?
+    }
+    if is_stopped {
+        draft.drop()
+        return .None
+    }
+    if problem is .Some(kind) { fail unwritten(folder, image, kind) }
+    refuse_changed(image)?
+    draft.seal() catch { std.sys.IoError { kind, .. } => fail unwritten(folder, image, kind) }
+    let found = inspect(draft.path)?
+    if image.windows && !found.windows { fail changed(image.name) }
+    let Draft { fd, keepers, .. } = move draft
+    .Some(Unpacked { image: etch.Image { name: image.name.clone(), ..found }, fd: move fd, keepers: move keepers })
+}
+
+/// Whether `path` names a file that a program holds open, such as an unpacked image. Such a file may have no other name.
+pub fn is_held_open(path: str) -> bool { path.starts_with(OPEN_FILES) && path.contains("/fd/") }
+
+/// The user's own cache folder, where `unpack` makes its file.
+pub fn cache_home() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "" }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
+}
+
+priv fn cache_folder(cache: str, name: str) -> str needs { std.sys.Fs } fails { Unreadable } {
+    if !std.path.is_abs_in(std.path.host_flavor(), cache) || cache == "/.cache" { fail Unreadable { message: "$name has to be unpacked first, but you have no home folder here. Unpack it yourself, then pick the image inside." } }
+    let folder = std.path.join_in(std.path.host_flavor(), cache, "bloodetcher")
+    try {
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.create_dir_mode(folder, OWNER_ONLY)?
+    } catch { std.sys.IoError { kind, .. } => if kind != .Exists { fail no_folder(folder) } }
+    folder
+}
+
+/// Creates a new file that nobody else can open, and takes its name away at once.
+priv fn open_nameless(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owner = std.sys.Fs.read_link("/proc/self")?
+    let number: u64 = 0
+    while true {
+        let path = std.path.OsPath.from_str("$folder/unpacked-$owner-$number")
+        match try std.sys.Fs.open_mode_os(path, .ReadWriteCreateNew, 0o600) {
+            .Ok(fd) => {
+                errdefer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.remove_os(path)?
+                return fd
+            }
+            .Err(refusal) => if refusal.kind != .Exists || number >= MOST_TRIES { fail refusal }
+        }
+        number += 1
+    }
+    fail std.sys.io_of(std.os.EEXIST, folder)
+}
+
+priv fn refuse_changed(image: etch.Image) needs { std.sys.Fs } fails { Unreadable } {
+    let stat = std.sys.Fs.stat(image.path) catch { e => fail unopenable(image.name, e.kind) }
+    if stat.len != image.packed_size || std.num.max(stat.modified.ns, 0).to_u64() != image.modified_ns { fail changed(image.name) }
+}
+
+priv fn refuse_without_room(folder: str, image: etch.Image) needs { std.sys.Process } fails { Unreadable } {
+    if std.os.target() is .Windows {
+        let own = std.sys.command(std.sys.Process.self_path() ?? "")
+        own.args = [ROOM_OPTION.clone(), folder.clone()]
+        let answer: Option<std.sys.Output> = try std.sys.Process.run(own)
+        let free = if answer is .Some(output) { std.num.parse_u64(output.stdout.trim()) ?? std.u64.MAX } else { std.u64.MAX }
+        if free < room_for(image) { fail no_room(folder, image) }
+        return
+    }
+    let ask = std.sys.command("df")
+    ask.args = ["--output=avail", "--block-size=1", "--", folder.clone()]
+    let told: Option<std.sys.Output> = try std.sys.Process.run(ask)
+    let .Some(output) = told else { return }
+    let lines = output.stdout.lines()
+    if lines.len() < 2 { return }
+    let free = std.num.parse_u64(lines[1].trim()) ?? std.u64.MAX
+    if free < room_for(image) { fail no_room(folder, image) }
+}
+
+/// The disk space to ask for. When the unpacked size is unknown, it is at least the packed one.
+priv fn room_for(image: etch.Image) -> u64 { (image.unpacked_size ?? image.packed_size) + SPARE_BYTES }
+
+priv fn no_room(folder: str, image: etch.Image) -> Unreadable {
+    let least = if image.unpacked_size.is_some() { "" } else { "more than " }
+    let needed = (room_for(image) + 99_999_999) / 100_000_000
+    Unreadable { message: "${image.name} has to be unpacked first, which needs $least${needed / 10}.${needed % 10} GB of free space in $folder. Free some space and try again." }
+}
+
+priv fn unwritten(folder: str, image: etch.Image, kind: std.sys.IoKind) -> Unreadable {
+    if kind == (.Other { code: std.os.ENOSPC }) || kind == (.Other { code: OVER_QUOTA }) { return no_room(folder, image) }
+    Unreadable { message: "${image.name} could not be unpacked into $folder: ${kind.message()}. Check that disk and try again." }
+}
+
+priv fn no_folder(folder: str) -> Unreadable { Unreadable { message: "$folder could not be used to unpack the image. Check that you may write there and try again." } }

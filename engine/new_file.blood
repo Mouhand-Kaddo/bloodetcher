@@ -1,0 +1,132 @@
+namespace engine
+
+priv const NO_FILE_NAME: str = "Choose a folder and a name for the new file."
+priv const NO_FOLDER: str = "This folder does not exist. Choose another one."
+priv const NOT_YOUR_FOLDER: str = "Your own account cannot save in this folder. Choose a folder in your home."
+priv const OUT_OF_REACH_FOLDER: str = "Administrator tools cannot save in this folder, such as a network share. Choose a folder on this computer."
+priv const DISK_FULL: str = "The disk with this folder is full, so the unfinished file was removed. Free some space or choose another disk."
+priv const FILE_TOO_LONG: str = "The disk with this folder cannot hold a file this large. Choose a folder on another disk, or a name that ends in .zst."
+priv const FAT_KIND: str = "4d44"
+priv const LONGEST_FAT_FILE: u64 = 0xffff_ffff
+priv const FILE_TOOL_NS: u64 = 60 * NS_PER_SECOND
+
+/// A file that is still being made. It has a hidden name of its own until `keep` gives it the real one.
+/// Only its owner's rights are ever used to make, name and remove it.
+pub linear struct NewFile { fd: std.os.Fd, owner: Option<Account>, hidden: str, wanted: str, is_kept: bool }
+
+/// Where the file goes, with links in the folder part followed.
+priv fn real_place(path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    let name = std.path.file_name_in(std.path.host_flavor(), path) ?? ""
+    if name.is_empty() || name == "." || name == ".." || path.ends_with("/") || !drives.is_file_name(name) { fail Refused { message: NO_FILE_NAME } }
+    let real = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => fail Refused { message: NO_FOLDER } }
+    let found = (try std.sys.Fs.lstat(real)).ok()
+    if !(found is .Some(stat) && stat.kind is .Dir) { fail Refused { message: NO_FOLDER } }
+    std.path.join_in(std.path.host_flavor(), real, name)
+}
+
+/// Makes the hidden file next to `wanted`, a place from `real_place`.
+priv fn make_file(wanted: str, owner: Option<Account>) -> NewFile needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { Refused } {
+    let folder = std.path.parent_in(std.path.host_flavor(), wanted) ?? "/"
+    let .Some(printed) = make_hidden(owner, folder) else { fail Refused { message: NOT_YOUR_FOLDER } }
+    let hidden = printed.strip_suffix("\n") ?? printed
+    let fd = std.sys.Fs.open(hidden, .ReadWriteNoFollow) catch {
+        std.sys.IoError { .. } => {
+            remove_hidden(owner, hidden)
+            fail Refused { message: OUT_OF_REACH_FOLDER }
+        }
+    }
+    let file = NewFile { fd: move fd, owner: owner.clone(), hidden, wanted: wanted.clone(), is_kept: false }
+    let problem: Option<str> = if !is_shared_with_tools(file.fd) || !file.is_own() { .Some(NOT_YOUR_FOLDER.clone()) } else if file.is_taken() { .Some(taken(wanted)) } else { .None }
+    if problem is .Some(message) {
+        file.release()
+        fail Refused { message }
+    }
+    file
+}
+
+priv fn make_hidden(owner: Option<Account>, folder: str) -> Option<str> needs { std.sys.Process } {
+    if std.os.target() is .Windows { return run_for(.None, new_file_words(owner, "make", folder)) }
+    run_for(owner, ["/usr/bin/mktemp", "--", std.path.join(folder, ".bloodetcher-XXXXXXXXXX")])
+}
+
+priv fn remove_hidden(owner: Option<Account>, hidden: str) needs { std.sys.Process } {
+    let _removed = if std.os.target() is .Windows { run_for(.None, new_file_words(owner, "remove", hidden)) } else { run_for(owner, ["/usr/bin/rm", "-f", "--", hidden.clone()]) }
+}
+
+/// Whether the opened file is an empty one that belongs to the owner, and not something put in its place.
+pub fn NewFile.is_own(file: NewFile) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(stat) = try std.sys.Fs.stat_fd(file.fd) else { return false }
+    if !(stat.kind is .File) || stat.len != 0 || stat.nlink != 1 { return false }
+    let .Some(owner) = file.owner else { return true }
+    if std.os.target() is .Windows { return is_open_to(owner.user, file.hidden, stat) }
+    let printed = run_for(.None, ["/usr/bin/stat", "--dereference", "--format=%u", "--", held_path(file.fd, file.hidden)])
+    (printed ?? "").trim() == owner.user
+}
+
+/// Whether something already has the name that was asked for.
+pub fn NewFile.is_taken(file: NewFile) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(file.wanted)).is_ok() }
+
+priv fn taken(wanted: str) -> str {
+    "There is already a file named ${drives.readable(std.path.file_name_in(std.path.host_flavor(), wanted) ?? "")}. Choose another name."
+}
+
+/// The bytes that are free beside the file, and the kind of that file system.
+pub fn NewFile.room(file: NewFile) -> Option<(u64, str)> needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let folder = std.path.parent_in(std.path.host_flavor(), file.wanted) ?? ""
+        let told = std.text.split((run_for(.None, new_file_words(file.owner, "room", folder)) ?? "").trim(), " ")
+        return if told.len() == 2 { .Some((std.text.parse_u64(told[0]) ?? 0, told[1].clone())) } else { .None }
+    }
+    let printed = run_for(.None, ["/usr/bin/stat", "--file-system", "--format=%a %S %t", "--", held_path(file.fd, file.hidden)]) ?? ""
+    let words = std.text.split(printed.trim(), " ")
+    if words.len() != 3 { return .None }
+    .Some(((std.text.parse_u64(words[0]) ?? 0) * (std.text.parse_u64(words[1]) ?? 0), words[2].clone()))
+}
+
+/// Refuses a file of `len` bytes that the disk has no room for.
+pub fn NewFile.check_room(file: NewFile, len: u64) needs { std.sys.Process } fails { Refused } {
+    let .Some((free, kind)) = file.room() else { return }
+    if kind == FAT_KIND && len > LONGEST_FAT_FILE { fail Refused { message: FILE_TOO_LONG } }
+    if len > free {
+        fail Refused { message: "The new file needs ${in_large_units(len)}, but the disk with this folder has ${in_large_units(free)} free. Free some space, choose another disk, or end the name in .zst to pack it." }
+    }
+}
+
+priv fn in_large_units(bytes: u64) -> str {
+    if bytes < 1_000_000_000 { return "${(bytes + 999_999) / 1_000_000} MB" }
+    let tenths = (bytes + 50_000_000) / 100_000_000
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+/// Gives the finished file its real name, unless another file has taken it meanwhile.
+pub fn NewFile.keep(mut file: NewFile) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    if std.os.target() is .Windows {
+        let words = new_file_words(file.owner, "keep", file.hidden)
+        words.push(file.wanted.clone())
+        let _moved = run_for(.None, move words)
+    } else {
+        let _moved = run_for(file.owner, ["/usr/bin/mv", "--no-clobber", "--no-target-directory", "--", file.hidden.clone(), file.wanted.clone()])
+    }
+    let named = (try std.sys.Fs.lstat(file.wanted)).ok()
+    file.is_kept = if named is .Some(stat) { stat.file_id().is_some() && stat.file_id() == identity(file.fd) } else { false }
+    if !file.is_kept { fail Refused { message: if named.is_some() { taken(file.wanted) } else { NOT_YOUR_FOLDER } } }
+}
+
+/// Closes the file, and removes it unless it was finished.
+pub fn NewFile.release(move file: NewFile) needs { std.sys.Fs, std.sys.Process } {
+    let NewFile { fd, owner, hidden, is_kept, .. } = move file
+    std.sys.Fs.close_quiet(move fd)
+    if is_kept { return }
+    remove_hidden(owner, hidden)
+}
+
+/// What a command printed when it is run with the rights of `owner`, or nothing when it failed.
+priv fn run_for(owner: Option<Account>, move words: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let all = if owner is .Some(account) { words_as(account, move words) } else { move words }
+    let command = std.sys.command(all[0])
+    command.args = all.view_of()[1..].to_vec()
+    command.timeout_ns = FILE_TOOL_NS
+    let output: Option<std.sys.Output> = try std.sys.Process.run(command)
+    output.map { move finished => finished.stdout }
+}

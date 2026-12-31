@@ -1,0 +1,81 @@
+namespace blank
+
+priv const TOOL_FOLDERS: [str; 6] = ["/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/run/current-system/sw/bin"]
+priv const LARGEST_AUTOMATIC_JOURNAL: u64 = 16 * GIBIBYTE
+
+/// A program that makes one file system, and the package it comes in.
+@derive(Eq, Show)
+pub struct Tool { pub program: str, pub package: str }
+
+/// The program a file system needs, or nothing when BloodEtcher makes it alone.
+pub fn tool_for(file_system: etch.FileSystem) -> Option<Tool> {
+    if std.os.target() is .Windows { return .None }
+    match file_system {
+        .Ntfs => .Some(Tool { program: "mkfs.ntfs", package: "ntfs-3g" })
+        .Udf => .Some(Tool { program: "mkudffs", package: "udftools" })
+        .Ext4 => .Some(Tool { program: "mkfs.ext4", package: "e2fsprogs" })
+        .Automatic | .Fat32 | .ExFat | .ReFs => .None
+    }
+}
+
+/// Whether Windows itself makes this file system for BloodEtcher, once the drive has a partition for it.
+pub fn is_made_by_windows(file_system: etch.FileSystem) -> bool { std.os.target() is .Windows && file_system is .Ntfs | .Udf }
+
+/// The drive to write before Windows makes the real file system: an empty exFAT one, so that nobody is asked to format it meanwhile.
+pub fn Shape.stand_in(shape: Shape) -> Shape {
+    if !is_made_by_windows(shape.file_system) { return shape.clone() }
+    let cluster = automatic_cluster(.ExFat, shape.capacity, shape.sector)
+    Shape { file_system: .ExFat, cluster, label: "", shown_name: "", is_branded: false, ..shape.clone() }
+}
+
+/// Where the program for `file_system` is on this computer.
+pub fn find_tool(file_system: etch.FileSystem) -> Option<str> needs { std.sys.Fs } {
+    if tool_for(file_system) is .Some(tool) { find_program(tool.program) } else { .None }
+}
+
+/// Where a program is, looking only in folders that belong to the system.
+pub fn find_program(program: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in TOOL_FOLDERS {
+        let path = "$folder/$program"
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}
+
+/// What to say when the program for `file_system` is not installed.
+pub fn missing_tool(file_system: etch.FileSystem) -> str {
+    let package = tool_for(file_system).map { move tool => tool.package } ?? ""
+    "${name_of(file_system)} needs the $package package. Install it and try again, or pick another file system."
+}
+
+/// What the program is asked to do to `file`, which stands in for the partition. Files on ext4 and UDF belong to `owner`, a user and a group number.
+pub fn Shape.tool_arguments(shape: Shape, file: str, owner: Option<(str, str)>) -> Vec<str> {
+    let (start, _) = shape.partition()
+    match shape.file_system {
+        .Ntfs => [
+            "--quiet", "--fast", "--force", "--sector-size", "${shape.sector}", "--cluster-size", "${shape.cluster}"
+            "--partition-start", "${start / shape.sector}", "--heads", "255", "--sectors-per-track", "63", "--label", shape.label.clone(), file.clone()
+        ]
+        .Udf => {
+            let words: Vec<str> = ["--utf8", "--media-type=hd", "--udfrev=0x0201", "--bootarea=erase", "--blocksize=${shape.sector}", "--label=${shape.label}"]
+            if owner is .Some(who) {
+                words.push("--uid=${who.0}")
+                words.push("--gid=${who.1}")
+            }
+            words.push(file.clone())
+            words
+        }
+        .Ext4 => {
+            let words: Vec<str> = ["-q", "-F", "-b", "${shape.cluster}", "-m", "0", "-L", shape.label.clone()]
+            if shape.capacity >= LARGEST_AUTOMATIC_JOURNAL { words.push("-J")
+                words.push("size=64")
+            }
+            let root = if owner is .Some(who) { ",root_owner=${who.0}:${who.1}" } else { "" }
+            words.push("-E")
+            words.push("nodiscard,lazy_itable_init=1$root")
+            words.push(file.clone())
+            words
+        }
+        .Automatic | .Fat32 | .ExFat | .ReFs => []
+    }
+}

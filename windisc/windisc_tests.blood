@@ -1,0 +1,16 @@
+namespace windisc
+
+test "a disc starts its descriptors where every reader looks" {
+    for style in [Style.Plain, .FoldersApart] {
+        let disc = iso(windows_files(wim([noise(10, 1)], 0)), style)
+        assert std.bytes.load_u16_le(disc, ANCHOR_AT * BLOCK) == 2
+        assert disc.len() % BLOCK == 0
+    }
+}
+
+test "a WIM lists its resources and hashes what comes before its description" {
+    let bytes = wim([noise(40, 1), noise(50, 2)], 1_048_576)
+    let integrity_at = std.bytes.load_u64_le(bytes, 132)
+    let table_end = WIM_HEADER + 90 + 2 * WIM_ENTRY
+    assert bytes[integrity_at..].to_vec() == integrity(bytes[WIM_HEADER..table_end], 1_048_576)
+}

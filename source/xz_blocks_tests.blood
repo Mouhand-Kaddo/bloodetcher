@@ -1,0 +1,70 @@
+namespace source
+
+priv fn drain_fast(image: etch.Image) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Process, std.sys.Threads } fails { Unreadable } {
+    let collected = std.bytes.Bytes.new()
+    let count = stream_fast(image, { chunk =>
+        collected.push_bytes(chunk)
+        true
+    })?
+    assert count == collected.len()
+    collected
+}
+
+priv fn runs_side_by_side(image: etch.Image) -> bool needs { std.sys.Fs } fails { Unreadable, std.sys.IoError } {
+    let fd = std.sys.Fs.open(image.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    xz_plan(fd, image)?.is_some()
+}
+
+test "every packing unpacks to the same bytes on several threads" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("source-fast")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        let has_xz = !(std.os.target() is .Windows)
+        if has_xz {
+            run_tool(dir.path(), "filtered.xz", "xz", ["-c", "--x86", "--lzma2=preset=0", "--block-size=300000", IMAGE_NAME])?
+            run_tool(dir.path(), "sha.xz", "xz", ["-0c", "--check=sha256", "--block-size=300000", IMAGE_NAME])?
+        }
+        run_tool(dir.path(), "single.xz", "xz", ["-0c", "-T1", IMAGE_NAME])?
+        run_tool(dir.path(), "threads.xz", "xz", ["-0c", "-T2", "--block-size=300000", IMAGE_NAME])?
+        let sample = sample_image()
+        for file in ALL_PACKED { assert drain_fast(inspect(dir.join(file)?)?)?.view_of() == sample.view_of() }
+        for file in ["single.xz", "filtered.xz", "sha.xz", "threads.xz"] {
+            if !has_xz && (file == "filtered.xz" || file == "sha.xz") { continue }
+            assert drain_fast(inspect(dir.join(file)?)?)?.view_of() == sample.view_of()
+        }
+        for file in ["blocks.xz", "sha.xz", "threads.xz"] { assert (!has_xz && file == "sha.xz") || runs_side_by_side(inspect(dir.join(file)?)?)? }
+        for file in ["single.xz", "two.xz", "filtered.xz"] { assert (!has_xz && file == "filtered.xz") || !runs_side_by_side(inspect(dir.join(file)?)?)? }
+    }
+}
+
+test "a cut or damaged xz file with several blocks never ends in success" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.r#test.TempDir.with_prefix("source-fast-cut")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        pack_sample(dir.path())?
+        let path = dir.join("blocks.xz")?
+        let whole = std.sys.Fs.read(path)?
+        let image = inspect(path)?
+        assert drain_fast(image)?.view_of() == sample_image().view_of()
+        for kept in [whole.len() - 1, whole.len() - 13, whole.len() / 2, 30] {
+            std.sys.Fs.write(path, whole.slice(0, kept))?
+            assert (try drain_fast(etch.Image { packed_size: kept, ..image.clone() })).is_err()
+        }
+        for step in 0u64..60 {
+            let at = if step < 40 { step } else if step < 50 { whole.len() / 50 * (step - 40) } else { whole.len() - 1 - (step - 50) * 5 }
+            let corrupt = whole.clone()
+            corrupt[at] = corrupt[at] ^ 0x15
+            std.sys.Fs.write(path, corrupt)?
+            assert (try drain_fast(image)).is_err()
+        }
+        std.sys.Fs.write(path, whole)?
+        let calls: u64 = 0
+        let _ = stream_fast(image, { _ =>
+            calls += 1
+            false
+        })?
+        assert calls == 1
+    }
+}

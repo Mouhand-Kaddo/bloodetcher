@@ -1,0 +1,100 @@
+/// The speed of a drive over the whole job, in a fixed amount of memory.
+namespace command
+
+priv const MOST_SAMPLES: u64 = 720
+priv const FIRST_INTERVAL_NS: u64 = 250_000_000
+
+/// What a drive was busy with: getting ready, the job itself, or reading it back.
+@derive(Copy, Eq, Show)
+priv enum Pass { Early, Work, Check }
+
+@derive(Copy, Eq, Show)
+priv struct Sample { speed: u64, pass: Pass }
+
+@derive(Copy, Eq, Show)
+pub struct Tally { sum: u64 = 0, count: u64 = 0 }
+
+/// Speeds at an even pace from the start of the job. When it is full, neighbours are merged and the pace halves.
+pub struct History {
+    samples: Vec<Sample> = []
+    every_ns: u64 = 250_000_000
+    next_ns: Option<u64> = .None
+    peak: u64 = 0
+    wrote: Tally = Tally {}
+    checked: Tally = Tally {}
+}
+
+pub fn Tally.average(tally: Tally) -> u64 { if tally.count == 0 { 0 } else { tally.sum / tally.count } }
+
+pub fn Tally.count_in(tally: Tally, speed: u64) -> Tally { Tally { sum: tally.sum + speed, count: tally.count + 1 } }
+
+pub fn History.note(mut history: History, speed: u64, pass: Pass, now_ns: u64) {
+    if pass != .Early && history.is_early() { history = History {} }
+    let due_ns = history.next_ns ?? now_ns
+    if now_ns < due_ns { return }
+    let missed = std.num.min((now_ns - due_ns) / history.every_ns, MOST_SAMPLES)
+    for _ in 0..missed + 1 { history.samples.push(Sample { speed, pass }) }
+    history.next_ns = .Some(due_ns + (missed + 1) * history.every_ns)
+    history.peak = std.num.max(history.peak, speed)
+    if speed > 0 {
+        if pass is .Check { history.checked = history.checked.count_in(speed) } else { history.wrote = history.wrote.count_in(speed) }
+    }
+    while history.samples.len() > MOST_SAMPLES { history.halve() }
+}
+
+/// Whether it only covers getting ready. The job itself starts a graph of its own.
+pub fn History.is_early(history: History) -> bool { !history.samples.is_empty() && history.samples[0].pass is .Early }
+
+pub fn History.halve(mut history: History) {
+    let merged: Vec<Sample> = []
+    for i in 0..history.samples.len() / 2 {
+        let (a, b) = (history.samples[2 * i], history.samples[2 * i + 1])
+        merged.push(Sample { speed: a.speed / 2 + b.speed / 2, pass: b.pass })
+    }
+    history.samples = merged
+    history.every_ns *= 2
+}
+
+pub fn History.seconds(history: History) -> u64 { history.samples.len() * (history.every_ns / 1_000_000) / 1000 }
+
+/// The whole history stretched or squeezed to `width` columns.
+pub fn History.spread(history: History, width: u64) -> Vec<Sample> {
+    let have = history.samples.len()
+    if have == 0 || width == 0 { return [] }
+    if have > width {
+        return [history.mean_of(i * have / width, std.num.max((i + 1) * have / width, i * have / width + 1)) for i in 0..width]
+    }
+    let columns: Vec<Sample> = []
+    for i in 0..width {
+        let at = i * (have - 1) * 1000 / std.num.max(width - 1, 1)
+        let left = history.samples[at / 1000]
+        let right = history.samples[std.num.min(at / 1000 + 1, have - 1)]
+        let share = at % 1000
+        let speed = if left.pass == right.pass { (left.speed * (1000 - share) + right.speed * share) / 1000 } else { left.speed }
+        columns.push(Sample { speed, pass: left.pass })
+    }
+    columns
+}
+
+pub fn History.mean_of(history: History, first: u64, end: u64) -> Sample {
+    let sum: u64 = 0
+    for i in first..end { sum += history.samples[i].speed }
+    Sample { speed: sum / (end - first), pass: history.samples[end - 1].pass }
+}
+
+/// A round number at the top of the graph. A short burst into the drive's cache does not flatten the rest.
+pub fn History.ceiling(history: History) -> u64 {
+    let speeds = [sample.speed for sample in history.samples if sample.speed > 0]
+    if speeds.is_empty() { return 1_000_000 }
+    speeds.sort()
+    let usual = speeds[(speeds.len() - 1) * 9 / 10]
+    round_up(std.num.min(speeds[speeds.len() - 1], usual * 3 / 2) * 21 / 20)
+}
+
+/// The next number whose halves are easy to read, such as 120 or 1.6 with its unit.
+priv fn round_up(value: u64) -> u64 {
+    let unit: u64 = 10
+    while unit * 100 <= value { unit *= 10 }
+    for step in [10u64, 12, 16, 20, 24, 30, 40, 50, 60, 80, 100] { if unit * step >= value { return unit * step } }
+    unit * 100
+}

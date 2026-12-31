@@ -1,0 +1,14 @@
+# Changelog
+
+## 0.1.0
+
+The first release. Blood, the language it is written in, is in pre-alpha. Expect rough edges, and keep a backup of what matters.
+
+- Writes raw images and ISOs to one or more USB sticks and SD cards at once, and compares every drive with the image afterwards. Images may be packed as gzip, xz, zstd, bzip2 or zip.
+- Makes Windows install sticks from Windows ISOs, for UEFI and old BIOS computers.
+- Tests drives for bad blocks and false sizes when asked.
+- Empties drives, and saves whole drives to files.
+- Has a window and a terminal command, which also speaks JSON.
+- Refuses system drives, and checks path, serial number and size again right before it writes.
+- Windows 10 and 11 on x86-64: an installer and a `.zip`. They are not signed, so Windows warns about an unknown publisher. Windows asks for administrator rights for every write, format and save. Formatting as ext4 or ReFS is not offered there. It was tried on Windows 11 only, not on Windows 10 or with a standard account, and no computer was started from a stick made on Windows.
+- Linux packages for x86-64: `.deb`, `.rpm`, AppImage and `.tar.gz`. They need glibc 2.35 or newer.

@@ -1,0 +1,195 @@
+namespace engine
+
+priv const MAX_BUFFER_SHIFT: u64 = 4096
+priv const SHIFT_STEP: u64 = 16
+
+@derive(Copy, Eq, Show)
+priv struct Fault { at: u64, is_unreadable: bool }
+
+/// What the blocks of a drive should hold.
+priv enum Expected { Digests { known: Vec<u64> }, Pattern { key: PatternKey } }
+
+/// The blocks still to be read back, shared by every reader of one drive.
+priv struct Checklist {
+    drive: etch.Drive
+    expected: Expected
+    written: u64
+    next: Atomic<u64>
+    checked: Atomic<u64>
+}
+
+priv linear struct Reader { fd: Shared<std.os.Fd>, list: Shared<Checklist>, fault: Shared<Mutex<Option<Fault>>>, stop: Flag }
+
+priv fn Reader.share(reader: Reader) -> Reader {
+    Reader { fd: reader.fd.share(), list: reader.list.share(), fault: reader.fault.share(), stop: reader.stop.share() }
+}
+
+priv fn Reader.release(move reader: Reader) needs { std.sys.Fs } {
+    let Reader { fd, list, fault, stop } = move reader
+    close_shared(move fd)
+    Shared.release(move list)
+    Shared.release_mutex(move fault)
+    stop.release()
+}
+
+priv fn Reader.has_fault(reader: Reader) -> bool { reader.fault.with_mutex { mut known => known.is_some() } }
+
+priv fn Reader.found(reader: Reader, fault: Fault) {
+    reader.fault.with_mutex { mut known =>
+        let is_first = match known {
+            .Some(other) => fault.at < other.at
+            .None => true
+        }
+        if is_first { known = .Some(fault) }
+    }
+}
+
+/// A read buffer whose start is shifted until the drive accepts it for uncached reads.
+pub struct ReadBuffer { priv bytes: std.bytes.Bytes, priv shift: u64, priv tuner: Tuner }
+
+/// Tries each shift against `fd`. Answers nothing when the drive refuses them all.
+pub fn ReadBuffer.fitting(fd: std.os.Fd) -> Option<ReadBuffer> needs { std.sys.Fs } {
+    let bytes = std.bytes.Bytes.with_capacity(CHUNK_BYTES + MAX_BUFFER_SHIFT)
+    let shift: u64 = 0
+    while shift < MAX_BUFFER_SHIFT {
+        bytes.clear()
+        bytes.resize(shift, 0)
+        let is_refused = match try std.sys.Fs.read_at(fd, 0, SECTOR_BYTES, mut bytes) {
+            .Ok(_) => false
+            .Err(refusal) => refusal.kind is .Invalid
+        }
+        if !is_refused { return .Some(ReadBuffer { bytes: move bytes, shift, tuner: Tuner {} }) }
+        shift += SHIFT_STEP
+    }
+    .None
+}
+
+/// Fills the buffer with `len` bytes from `at`. Answers false when the drive cannot give them all.
+pub fn ReadBuffer.load(mut buffer: ReadBuffer, fd: std.os.Fd, at: u64, len: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    buffer.bytes.clear()
+    buffer.bytes.resize(buffer.shift, 0)
+    let stride = buffer.tuner.stride()
+    let began = std.sys.Clock.now()
+    let done: u64 = 0
+    while done < len {
+        let got = std.sys.Fs.read_at(fd, at + done, std.num.min(stride, len - done), mut buffer.bytes) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return false }
+        done += got
+    }
+    buffer.tuner.learn(len, std.sys.Clock.now() - began)
+    true
+}
+
+priv fn Reader.check_next(reader: Reader, mut buffer: ReadBuffer, mut scratch: Vec<Pattern>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if reader.stop.is_raised() || reader.has_fault() { return false }
+    let i = reader.list.with { list => list.next.fetch_add(1, .Relaxed) }
+    let is_done = reader.list.with { list => i * CHUNK_BYTES >= list.written }
+    if is_done { return false }
+    let fault: Option<Fault> = reader.list.with { list =>
+        let at = i * CHUNK_BYTES
+        let len = std.num.min(CHUNK_BYTES, list.written - at)
+        let is_read = reader.fd.with { fd => buffer.load(fd, at, stored_len(list.drive, at, len)) }
+        let is_same = is_read && match list.expected {
+            .Digests { known } => std.hash.xxh64(buffer.view_to(len), 0) == known[i]
+            .Pattern { .. } => scratch[0].fits(at, buffer.view_to(len))
+        }
+        let _ = list.checked.fetch_add(len, .Relaxed)
+        if is_same { .None } else { .Some(Fault { at, is_unreadable: !is_read }) }
+    }
+    if fault is .Some(found) { reader.found(found) }
+    true
+}
+
+priv fn Reader.scratch(reader: Reader) -> Vec<Pattern> {
+    reader.list.with { list => match list.expected {
+        .Digests { .. } => []
+        .Pattern { key } => [Pattern.new(key)]
+    } }
+}
+
+/// The first `len` bytes that were loaded.
+pub fn ReadBuffer.view_to(buffer: ReadBuffer, len: u64) -> [u8] from { buffer } { buffer.bytes.view_range(buffer.shift, buffer.shift + len) }
+
+priv fn read_along(move reader: Reader) needs { std.sys.Fs, std.sys.Clock } {
+    let fitting = reader.fd.with { fd => ReadBuffer.fitting(fd) }
+    if fitting is .Some(buffer) {
+        let scratch = reader.scratch()
+        while reader.check_next(mut buffer, mut scratch) {}
+    }
+    reader.release()
+}
+
+priv fn verify_image(lane: Lane, move digests: Vec<u64>, written: u64, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { Setback } {
+    let list = Checklist { drive: lane.drive.clone(), expected: .Digests { known: move digests }, written, next: Atomic.new(0), checked: Atomic.new(0) }
+    if read_back(lane.fd, move list, lane.plan.readers, mut gauge, lane.desk)? is .Some(found) {
+        fail if found.is_unreadable { unreadable_at(found.at) } else { mismatch_at(found.at) }
+    }
+}
+
+/// Reads everything on the list with up to `readers` threads and answers the first block that is not as expected.
+priv fn read_back(fd: Shared<std.os.Fd>, move list: Checklist, readers: u64, mut gauge: Gauge, desk: Desk) -> Option<Fault>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } fails { Setback }
+{
+    let written = list.written
+    let before = gauge.bytes
+    let blocks = (written + CHUNK_BYTES - 1) / CHUNK_BYTES
+    let reader = Reader { fd: fd.share(), list: Shared.new(move list), fault: Shared.new_mutex(Option<Fault>.None), stop: desk.stop.share() }
+    let helpers: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    for _ in 1..std.num.min(readers, blocks) {
+        match std.sys.Thread.spawn(reader.share(), { move own => read_along(move own) }) {
+            .Ok(thread) => helpers.push_linear(move thread)
+            .Err(refusal) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move refusal
+                arg.release()
+            }
+        }
+    }
+    let progress = try read_and_report(reader, mut gauge, desk)
+    Vec.drain_with(move helpers) { move thread => std.sys.Thread.join(move thread) }
+    let checked = reader.list.with { list => list.checked.load(.Acquire) }
+    let fault = reader.fault.with_mutex { mut known => known }
+    reader.release()
+    if fault.is_some() { return fault }
+    progress?
+    if checked != written { fail Setback.Stopped }
+    gauge.bytes = before + checked
+    .None
+}
+
+priv fn read_and_report(reader: Reader, mut gauge: Gauge, desk: Desk) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    let fitting = reader.fd.with { fd => ReadBuffer.fitting(fd) }
+    let .Some(buffer) = fitting else { fail unreadable_at(0) }
+    let scratch = reader.scratch()
+    let before = gauge.bytes
+    while reader.check_next(mut buffer, mut scratch) {
+        let checked = reader.list.with { list => list.checked.load(.Relaxed) }
+        gauge.advance(before + checked - gauge.bytes, desk)?
+    }
+}
+
+/// The first sector from `at` on that cannot be read, when there is one before `end`.
+pub fn ReadBuffer.find_bad_sector(mut buffer: ReadBuffer, fd: std.os.Fd, at: u64, end: u64, sector: u64) -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    let from = at / sector * sector
+    while from < end {
+        if !buffer.load(fd, from, std.num.min(sector, end - from)) { return .Some(from / sector) }
+        from += sector
+    }
+    .None
+}
+
+/// Any `len` bytes from `at`, read in whole sectors. Answers nothing when the drive cannot give them.
+pub fn ReadBuffer.fetch(mut buffer: ReadBuffer, fd: std.os.Fd, at: u64, len: u64, capacity: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    if at > capacity || len > capacity - at { return .None }
+    let found: Vec<u8> = []
+    let end = at + len
+    let from = at / SECTOR_BYTES * SECTOR_BYTES
+    while from < end {
+        let span = std.num.min(CHUNK_BYTES, std.num.min(round_to_sector(end), capacity) - from)
+        if !buffer.load(fd, from, span) { return .None }
+        let skipped = std.num.max(at, from) - from
+        let wanted = std.num.min(end - from, span)
+        found.push_bytes(buffer.bytes.view_range(buffer.shift + skipped, buffer.shift + wanted))
+        from += span
+    }
+    .Some(found)
+}

@@ -1,0 +1,321 @@
+namespace app
+
+priv const REFRESH_NS: u64 = 2000000000
+priv const LISTEN_NS: u64 = 60000000
+priv const UNANSWERED_STOP_ROUNDS: u64 = 40
+priv const PROGRESS_NS: u64 = 100000000
+priv const CHECKSUM_STEP: u64 = 32000000
+priv const LONGEST_LINE: u64 = 65536
+priv const MOST_RECENT: u64 = 3
+priv const WHOLE_PATH: str = if std.os.windows() { r#"Type the whole path, such as C:\Users\Sam\stick.img."# } else { "Type the whole path, such as /home/sam/stick.img." }
+
+priv fn tell(news: std.sync.Channel<Msg>, move msg: Msg) { let _ = news.try_send(move msg) }
+
+/// Lists drives every two seconds and reports the list whenever it changes, until `ticks` closes.
+pub fn watch_drives(practice_dir: str, ticks: std.sync.Channel<bool>, news: std.sync.Channel<Msg>) needs { std.sys.Process, std.sys.Fs } {
+    let last: Option<Msg> = .None
+    while true {
+        let found: Msg = try {
+            .DrivesListed(if practice_dir.is_empty() { drives.list()? } else { drives.list_practice(practice_dir)? })
+        } catch { drives.Unavailable { message } => .DrivesUnavailable(message) }
+        let same = if last is .Some(before) { before == found } else { false }
+        if !same {
+            last = .Some(found.clone())
+            tell(news, move found)
+        }
+        if ticks.recv_timeout(REFRESH_NS) is .Err(.Closed) { return }
+    }
+}
+
+/// Something on disk the window wants to know about.
+@derive(Eq, Show)
+pub enum Question { Recent, Image(str), Place(str), SuggestPlace(str), Portal(Parcel) }
+
+/// Describes each image, and tries each place for a new file, until `questions` closes.
+pub fn look_up(home: str, questions: std.sync.Channel<Question>, news: std.sync.Channel<Msg>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, SharedFiles } {
+    while true {
+        let question = try { questions.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let path = match question {
+            .Image(path) => path
+            .Recent => { tell(news, .RecentFound(command.recent_images(home, MOST_RECENT))); continue }
+            .SuggestPlace(name) => { tell(news, .PlaceSuggested(command.suggested_place(name, home))); continue }
+            .Portal(parcel) => { tell(news, .PortalAnswered { files: portal_files(parcel.portal_key), parcel }); continue }
+            .Place(typed) => {
+                let answer: Result<str, str> = if std.path.is_abs_in(std.path.host_flavor(), typed) { command.new_path(typed) } else { .Err(WHOLE_PATH) }
+                tell(news, .PlaceChecked { typed, answer })
+                continue
+            }
+        }
+        let answer: Msg = try {
+            .ImageRead { path: path.clone(), image: source.inspect(real_place(path))? }
+        } catch { source.Unreadable { message } => .ImageUnreadable { path: path.clone(), message } }
+        tell(news, move answer)
+    }
+}
+
+@derive(Eq, std.Json)
+priv struct PortalReply { data: Vec<Vec<str>> }
+
+/// The files the desktop's document portal holds under `key`, or none when it does not answer.
+priv fn portal_files(key: str) -> Vec<str> needs { std.sys.Process } {
+    let said = answer_of("busctl", [
+        "--user", "--json=short", "--timeout=5", "call", "org.freedesktop.portal.Documents", "/org/freedesktop/portal/documents"
+        "org.freedesktop.portal.FileTransfer", "RetrieveFiles", "sa{sv}", "--", key.clone(), "0"
+    ])
+    try {
+        let reply = std.json.decode<PortalReply>(said)?
+        if reply.data.is_empty() { [] } else { reply.data[0].clone() }
+    } catch { std.json.Bad { .. } => [] }
+}
+
+/// Works out the checksums of each image that arrives, dropping one as soon as another is asked for.
+pub fn work_out_checksums(images: std.sync.Channel<Reading>, news: std.sync.Channel<Msg>) needs { std.sys.Fs, std.sys.Process, std.sys.Threads } {
+    while true {
+        let Reading { path, round } = try { images.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let told: u64 = 0
+        let answer: Msg = try {
+            let checksums = command.digests_of(path, { bytes =>
+                if bytes >= told + CHECKSUM_STEP {
+                    told = bytes
+                    tell(news, .ChecksumsReading { round, bytes })
+                }
+                !images.is_closed() && images.len() == 0
+            })?
+            .ChecksumsRead { round, checksums }
+        } catch { command.Undigested { message } => .ChecksumsFailed { round, message } }
+        if images.len() == 0 { tell(news, move answer) }
+    }
+}
+
+/// Which file the picker is for: an image to open, starting in a folder, or a new file with a suggested name.
+@derive(Eq, Show)
+pub enum Pickup { Image(str), Place(str) }
+
+priv const PICKERS: [str; 2] = ["zenity", "kdialog"]
+priv const IMAGE_PATTERNS: str = "*.iso *.img *.raw *.gz *.xz *.zst *.bz2 *.zip"
+
+priv fn picker_command(program: str, pickup: Pickup) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    let is_zenity = program == "zenity"
+    cmd.args = match pickup {
+        .Place(name) if is_zenity => ["--file-selection", "--save", "--title=Save the drive to a file", "--filename=$name"]
+        .Place(name) => ["--title", "Save the drive to a file", "--getsavefilename", name.clone()]
+        .Image(folder) if is_zenity => ["--file-selection", "--title=Choose an image", "--filename=$folder/", "--file-filter=Disk images | $IMAGE_PATTERNS", "--file-filter=All files | *"]
+        .Image(folder) => ["--title", "Choose an image", "--getopenfilename", if folder.is_empty() { "." } else { folder.clone() }, "Disk images ($IMAGE_PATTERNS);;All files (*)"]
+    }
+    cmd
+}
+
+priv fn own_picker(pickup: Pickup) -> std.sys.Command needs { std.sys.Process, std.sys.Fs } {
+    let own = std.sys.command(own_path())
+    own.args = match pickup {
+        .Image(folder) => [win.PICK_OPTION.clone(), folder.clone()]
+        .Place(name) => [win.PLACE_OPTION.clone(), name.clone()]
+    }
+    own
+}
+
+/// Starts the first file picker that is installed.
+priv fn start_picker(pickup: Pickup) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Fs } {
+    let commands: Vec<std.sys.Command> = if std.os.target() is .Windows { [own_picker(pickup)] } else { [picker_command(program, pickup) for program in PICKERS] }
+    for command in commands {
+        let options = std.sys.SpawnOptions { stdin: .Null, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+        let started = try std.sys.spawn_io(command, options)
+        if move started is .Ok(child) { return .Some(move child) }
+    }
+    .None
+}
+
+priv fn without_newline(s: str) -> str { if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// Shows the file picker once per request, until `asks` closes.
+pub fn pick_files(asks: std.sync.Channel<Pickup>, news: std.sync.Channel<Msg>) needs { std.sys.Process, std.sys.Fs } {
+    while true {
+        let pickup = try { asks.recv()? } catch { std.sync.ChannelClosed {} => return }
+        match start_picker(pickup) {
+            .None => tell(news, .PickerMissing)
+            .Some(child) => {
+                let said = std.bytes.Bytes.new()
+                let abandoned = false
+                while true {
+                    if asks.is_closed() { abandoned = true; break }
+                    let got = child.read_stdout_within(mut said, LISTEN_NS) catch {
+                        std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { 0 }
+                    }
+                    if got == 0 { break }
+                }
+                if abandoned { std.sys.IoChild.abort(move child); return }
+                let ended = try std.sys.IoChild.wait(move child)
+                let path = without_newline(std.text.from_utf8_lossy(said.view_of()))
+                if ended is .Ok(.Code { code: 0 }) && !path.is_empty() {
+                    tell(news, if pickup is .Image(_) { .ImageChosen(path) } else { .PlacePicked(path) })
+                } else if std.os.target() is .Windows && ended is .Ok(.Code { code: 2 }) {
+                    tell(news, .PickerMissing)
+                } else {
+                    tell(news, .PickerClosed)
+                }
+            }
+        }
+    }
+}
+
+/// The first line `program` prints for `args`, or nothing when it fails.
+pub fn answer_of(program: str, args: [str]) -> str needs { std.sys.Process } {
+    let ask = std.sys.command(program)
+    ask.args = args.to_vec()
+    let out: Option<std.sys.Output> = try std.sys.Process.run(ask)
+    match out {
+        .Some(o) => without_newline(std.text.from_utf8_lossy(o.stdout))
+        .None => ""
+    }
+}
+
+/// The absolute path of this program, which `pkexec` insists on.
+pub fn own_path() -> str needs { std.sys.Process, std.sys.Fs } {
+    if std.os.target() is .Windows { return std.sys.Process.self_path() ?? "" }
+    let stat = std.sys.Fs.read("/proc/self/stat") catch { std.sys.IoError { .. } => return "" }
+    let text = std.text.from_utf8_lossy(stat)
+    let pid = text[0..std.bytes.find_byte(text, 0, text.len(), ' ')].clone()
+    answer_of("readlink", ["/proc/$pid/exe"])
+}
+
+priv fn writer_command(job: etch.Job, path_for_root: str) -> std.sys.Command needs { std.sys.Process, std.sys.Fs } {
+    let exe = own_path()
+    let elevated = job.practice_dir.is_empty()
+    if std.os.target() is .Windows {
+        let own = std.sys.command(exe)
+        own.args = [if elevated { win.ELEVATE_OPTION.clone() } else { "--writer" }]
+        return own
+    }
+    let cmd = std.sys.command(if elevated { "pkexec" } else { exe })
+    cmd.args = if elevated { ["--disable-internal-agent", path_for_root.clone(), "--writer"] } else { ["--writer"] }
+    cmd
+}
+
+/// Runs one writer per job and passes on what it says, until `jobs` closes.
+/// `path_for_root` is the program that is started as administrator.
+pub fn write_jobs(jobs: std.sync.Channel<Assignment>, path_for_root: str, cache: str, caller: Option<str>, stops: std.sync.Channel<bool>, news: std.sync.Channel<Msg>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Threads, std.sys.Clock }
+{
+    while true {
+        let Assignment { job, packed } = try { jobs.recv()? } catch { std.sync.ChannelClosed {} => return }
+        while stops.try_recv() is .Ok(_) {}
+        let ended = if packed is .Some(image) {
+            write_unpacked(image, path_for_root, cache, caller, job, stops, news)
+        } else {
+            attend_writer(writer_command(job, path_for_root), std.json.encode(job), stops, news)
+        }
+        tell(news, .WriterEnded(ended))
+    }
+}
+
+/// Unpacks `image` as the user, before any password is asked for, and has the writer use the unpacked file.
+priv fn write_unpacked(image: etch.Image, path_for_root: str, cache: str, caller: Option<str>, job: etch.Job, stops: std.sync.Channel<bool>, news: std.sync.Channel<Msg>) -> WriterEnd
+    needs { std.sys.Process, std.sys.Fs, std.sys.Threads, std.sys.Clock }
+{
+    let began_ns = std.sys.Clock.now()
+    let told_ns: u64 = 0
+    let made = engine.unpack_for(caller, image, cache, { done =>
+        let now_ns = std.sys.Clock.now()
+        if done == 0 || now_ns - told_ns > PROGRESS_NS {
+            told_ns = now_ns
+            let speed = (done.to_f64() * 1_000_000_000.0 / std.num.max(now_ns - began_ns, 1).to_f64()).to_u64()
+            for target in 0..job.targets.len() {
+                say_event(news, .Progress { target, stage: .Unpacking, bytes: done, total: image.unpacked_size ?? 0, bytes_per_second: speed })
+            }
+        }
+        !(stops.try_recv() is .Ok(_)) && !stops.is_closed()
+    }) catch { source.Unreadable { message } => {
+        say_event(news, .JobFailed { message: "Nothing was changed. $message" })
+        return .Exited(1)
+    } }
+    let .Some(unpacked) = made else { return .Killed }
+    for target in 0..job.targets.len() {
+        say_event(news, .Progress { target, stage: .Waiting, bytes: 0, total: 0, bytes_per_second: 0 })
+    }
+    if !job.checksum.is_empty() {
+        let is_stopped = false
+        let why = command.mismatch(image.path, job.checksum) { _, _ =>
+            is_stopped = stops.try_recv() is .Ok(_) || stops.is_closed()
+            !is_stopped
+        }
+        if is_stopped || !why.is_empty() {
+            unpacked.release()
+            if is_stopped { return .Killed }
+            say_event(news, .JobFailed { message: why })
+            return .Exited(1)
+        }
+    }
+    let ready = job_for_unpacked(job, unpacked.image)
+    let ended = attend_writer(writer_command(ready, path_for_root), std.json.encode(ready), stops, news)
+    unpacked.release()
+    ended
+}
+
+/// The same job for the unpacked file. The checksum was about the file as downloaded, which was compared already.
+priv fn job_for_unpacked(job: etch.Job, unpacked: etch.Image) -> etch.Job {
+    etch.Job { image: unpacked.path.clone(), image_size: unpacked.packed_size, image_modified_ns: unpacked.modified_ns, checksum: "", ..job.clone() }
+}
+
+priv fn say_event(news: std.sync.Channel<Msg>, event: etch.Event) { tell(news, .WriterSaid(std.json.encode(event))) }
+
+/// Whether the child took the line. A child that is already gone is noticed when its output ends.
+priv fn hand_over(mut child: std.sys.IoChild, line: str) -> bool {
+    let sent = try child.write_all("$line\n")
+    sent.is_ok()
+}
+
+/// Starts `cmd`, hands it `job_line`, and forwards its output line by line until it ends.
+/// A stop, or `stops` closing, asks it to cancel; one still waiting for a password is ended.
+pub fn attend_writer(cmd: std.sys.Command, job_line: str, stops: std.sync.Channel<bool>, news: std.sync.Channel<Msg>) -> WriterEnd needs { std.sys.Process } {
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return .NotStarted }
+    if !hand_over(mut child, job_line) { child.close_stdin() }
+    let heard = std.bytes.Bytes.new()
+    let spoke = false
+    let stop_rounds: u64 = 0
+    while true {
+        if stop_rounds == 0 && (stops.try_recv() is .Ok(_) || stops.is_closed()) {
+            stop_rounds = 1
+            let _ = hand_over(mut child, etch.CANCEL_LINE)
+            child.close_stdin()
+        }
+        if stop_rounds > 0 && !spoke {
+            stop_rounds += 1
+            if stop_rounds > UNANSWERED_STOP_ROUNDS {
+                std.sys.IoChild.abort(move child)
+                return .Killed
+            }
+        }
+        let got = child.read_stdout_within(mut heard, LISTEN_NS) catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { 0 }
+        }
+        if got == 0 { break }
+        spoke = true
+        forward_lines(mut heard, news)
+    }
+    child.close_stdin()
+    let aside = std.bytes.Bytes.new()
+    while aside.len() < LONGEST_LINE {
+        let got = child.read_stderr_some(mut aside) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+    }
+    let ended = try std.sys.IoChild.wait(move child)
+    let note = std.text.join(std.text.from_utf8_lossy(aside.view_of()).lines(), " ")
+    if !note.is_empty() { tell(news, .WriterNoted(note)) }
+    match ended {
+        .Ok(.Code { code }) => .Exited(code)
+        .Ok(_) | .Err(_) => .Killed
+    }
+}
+
+/// Sends every complete line in `heard` as news and keeps the unfinished rest.
+pub fn forward_lines(mut heard: std.bytes.Bytes, news: std.sync.Channel<Msg>) {
+    while true {
+        let end = std.bytes.find_byte(heard.view_of(), 0, heard.len(), '\n')
+        if end >= heard.len() { break }
+        let line = std.text.from_utf8_lossy(heard.view_of()[0..end])
+        tell(news, .WriterSaid(line))
+        heard.consume(end + 1)
+    }
+    if heard.len() > LONGEST_LINE { heard.clear() }
+}

@@ -1,0 +1,307 @@
+namespace app
+
+/// The writing system that decides which font a strand needs.
+@derive(Copy, Eq, Show)
+pub enum Script { Neutral, Arabic, ArabicDigits, Hebrew, Other }
+
+/// A piece of text drawn in one direction. Strands come in the order they appear from the left.
+@derive(Eq, Show)
+pub struct Strand { pub text: str, pub rtl: bool, pub script: Script }
+
+priv const L: u8 = 0
+priv const R: u8 = 1
+priv const AL: u8 = 2
+priv const EN: u8 = 3
+priv const AN: u8 = 4
+priv const ES: u8 = 5
+priv const ET: u8 = 6
+priv const CS: u8 = 7
+priv const NSM: u8 = 8
+priv const WS: u8 = 9
+priv const ON: u8 = 10
+priv const BN: u8 = 11
+
+priv const ISOLATE: u32 = 0x2068
+priv const ISOLATE_END: u32 = 0x2069
+
+/// One character, or a whole isolated name standing in as one neutral character.
+priv struct Atom { text: str, code: u32, class: u8, isolated: bool }
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64, level: u8, script: Script }
+
+/// Marks a name so that its direction cannot reorder the sentence around it.
+pub fn apart(name: str) -> str { if needs_order(name) { "\u{2068}$name\u{2069}" } else { name.clone() } }
+
+/// Whether `text` needs more than one left-to-right strand.
+pub fn needs_order(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if u < 0x590 { continue }
+        if u == ISOLATE || u == ISOLATE_END { return true }
+        if ui.bidi_class(u) is 1 | 2 | 4 || script_of(u) == .ArabicDigits { return true }
+    }
+    false
+}
+
+/// Whether `text` has Arabic vowel marks, which rise above and hang below the letters.
+pub fn has_vowel_marks(text: str) -> bool {
+    for c in text.chars() {
+        let u: u32 = c
+        if (u >= 0x610 && u <= 0x61a) || (u >= 0x64b && u <= 0x65f) || u == 0x670 || (u >= 0x6d6 && u <= 0x6ed) { return true }
+    }
+    false
+}
+
+/// Whether the first letter with a direction, outside isolated names, reads right to left.
+pub fn starts_rtl(text: str) -> bool {
+    let depth: u64 = 0
+    for c in text.chars() {
+        let u: u32 = c
+        if u == ISOLATE { depth += 1; continue }
+        if u == ISOLATE_END { if depth > 0 { depth -= 1 }; continue }
+        if depth > 0 { continue }
+        let class = ui.bidi_class(u)
+        if class == L { return false }
+        if class == R || class == AL { return true }
+    }
+    false
+}
+
+pub fn script_of(u: u32) -> Script {
+    if (u >= 0x660 && u <= 0x669) || u == 0x66b || u == 0x66c || (u >= 0x6f0 && u <= 0x6f9) { return .ArabicDigits }
+    if (u >= 0x600 && u <= 0x6ff) || (u >= 0x750 && u <= 0x77f) || (u >= 0x8a0 && u <= 0x8ff)
+        || (u >= 0xfb50 && u <= 0xfdff) || (u >= 0xfe70 && u <= 0xfefc) { return .Arabic }
+    if (u >= 0x590 && u <= 0x5ff) || (u >= 0xfb1d && u <= 0xfb4f) { return .Hebrew }
+    if ui.bidi_class(u) == L { .Other } else { .Neutral }
+}
+
+priv fn atoms_of(text: str) -> Vec<Atom> {
+    let atoms: Vec<Atom> = []
+    let depth: u64 = 0
+    let inner = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if u == ISOLATE {
+            depth += 1
+            if depth > 1 { inner.push_char(c) }
+        } else if u == ISOLATE_END {
+            if depth > 1 { inner.push_char(c) }
+            if depth == 1 { atoms.push(Atom { text: std.mem.take(mut inner), code: ISOLATE, class: ON, isolated: true }) }
+            if depth > 0 { depth -= 1 }
+        } else if depth > 0 {
+            inner.push_char(c)
+        } else {
+            let one = ""
+            one.push_char(c)
+            atoms.push(Atom { text: move one, code: u, class: ui.bidi_class(u), isolated: false })
+        }
+    }
+    if !inner.is_empty() { atoms.push(Atom { text: move inner, code: ISOLATE, class: ON, isolated: true }) }
+    atoms
+}
+
+priv fn resolve_weak(mut k: Vec<u8>, sos: u8) {
+    let n = k.len()
+    let before = sos
+    for i in 0..n {
+        if k[i] == NSM || k[i] == BN { k[i] = before }
+        before = k[i]
+    }
+    let strong = sos
+    for i in 0..n {
+        if k[i] == L || k[i] == R || k[i] == AL { strong = k[i] }
+        if k[i] == EN && strong == AL { k[i] = AN }
+    }
+    for i in 0..n { if k[i] == AL { k[i] = R } }
+    for i in 0..n {
+        if i == 0 || i + 1 >= n || k[i - 1] != k[i + 1] { continue }
+        if k[i - 1] == EN && (k[i] == ES || k[i] == CS) { k[i] = EN }
+        if k[i - 1] == AN && k[i] == CS { k[i] = AN }
+    }
+    for i in 0..n {
+        if k[i] != ET { continue }
+        let end = i
+        while end < n && k[end] == ET { end += 1 }
+        let touches = (i > 0 && k[i - 1] == EN) || (end < n && k[end] == EN)
+        for j in i..end { k[j] = if touches { EN } else { ON } }
+    }
+    strong = sos
+    for i in 0..n {
+        if k[i] == ES || k[i] == CS || k[i] == WS { k[i] = ON }
+        if k[i] == L || k[i] == R { strong = k[i] }
+        if k[i] == EN && strong == L { k[i] = L }
+    }
+}
+
+priv fn side(k: u8) -> u8 { if k == EN || k == AN { R } else { k } }
+
+/// The other half of a bracket pair, or the character itself.
+pub fn mirrored(u: u32) -> u32 {
+    match u {
+        40 => 41, 41 => 40, 60 => 62, 62 => 60, 91 => 93, 93 => 91, 123 => 125, 125 => 123
+        171 => 187, 187 => 171, _ => u
+    }
+}
+
+priv fn resolve_brackets(mut k: Vec<u8>, atoms: Vec<Atom>, embed: u8) {
+    let open: Vec<u64> = []
+    for i in 0..atoms.len() {
+        if k[i] != ON { continue }
+        let u = atoms[i].code
+        if u == 40 || u == 91 || u == 123 { open.push(i); continue }
+        if !(u == 41 || u == 93 || u == 125) { continue }
+        let depth = open.len()
+        while depth > 0 && atoms[open[depth - 1]].code != mirrored(u) { depth -= 1 }
+        if depth == 0 { continue }
+        let from = open[depth - 1]
+        open.truncate(depth - 1)
+        let has_embed = false
+        let has_other = false
+        for j in from + 1..i {
+            let s = side(k[j])
+            if s == embed { has_embed = true } else if s == L || s == R { has_other = true }
+        }
+        if !has_embed && !has_other { continue }
+        let dir = embed
+        if !has_embed {
+            let j = from
+            while j > 0 && side(k[j - 1]) == ON { j -= 1 }
+            if j > 0 { dir = side(k[j - 1]) }
+        }
+        k[from] = dir
+        k[i] = dir
+    }
+}
+
+priv fn resolve_neutral(mut k: Vec<u8>, embed: u8) {
+    let i: u64 = 0
+    while i < k.len() {
+        if k[i] != ON { i += 1; continue }
+        let end = i
+        while end < k.len() && k[end] == ON { end += 1 }
+        let left = if i == 0 { embed } else { side(k[i - 1]) }
+        let right = if end == k.len() { embed } else { side(k[end]) }
+        for j in i..end { k[j] = if left == right { left } else { embed } }
+        i = end
+    }
+}
+
+/// Arabic and Hebrew fonts lack most punctuation, so a mark among right-to-left letters is drawn
+/// on its own in the interface font.
+priv fn drawn_script(a: Atom, level: u8) -> Script {
+    if a.isolated { return .Neutral }
+    let script = script_of(a.code)
+    let is_mark = a.class is ES | ET | CS | ON
+    if script == .Neutral && level == 1 && is_mark { .Other } else { script }
+}
+
+priv fn spans_of(atoms: Vec<Atom>, base_rtl: bool) -> Vec<Span> {
+    let embed = if base_rtl { R } else { L }
+    let k: Vec<u8> = [a.class for a in atoms]
+    resolve_weak(mut k, embed)
+    resolve_brackets(mut k, atoms, embed)
+    resolve_neutral(mut k, embed)
+    let spans: Vec<Span> = []
+    for i in 0..atoms.len() {
+        let level: u8 = if k[i] == R { 1 } else if k[i] == L && !base_rtl { 0 } else { 2 }
+        let script = drawn_script(atoms[i], level)
+        let last = spans.len()
+        let joins = last > 0 && !atoms[i].isolated && !atoms[spans[last - 1].from].isolated && spans[last - 1].level == level
+            && (script == .Neutral || spans[last - 1].script == .Neutral || spans[last - 1].script == script)
+        if joins {
+            spans[last - 1].to = i + 1
+            if script != .Neutral { spans[last - 1].script = script }
+        } else {
+            spans.push(Span { from: i, to: i + 1, level, script })
+        }
+    }
+    spans
+}
+
+priv fn reverse_levels(mut spans: Vec<Span>) {
+    for lowest in [2u8, 1u8] {
+        let i: u64 = 0
+        while i < spans.len() {
+            if spans[i].level < lowest { i += 1; continue }
+            let end = i
+            while end < spans.len() && spans[end].level >= lowest { end += 1 }
+            let lo = i
+            let hi = end - 1
+            while lo < hi {
+                spans.swap(lo, hi)
+                lo += 1
+                hi -= 1
+            }
+            i = end
+        }
+    }
+}
+
+/// The text to hand the shaper, which guesses a direction from the script. Where that guess would
+/// be wrong the characters are given in the opposite order.
+priv fn shaped_text(atoms: Vec<Atom>, s: Span) -> str {
+    let out = ""
+    let backwards = (s.level == 1 && !(s.script is .Arabic | .Hebrew)) || s.script == .ArabicDigits
+    for step in s.from..s.to {
+        let i = if backwards { s.to - 1 - (step - s.from) } else { step }
+        if backwards && s.level == 1 && mirrored(atoms[i].code) != atoms[i].code {
+            let twin = std.text.Char.check(mirrored(atoms[i].code))
+            if twin is .Some(c) { out.push_char(c) }
+        } else {
+            out.push(atoms[i].text)
+        }
+    }
+    out
+}
+
+/// Splits `text` into strands, left to right as they appear, for a line whose base direction is
+/// right to left when `base_rtl` is set. Follows the Unicode bidirectional algorithm for text
+/// without embeddings; isolated names are laid out on their own.
+pub fn strands(text: str, base_rtl: bool) -> Vec<Strand> {
+    let atoms = atoms_of(text)
+    let spans = spans_of(atoms, base_rtl)
+    reverse_levels(mut spans)
+    let out: Vec<Strand> = []
+    for s in spans {
+        if atoms[s.from].isolated {
+            let inner = atoms[s.from].text.clone()
+            for piece in move strands(inner, starts_rtl(inner)) { out.push(move piece) }
+        } else {
+            out.push(Strand { text: shaped_text(atoms, s), rtl: s.level == 1, script: s.script })
+        }
+    }
+    out
+}
+
+priv fn is_arabic_letter(u: u32) -> bool {
+    (u >= 0x620 && u <= 0x64a) || (u >= 0x66e && u <= 0x6d3) || u == 0x6d5 || (u >= 0x6fa && u <= 0x6ff) || (u >= 0x750 && u <= 0x77f)
+}
+
+/// Whether the Arabic letter `u` connects to the letter after it.
+priv fn connects_onward(u: u32) -> bool {
+    let stands_alone = (u >= 0x621 && u <= 0x625) || u == 0x627 || u == 0x629 || (u >= 0x62f && u <= 0x632) || u == 0x648
+        || (u >= 0x671 && u <= 0x677 && u != 0x674) || (u >= 0x688 && u <= 0x699) || u == 0x6c0 || (u >= 0x6c3 && u <= 0x6cb)
+        || u == 0x6cd || u == 0x6cf || u == 0x6d2 || u == 0x6d3 || u == 0x6d5
+    is_arabic_letter(u) && !stands_alone
+}
+
+priv fn first_code(s: str, at: u64) -> u32 {
+    if at >= s.len() { return 0 }
+    let c: u32 = std.text.decode_char(s, at).c
+    c
+}
+
+/// Whether a cut at `at` separates two Arabic letters that are drawn connected.
+pub fn cuts_a_join(s: str, at: u64) -> bool {
+    if at == 0 || at >= s.len() { return false }
+    connects_onward(first_code(s, std.text.prev_grapheme(s, at))) && is_arabic_letter(first_code(s, at)) && first_code(s, at) != 0x621
+}
+
+/// `at`, moved back when it would split a lam from its alef, which are one shape.
+pub fn before_ligature(s: str, at: u64) -> u64 {
+    if at == 0 || at >= s.len() { return at }
+    let earlier = std.text.prev_grapheme(s, at)
+    let is_alef = first_code(s, at) is 0x622 | 0x623 | 0x625 | 0x627
+    if is_alef && first_code(s, earlier) == 0x644 && earlier > 0 { earlier } else { at }
+}

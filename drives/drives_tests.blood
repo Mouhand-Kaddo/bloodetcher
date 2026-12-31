@@ -1,0 +1,259 @@
+namespace drives
+
+priv struct Tape { pub calls: Vec<str>, pub failing: str, pub complaint: str, pub listing: str }
+
+priv shareable service Script {
+    fn prepare(failing: str, complaint: str, listing: str)
+    fn calls() -> Vec<str>
+    fn answer(cmd: std.sys.Command) -> std.sys.Output from {}
+}
+
+priv layer Rehearsal: Script {
+    let tape: std.sync.Shared<std.sync.Mutex<Tape>> = std.sync.Shared.new_mutex<Tape>(Tape { calls: [], failing: "", complaint: "", listing: "" })
+    fn prepare(failing: str, complaint: str, listing: str) {
+        std.sync.Shared.with_mutex<Tape, ()>(tape) { mut t =>
+            t.failing = failing.clone()
+            t.complaint = complaint.clone()
+            t.listing = listing.clone()
+        }
+    }
+    fn calls() -> Vec<str> {
+        std.sync.Shared.with_mutex<Tape, Vec<str>>(tape) { mut t => t.calls.clone() }
+    }
+    fn answer(cmd: std.sys.Command) -> std.sys.Output {
+        std.sync.Shared.with_mutex<Tape, std.sys.Output>(tape) { mut t =>
+            let line = "${cmd.program}|${std.text.join(cmd.args, "|")}"
+            let code: u8 = if t.failing != "" && line.contains(t.failing) { 32 } else { 0 }
+            t.calls.push(line)
+            std.sys.Output { status: .Code { code }, stdout: t.listing.clone(), stderr: t.complaint.clone() }
+        }
+    }
+}
+
+priv layer FakeProcess: std.sys.Process needs { Script } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { Script.answer(cmd) }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn stick() -> etch.Drive {
+    etch.Drive {
+        path: "/dev/sdz", model: "Stick", vendor: "", serial: "S1", transport: "usb", size: 1000
+        removable: true, read_only: false, system: false, practice: false, mounts: []
+    }
+}
+
+priv fn image_at(path: str, packed_size: u64, unpacked_size: Option<u64>) -> etch.Image {
+    etch.Image { path: path.clone(), name: "a.img", packing: .Raw, packed_size, unpacked_size, bootable: true }
+}
+
+priv fn target_of(drive: etch.Drive) -> etch.Target {
+    etch.Target { path: drive.path.clone(), serial: drive.serial.clone(), size: drive.size, sequence: drive.sequence }
+}
+
+test "a healthy stick raises nothing" {
+    assert concerns(stick(), .None).is_empty()
+    assert concerns(stick(), .Some(image_at("/home/me/a.img", 1000, .None))).is_empty()
+}
+
+test "the unpacked size decides when it is known" {
+    assert concerns(stick(), .Some(image_at("/a.xz", 10, .Some(1001)))) == [.TooSmall]
+    assert concerns(stick(), .Some(image_at("/a.xz", 1001, .Some(1000)))).is_empty()
+    assert concerns(stick(), .Some(image_at("/a.xz", 1001, .None))) == [.TooSmall]
+}
+
+test "an image is held only by a mount that contains it" {
+    let drive = etch.Drive { mounts: ["/media/a", "/media/a/deep"], ..stick() }
+    assert concerns(drive, .Some(image_at("/media/a/x.img", 1, .None))) == [.HoldsImage]
+    assert concerns(drive, .Some(image_at("/media/a/deep/x.img", 1, .None))) == [.HoldsImage]
+    assert concerns(drive, .Some(image_at("/media/b/../a/x.img", 1, .None))) == [.HoldsImage]
+    assert concerns(drive, .Some(image_at("/media/ab/x.img", 1, .None))).is_empty()
+    assert concerns(drive, .Some(image_at("/dev/sdz", 1, .None))) == [.HoldsImage]
+}
+
+test "the most severe concern comes first" {
+    let worst = etch.Drive { system: true, read_only: true, removable: false, size: 256_000_000_001, mounts: ["/"], ..stick() }
+    let image = image_at("/x.img", 1, .Some(256_000_000_002))
+    assert concerns(worst, .Some(image.clone())) == [.System, .HoldsImage, .ReadOnly, .TooSmall, .NotRemovable, .VeryLarge]
+    assert concerns(etch.Drive { size: 256_000_000_000, ..stick() }, .None).is_empty()
+    assert concerns(etch.Drive { size: 0, ..stick() }, .Some(image)) == [.NoMedia]
+}
+
+test "confirm returns the one drive that still matches" {
+    let other = etch.Drive { path: "/dev/sdy", ..stick() }
+    assert confirm(target_of(stick()), [other, stick()])? == stick()
+}
+
+test "confirm refuses a drive that is gone, swapped or listed twice" {
+    let target = target_of(stick())
+    let changed = [
+        etch.Drive { path: "/dev/sdy", ..stick() }
+        etch.Drive { serial: "S2", ..stick() }
+        etch.Drive { serial: "", ..stick() }
+        etch.Drive { size: 1001, ..stick() }
+    ]
+    for drive in changed { assert (try confirm(target, [drive.clone()])).is_err() }
+    assert (try confirm(target, [])).is_err()
+    assert (try confirm(target, [stick(), stick()])).is_err()
+}
+
+test "confirm refuses another card in the same reader" {
+    let card = etch.Drive { sequence: 11, ..stick() }
+    let swapped = etch.Drive { sequence: 12, ..stick() }
+    assert confirm(target_of(card), [card.clone()])? == card
+    assert (try confirm(target_of(card), [swapped])).is_err()
+    assert confirm(target_of(card), [stick()])? == stick()
+    assert confirm(target_of(stick()), [card.clone()])? == card
+}
+
+test "confirm refuses blocking concerns and allows the others" {
+    let system = etch.Drive { system: true, ..stick() }
+    let locked = etch.Drive { read_only: true, ..stick() }
+    let empty = etch.Drive { size: 0, ..stick() }
+    for drive in [system, locked, empty] { assert (try confirm(target_of(drive), [drive.clone()])).is_err() }
+    let internal = etch.Drive { removable: false, size: 512_000_000_000, ..stick() }
+    assert confirm(target_of(internal), [internal.clone()])? == internal
+}
+
+@target(os: "linux")
+test "unmount works from the deepest folder up" {
+    provide { Rehearsal, FakeProcess } {
+        unmount(etch.Drive { mounts: ["/mnt/a", "/mnt/a/b/c", "/mnt/a/b; rm -rf"], ..stick() })?
+        assert Script.calls() == ["timeout|0|umount|--|/mnt/a/b/c", "timeout|0|umount|--|/mnt/a/b; rm -rf", "timeout|0|umount|--|/mnt/a"]
+    }
+}
+
+@target(os: "linux")
+test "unmount stops at a busy folder and says which" {
+    provide { Rehearsal, FakeProcess } {
+        Script.prepare("/mnt/a/b", "target is busy", "")
+        let outcome = try unmount(etch.Drive { mounts: ["/mnt/a", "/mnt/a/b"], ..stick() })
+        assert outcome is .Err(refused) && refused.message.contains("/mnt/a/b is still in use")
+        assert Script.calls().len() == 1
+    }
+}
+
+priv layer NeverUnmounts: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.timeout_ns > 0 { fail std.sys.IoError { path: cmd.program.clone(), kind: .TimedOut } }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+@target(os: "linux")
+test "unmounting gives up on a drive that never answers" {
+    provide { NeverUnmounts } {
+        let outcome = try unmount(etch.Drive { mounts: ["/mnt/a"], ..stick() })
+        assert outcome is .Err(Unavailable { message }) && message.contains("takes too long")
+    }
+}
+
+@target(os: "linux")
+test "a folder someone already unmounted is fine" {
+    provide { Rehearsal, FakeProcess } {
+        Script.prepare("/mnt/a", "umount: /mnt/a: not mounted.", "")
+        unmount(etch.Drive { mounts: ["/mnt/a"], ..stick() })?
+    }
+}
+
+@target(os: "linux")
+test "system and practice drives never reach a command" {
+    provide { Rehearsal, FakeProcess } {
+        let practice = etch.Drive { practice: true, mounts: ["/mnt/a"], ..stick() }
+        unmount(practice)?
+        eject(practice)?
+        assert (try unmount(etch.Drive { system: true, ..stick() })).is_err()
+        assert (try unmount(etch.Drive { mounts: ["/mnt/a", "/home"], ..stick() })).is_err()
+        assert (try eject(etch.Drive { system: true, ..stick() })).is_err()
+        assert (try eject(etch.Drive { removable: false, ..stick() })).is_err()
+        assert (try eject(etch.Drive { path: "--all", ..stick() })).is_err()
+        assert Script.calls().is_empty()
+    }
+}
+
+@target(os: "linux")
+test "eject powers off and falls back once" {
+    provide { Rehearsal, FakeProcess } {
+        eject(stick())?
+        assert Script.calls() == ["timeout|0|udisksctl|power-off|--no-user-interaction|-b|/dev/sdz"]
+        Script.prepare("udisksctl", "", "")
+        eject(stick())?
+        assert Script.calls()[2] == "timeout|0|eject|--|/dev/sdz"
+        Script.prepare("/dev/sdz", "", "")
+        assert (try eject(stick())).is_err()
+    }
+}
+
+@target(os: "linux")
+test "list asks lsblk for a nested listing and refuses a failed one" {
+    provide { Rehearsal, FakeProcess, std.sys.Fs.Empty } {
+        Script.prepare("", "", LAPTOP)
+        assert list()?.len() == 4
+        assert Script.calls()[0].contains("lsblk|--json|--bytes|--tree=PATH|--output|PATH,SIZE")
+        Script.prepare("lsblk", "", LAPTOP)
+        assert (try list()).is_err()
+    }
+}
+
+@target(os: "linux")
+test "an older lsblk is asked again without the sequence" {
+    provide { Rehearsal, FakeProcess, std.sys.Fs.Empty } {
+        Script.prepare("DISK-SEQ", "lsblk: unknown column: DISK-SEQ", LAPTOP)
+        assert [drive.sequence for drive in list()?] == [0, 0, 0, 0]
+        assert Script.calls().len() == 2 && Script.calls()[0].ends_with(",DISK-SEQ") && !Script.calls()[1].contains("DISK-SEQ")
+        Script.prepare("DISK-SEQ", "something else", LAPTOP)
+        assert (try list()).is_err() && Script.calls().len() == 3
+    }
+}
+
+test "the kernel fills in a sequence that lsblk left out" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bloodetcher-block")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        std.sys.Fs.make_dir_all(folder.join("sdz"))?
+        std.sys.write_text("${folder.path()}/sdz/diskseq", "17\n")?
+        assert with_kernel_sequence(stick(), folder.path()).sequence == 17
+        assert with_kernel_sequence(etch.Drive { sequence: 5, ..stick() }, folder.path()).sequence == 5
+        assert with_kernel_sequence(etch.Drive { path: "/dev/sdy", ..stick() }, folder.path()).sequence == 0
+    }
+}
+
+test "practice drives are regular files with the right ending" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("bloodetcher-drives")?
+        defer { std.r#test.TempDir.close_quiet(move folder) }
+        std.sys.write_text(folder.join("Blue \u{202e}stick.drive"), "12345")?
+        std.sys.write_text(folder.join("notes.txt"), "x")?
+        std.sys.write_text(folder.join(".drive"), "x")?
+        std.sys.Fs.make_dir_all(folder.join("folder.drive"))?
+        if !(std.os.target() is .Windows) { std.sys.Fs.symlink(folder.join("notes.txt"), folder.join("link.drive"))? }
+        let found = list_practice("${folder.path()}/../${std.path.file_name_in(std.path.host_flavor(), folder.path())?}")?
+        assert found.len() == 1
+        let drive = found[0].clone()
+        assert drive.model == "Blue stick"
+        assert drive.serial == "Blue \u{202e}stick.drive"
+        assert drive.path == std.path.join_in(std.path.host_flavor(), std.sys.Fs.resolve(folder.path())?, drive.serial)
+        assert drive.size == 5
+        assert drive.practice && drive.removable && !drive.system
+        assert drive.transport == "practice"
+        let missing = folder.join("missing")?
+        assert (try list_practice(missing)).is_err()
+    }
+}
+
+test "a write-protected drive can be read, but a system drive or the one with the new file cannot" {
+    let drive = etch.Drive { read_only: true, mounts: ["/run/media/me/STICK"], ..stick() }
+    let target = target_of(drive)
+    assert confirm_reading(target, [drive.clone()], "/home/me/a.img")? == drive
+    assert (try confirm(target, [drive.clone()])).is_err()
+    assert (try confirm_reading(target, [drive.clone()], "/run/media/me/STICK/a.img")).is_err()
+    assert (try confirm_reading(target, [etch.Drive { system: true, ..drive.clone() }], "/home/me/a.img")).is_err()
+}

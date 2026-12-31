@@ -1,0 +1,43 @@
+namespace setupanswers
+
+priv const LAB_CONFIG: str = r#"HKLM\SYSTEM\Setup\LabConfig"#
+priv const NEW_USERS: str = r#"HKU\NewUsers"#
+priv const NEW_USERS_FILE: str = r#"C:\Users\Default\NTUSER.DAT"#
+
+/// The checks of Windows Setup that `skips_requirements` turns off.
+priv const REQUIREMENTS: [str; 4] = ["BypassTPMCheck", "BypassSecureBootCheck", "BypassRAMCheck", "BypassCPUCheck"]
+
+/// Programs that Windows Update adds by itself right after setup.
+priv const LATE_ARRIVALS: [str; 3] = ["OutlookUpdate", "TFLUpdate", "DevHomeUpdate"]
+priv const LATE_ARRIVALS_FOLDER: str = r#"HKLM\SOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe"#
+
+priv const OOBE: str = r#"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE"#
+priv const ENCRYPTION: str = r#"HKLM\SYSTEM\CurrentControlSet\Control\BitLocker"#
+/// Apps that come with Windows, or with its first update, and that are left out by `skips_extras`.
+priv const EXTRAS: [str; 7] = [
+    "Microsoft.Copilot", "Microsoft.MicrosoftOfficeHub", "MSTeams", "Microsoft.OutlookForWindows", "Microsoft.BingNews", "Microsoft.Windows.DevHome", "Clipchamp.Clipchamp"
+]
+
+/// What starts by itself when a new account signs in for the first time.
+priv const RUN_AT_SIGN_IN: str = r#"Software\Microsoft\Windows\CurrentVersion\Run"#
+
+/// What an account shares when nobody has answered: typing, handwriting, speech, and data for advertising and tips.
+priv const PERSONAL_CHOICES: [(str, str, u64); 6] = [
+    (r#"Software\Microsoft\InputPersonalization"#, "RestrictImplicitTextCollection", 1)
+    (r#"Software\Microsoft\InputPersonalization"#, "RestrictImplicitInkCollection", 1)
+    (r#"Software\Microsoft\Input\TIPC"#, "Enabled", 0)
+    (r#"Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy"#, "HasAccepted", 0)
+    (r#"Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"#, "Enabled", 0)
+    (r#"Software\Microsoft\Windows\CurrentVersion\Privacy"#, "TailoredExperiencesWithDiagnosticDataEnabled", 0)
+]
+
+/// Where Windows keeps the notice that it shows before anyone signs in. It is empty on a new computer.
+priv const NOTICE: str = r#"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"#
+priv const NOTICE_TITLE: str = "legalnoticecaption"
+priv const NOTICE_TEXT: str = "legalnoticetext"
+
+priv fn set_text(folder: str, name: str, text: str) -> str { "reg.exe add \"$folder\" /v $name /t REG_SZ /d \"$text\" /f" }
+
+priv fn turn_on(folder: str, name: str) -> str { set_number(folder, name, 1) }
+
+priv fn set_number(folder: str, name: str, number: u64) -> str { "reg.exe add \"$folder\" /v $name /t REG_DWORD /d $number /f" }

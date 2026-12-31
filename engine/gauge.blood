@@ -1,0 +1,88 @@
+namespace engine
+
+/// One drive's progress and pace.
+pub struct Gauge {
+    target: u64
+    total: u64
+    rate: u64
+    stage: etch.Stage = .Waiting
+    bytes: u64 = 0
+    speed: u64 = 0
+    reported_ns: u64 = 0
+    reported_bytes: u64 = 0
+    due_ns: u64 = 0
+    /// Whether anything was sent to the drive yet, even if the drive did not take it.
+    has_touched: bool = false
+}
+
+/// Moves to a stage and reports it at once.
+pub fn Gauge.enter(mut gauge: Gauge, stage: etch.Stage, bytes: u64, desk: Desk) needs { std.sys.Clock } {
+    gauge.stage = stage
+    gauge.bytes = bytes
+    gauge.speed = 0
+    gauge.reported_ns = std.sys.Clock.now()
+    gauge.reported_bytes = bytes
+    gauge.due_ns = gauge.reported_ns
+    gauge.report(desk)
+}
+
+priv fn Gauge.report(gauge: Gauge, desk: Desk) {
+    desk.emit(.Progress {
+        target: gauge.target, stage: gauge.stage, bytes: gauge.bytes
+        total: gauge.total, bytes_per_second: gauge.speed
+    })
+}
+
+/// Reports progress when it is due. Fails once the job is stopped.
+pub fn Gauge.tick(mut gauge: Gauge, desk: Desk) needs { std.sys.Clock } fails { Setback } {
+    if desk.is_stopped() { fail Setback.Stopped }
+    let now = std.sys.Clock.now()
+    let elapsed = now - gauge.reported_ns
+    if elapsed < REPORT_NS { return }
+    let moved = (gauge.bytes - gauge.reported_bytes).to_f64()
+    let latest = (moved * NS_PER_SECOND.to_f64() / elapsed.to_f64()).to_u64()
+    gauge.speed = if gauge.speed == 0 { latest } else { (gauge.speed * 7 + latest * 3) / 10 }
+    gauge.reported_ns = now
+    gauge.reported_bytes = gauge.bytes
+    gauge.report(desk)
+}
+
+/// Counts bytes, and waits when the drive is paced.
+pub fn Gauge.advance(mut gauge: Gauge, bytes: u64, desk: Desk) needs { std.sys.Clock } fails { Setback } {
+    gauge.bytes += bytes
+    gauge.tick(desk)?
+    if gauge.rate == 0 { return }
+    gauge.due_ns = std.num.max(gauge.due_ns, std.sys.Clock.now() - TICK_NS) + bytes * NS_PER_SECOND / gauge.rate
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= gauge.due_ns { break }
+        nap(std.num.min(gauge.due_ns - now, TICK_NS))
+        gauge.tick(desk)?
+    }
+}
+
+priv const TRANSFER_SIZES: [u64; 4] = [1_048_576, 524_288, 262_144, 131_072]
+priv const TRIALS: u64 = 8
+
+/// Times each transfer size on the first chunks of a drive, then keeps the quickest.
+@derive(Copy)
+pub struct Tuner { trial: u64 = 0, quickest_ns: u64 = std.u64.MAX, chosen: u64 = MEBIBYTE }
+
+/// How much to transfer at once.
+pub fn Tuner.stride(tuner: Tuner) -> u64 {
+    if tuner.trial < TRIALS { TRANSFER_SIZES[tuner.trial % TRANSFER_SIZES.len()] } else { tuner.chosen }
+}
+
+/// Notes how long a whole chunk took.
+pub fn Tuner.learn(mut tuner: Tuner, bytes: u64, took_ns: u64) {
+    if tuner.trial >= TRIALS || bytes < CHUNK_BYTES { return }
+    if took_ns < tuner.quickest_ns {
+        tuner.quickest_ns = took_ns
+        tuner.chosen = tuner.stride()
+    }
+    tuner.trial += 1
+}
+
+priv fn paced_stride(rate: u64) -> u64 {
+    std.num.clamp(rate / 10 / SECTOR_BYTES * SECTOR_BYTES, SECTOR_BYTES, CHUNK_BYTES)
+}

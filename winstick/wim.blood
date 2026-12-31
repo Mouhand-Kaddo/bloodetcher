@@ -1,0 +1,227 @@
+namespace winstick
+
+priv const WIM_HEADER: u64 = 208
+priv const WIM_RESOURCE: u64 = 50
+priv const WIM_HEAD_FLAGS: u64 = 16
+priv const WIM_HEAD_PART: u64 = 40
+priv const WIM_HEAD_PARTS: u64 = 42
+priv const WIM_HEAD_TABLE: u64 = 48
+priv const WIM_HEAD_XML: u64 = 72
+priv const WIM_HEAD_BOOT: u64 = 96
+priv const WIM_HEAD_INTEGRITY: u64 = 124
+priv const WIM_HEAD_UNUSED: u64 = 148
+priv const WIM_VERSION: u64 = 0x10d00
+priv const WIM_SPANNED: u32 = 0x8
+priv const WIM_UNFINISHED: u32 = 0x40
+priv const WIM_IS_METADATA: u8 = 0x02
+priv const WIM_IS_PACKED: u8 = 0x04
+priv const WIM_IS_SOLID: u8 = 0x10
+priv const MOST_PARTS: u64 = 99
+priv const MOST_WIM_STEPS: u64 = 4_194_304
+priv const MOST_WIM_LISTED: u64 = 67_108_864
+priv const SHA1_LEN: u64 = 20
+priv const INTEGRITY_HEAD: u64 = 12
+priv const USUAL_SPAN: u64 = 10_485_760
+priv const SMALLEST_SPAN: u64 = 1_048_576
+priv const TOO_SOLID: str = "This Windows image packs Windows into one block of more than 4 GB, which an install stick cannot hold. Download the ISO from Microsoft instead."
+
+/// How big a file on the stick may be, and how full the parts of a split file are packed.
+@derive(Copy)
+priv struct Limits { whole: u64 = 4_294_967_295, part: u64 = 4_194_304_000 }
+
+/// One entry of a WIM's list of contents. `entry` holds its 50 bytes, with the SHA-1 of the unpacked content last.
+priv struct Resource { at: u64, len: u64, is_metadata: bool, entry: Vec<u8> }
+
+/// One file of a split WIM, ready to be written from start to end.
+struct Part { header: Vec<u8>, content: Vec<Run>, table: Vec<u8>, xml: Vec<u8>, span: u64, integrity_len: u64 }
+
+/// A WIM that is stored as several smaller ones, and what the original held.
+priv struct Split { originals: Vec<Resource>, image_runs: Vec<Run>, parts: Vec<Part> }
+
+@derive(Copy)
+struct Slot { len: u64, flags: u8, at: u64 }
+
+fn Slot.read(bytes: [u8], at: u64) -> Slot {
+    let word = std.bytes.load_u64_le(bytes, at)
+    Slot { len: word & 0x00ff_ffff_ffff_ffff, flags: bytes[at + 7], at: std.bytes.load_u64_le(bytes, at + 8) }
+}
+
+fn Part.len(part: Part) -> u64 {
+    part.header.len() + part.packed_len() + part.table.len() + part.xml.len() + part.integrity_len
+}
+
+fn Part.packed_len(part: Part) -> u64 {
+    let total: u64 = 0
+    for run in part.content { total += run.len }
+    total
+}
+
+/// What dividing every WIM of one disc may take.
+priv fn wim_allowance() -> Allowance { Allowance { steps: MOST_WIM_STEPS, bytes: MOST_WIM_LISTED } }
+
+priv fn read_slot(fd: std.os.Fd, runs: [Run], size: u64, slot: Slot, mut left: Allowance) -> Vec<u8> needs { std.sys.Fs } fails { Unusable } {
+    if slot.at > size || slot.len > size - slot.at { fail damaged() }
+    if (slot.flags & (WIM_IS_PACKED | WIM_IS_SOLID)) != 0 { fail damaged() }
+    left.spend(0, slot.len)?
+    read_runs(fd, cut(runs, slot.at, slot.len, mut left)?)?
+}
+
+/// Divides a WIM without unpacking anything: every resource keeps its stored bytes and its SHA-1.
+priv fn split_wim(fd: std.os.Fd, runs: [Run], size: u64, limits: Limits, mut left: Allowance) -> Split needs { std.sys.Fs } fails { Unusable } {
+    if size < WIM_HEADER { fail damaged() }
+    let header = read_runs(fd, cut(runs, 0, WIM_HEADER, mut left)?)?
+    let flags = std.bytes.load_u32_le(header, WIM_HEAD_FLAGS)
+    if !std.bytes.starts_with(header, b"MSWIM\0\0\0") || u32_at(header, 8) != WIM_HEADER || (flags & WIM_UNFINISHED) != 0 { fail damaged() }
+    if u32_at(header, 12) != WIM_VERSION { fail Unusable { message: TOO_SOLID } }
+    if u16_at(header, WIM_HEAD_PARTS) != 1 { fail damaged() }
+    let originals = read_resources(read_slot(fd, runs, size, Slot.read(header, WIM_HEAD_TABLE), mut left)?, size)?
+    let xml = read_slot(fd, runs, size, Slot.read(header, WIM_HEAD_XML), mut left)?
+    let span = read_span(fd, runs, size, Slot.read(header, WIM_HEAD_INTEGRITY), mut left)?
+    let groups = share_out(originals, limits.part.saturating_sub(WIM_HEADER + xml.len()))?
+    if groups.len() > MOST_PARTS { fail damaged() }
+    let parts: Vec<Part> = []
+    for i in 0..groups.len() {
+        let part = build_part(header, originals, groups[i], runs, xml, span, mut left)?
+        number_part(mut part, i + 1, groups.len())
+        if part.len() > limits.whole { fail Unusable { message: TOO_SOLID } }
+        parts.push(move part)
+    }
+    Split { originals: move originals, image_runs: runs.to_vec(), parts: move parts }
+}
+
+/// How many bytes each integrity hash covers, or 0 when the WIM has none.
+priv fn read_span(fd: std.os.Fd, runs: [Run], size: u64, slot: Slot, mut left: Allowance) -> u64 needs { std.sys.Fs } fails { Unusable } {
+    if slot.len == 0 { return 0 }
+    let table = read_slot(fd, runs, size, slot, mut left)?
+    if table.len() < INTEGRITY_HEAD { fail damaged() }
+    let span = u32_at(table, 8)
+    if span < SMALLEST_SPAN { USUAL_SPAN } else { span }
+}
+
+priv fn read_resources(table: [u8], size: u64) -> Vec<Resource> fails { Unusable } {
+    let found: Vec<Resource> = []
+    for i in 0..table.len() / WIM_RESOURCE {
+        let entry = table[i * WIM_RESOURCE..(i + 1) * WIM_RESOURCE]
+        let slot = Slot.read(entry, 0)
+        if (slot.flags & WIM_IS_SOLID) != 0 { fail Unusable { message: TOO_SOLID } }
+        if slot.at > size || slot.len > size - slot.at || u16_at(entry, 24) != 1 { fail damaged() }
+        found.push(Resource { at: slot.at, len: slot.len, is_metadata: (slot.flags & WIM_IS_METADATA) != 0, entry: entry.to_vec() })
+    }
+    found
+}
+
+/// Which resources go into which part. All metadata opens the first part, in its original order; the rest follows as stored.
+priv fn share_out(originals: [Resource], room: u64) -> Vec<Vec<u64>> fails { Unusable } {
+    let order = [i for i in 0..originals.len() if !originals[i].is_metadata]
+    order.sort_by { (a: u64, b: u64) -> Ordering => originals[a].at.cmp(originals[b].at) }
+    let groups: Vec<Vec<u64>> = [[i for i in 0..originals.len() if originals[i].is_metadata]]
+    let filled: u64 = 0
+    for i in groups[0] { filled += originals[i].len + WIM_RESOURCE }
+    if filled > room { fail Unusable { message: TOO_SOLID } }
+    for i in order {
+        let needed = originals[i].len + WIM_RESOURCE
+        if needed > room { fail Unusable { message: TOO_SOLID } }
+        if filled + needed > room {
+            groups.push([])
+            filled = 0
+        }
+        groups[groups.len() - 1].push(i)
+        filled += needed
+    }
+    groups
+}
+
+priv fn build_part(header: [u8], originals: [Resource], members: [u64], runs: [Run], xml: [u8], span: u64, mut left: Allowance) -> Part fails { Unusable } {
+    left.spend(members.len(), xml.len())?
+    let content: Vec<Run> = []
+    let table = std.bytes.Bytes.with_capacity(members.len() * WIM_RESOURCE)
+    let at = WIM_HEADER
+    let in_image = Seeker { index: 0, passed: 0 }
+    for i in members {
+        let original = originals[i]
+        for run in in_image.find(runs, original.at, original.len, mut left)? { add_run(mut content, run) }
+        let entry_at = table.len()
+        table.push_bytes(original.entry)
+        table.put_u64_le(entry_at + 8, at)
+        at += original.len
+    }
+    let head = std.bytes.Bytes.from_vec(header.to_vec())
+    head.put_u32_le(WIM_HEAD_FLAGS, std.bytes.load_u32_le(header, WIM_HEAD_FLAGS) | WIM_SPANNED)
+    let xml_at = at + table.len()
+    put_slot(mut head, WIM_HEAD_TABLE, table.len(), at)
+    put_slot(mut head, WIM_HEAD_XML, xml.len(), xml_at)
+    for i in 0..(WIM_HEAD_UNUSED - WIM_HEAD_BOOT) / 4 { head.put_u32_le(WIM_HEAD_BOOT + i * 4, 0) }
+    let hashes = (xml_at - WIM_HEADER + std.num.max(span, 1) - 1) / std.num.max(span, 1)
+    let integrity_len = if span == 0 { 0 } else { INTEGRITY_HEAD + hashes * SHA1_LEN }
+    if span > 0 { put_slot(mut head, WIM_HEAD_INTEGRITY, integrity_len, xml_at + xml.len()) }
+    Part { header: head.into_vec(), content: move content, table: table.into_vec(), xml: xml.to_vec(), span, integrity_len }
+}
+
+/// Walks a file's runs from front to back, so that finding many resources in a row stays quick.
+@derive(Copy)
+struct Seeker { index: u64, passed: u64 }
+
+fn Seeker.find(mut seeker: Seeker, runs: [Run], at: u64, len: u64, mut left: Allowance) -> Vec<Run> fails { Unusable } {
+    if at < seeker.passed {
+        seeker.index = 0
+        seeker.passed = 0
+    }
+    while seeker.index < runs.len() && seeker.passed + runs[seeker.index].len <= at {
+        left.spend(1, 0)?
+        seeker.passed += runs[seeker.index].len
+        seeker.index += 1
+    }
+    cut(runs[seeker.index..], at - seeker.passed, len, mut left)?
+}
+
+priv fn put_slot(mut head: std.bytes.Bytes, slot_at: u64, len: u64, at: u64) {
+    head.put_u64_le(slot_at, len | (WIM_IS_METADATA.to_u64() << 56))
+    head.put_u64_le(slot_at + 8, at)
+    head.put_u64_le(slot_at + 16, len)
+}
+
+priv fn number_part(mut part: Part, number: u64, count: u64) {
+    let head = std.bytes.Bytes.from_vec(std.mem.take(mut part.header))
+    head.put_u16_le(WIM_HEAD_PART, number.to_u16())
+    head.put_u16_le(WIM_HEAD_PARTS, count.to_u16())
+    part.header = head.into_vec()
+    let table = std.bytes.Bytes.from_vec(std.mem.take(mut part.table))
+    for i in 0..table.len() / WIM_RESOURCE { table.put_u16_le(i * WIM_RESOURCE + 24, number.to_u16()) }
+    part.table = table.into_vec()
+}
+
+/// Hashes a part as it is written, for the integrity list at its end.
+struct Tally { span: u64, covered: u64, hasher: std.crypto.Sha1, hashes: std.bytes.Bytes }
+
+fn Tally.new(span: u64) -> Tally { Tally { span, covered: 0, hasher: std.crypto.Sha1.new(), hashes: std.bytes.Bytes.new() } }
+
+fn Tally.add(mut tally: Tally, bytes: [u8]) {
+    if tally.span == 0 { return }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let taken = std.num.min(tally.span - tally.covered, bytes.len() - at)
+        tally.hasher.update(bytes[at..at + taken])
+        tally.covered += taken
+        at += taken
+        if tally.covered == tally.span { tally.close_span() }
+    }
+}
+
+priv fn Tally.close_span(mut tally: Tally) {
+    if tally.covered == 0 { return }
+    tally.hashes.push_bytes(tally.hasher.finish())
+    tally.hasher = std.crypto.Sha1.new()
+    tally.covered = 0
+}
+
+/// The finished integrity list, empty when the WIM had none.
+fn Tally.finish(mut tally: Tally) -> Vec<u8> {
+    if tally.span == 0 { return [] }
+    tally.close_span()
+    let list = std.bytes.Bytes.new()
+    list.push_u32_le((INTEGRITY_HEAD + tally.hashes.len()).to_u32())
+    list.push_u32_le((tally.hashes.len() / SHA1_LEN).to_u32())
+    list.push_u32_le(tally.span.to_u32())
+    list.push_bytes(tally.hashes.view_of())
+    list.into_vec()
+}

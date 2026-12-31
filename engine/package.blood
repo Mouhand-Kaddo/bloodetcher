@@ -1,0 +1,15 @@
+Package {
+    name: "engine"
+    ffi: Ffi { symbols: ["capget", "capset"] }
+    deps: [
+        Dep { name: "etch" }
+        Dep { name: "drives" }
+        Dep { name: "source" }
+        Dep { name: "winstick" }
+        Dep { name: "setupanswers" }
+        Dep { name: "blank" }
+        Dep { name: "xz", source: .Blood }
+        Dep { name: "win", allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "windisc" }]
+}

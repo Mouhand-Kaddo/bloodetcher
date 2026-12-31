@@ -1,0 +1,336 @@
+namespace engine
+
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+priv const MEBIBYTE: u64 = 1_048_576
+priv const CHUNK_BYTES: u64 = MEBIBYTE
+priv const FIRST_SETTLE_BYTES: u64 = 4 * MEBIBYTE
+priv const SECTOR_BYTES: u64 = 4096
+priv const MAX_SETTLE_BYTES: u64 = 64 * MEBIBYTE
+priv const QUICK_SETTLE_NS: u64 = 50_000_000
+priv const SLOW_SETTLE_NS: u64 = 200_000_000
+priv const TICK_NS: u64 = 50_000_000
+priv const REPORT_NS: u64 = 100_000_000
+priv const NOT_BLANKED: str = "Do not use this drive: it may look finished, but it is not. Erase it first."
+priv const SWAPPED: str = "The card or drive was swapped or unplugged. Nothing more was written to it."
+priv const SWAPPED_MIDWAY: str = "$SWAPPED Do not use the one you started with: it is not finished."
+priv const SWAPPED_WHILE_SAVING: str = "The card or drive was swapped or unplugged, so no file was made. Leave it in and start again."
+priv const TOO_BIG: str = "The image is bigger than this drive. Pick a larger drive."
+
+/// A drive that passed every check and is open for writing.
+pub linear struct Opened {
+    pub index: u64
+    pub drive: etch.Drive
+    pub fd: std.os.Fd
+    pub is_direct: bool
+    pub sector: Option<u64> = .None
+}
+
+/// Closes a drive that will not be written after all.
+pub fn Opened.dismiss(move opened: Opened) needs { std.sys.Fs } {
+    let Opened { fd, .. } = move opened
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// One ring buffer, aligned so a drive can take it without a copy.
+@align(4096)
+pub struct Slab { bytes: [u8; 1048576] }
+
+/// A ring buffer on the heap.
+pub struct Buffer { priv slabs: Vec<Slab> }
+
+/// A zeroed ring buffer.
+pub fn Buffer.new() -> Buffer { Buffer { slabs: Vec.filled(1, Slab { bytes: [0; 1048576] }) } }
+
+/// Copies `bytes` in at `at`.
+pub fn Buffer.fill(mut buffer: Buffer, at: u64, bytes: [u8]) {
+    let _ = std.slice.copy_bytes(mut buffer.slabs[0].bytes[at..at + bytes.len()], bytes)
+}
+
+/// Zeroes from `at` to the end of its sector.
+pub fn Buffer.pad(mut buffer: Buffer, at: u64) {
+    for i in at..round_to_sector(at) { buffer.slabs[0].bytes[i] = 0 }
+}
+
+/// Zeroes from `from` to `to`.
+pub fn Buffer.wipe(mut buffer: Buffer, from: u64, to: u64) {
+    if from < to { std.slice.fill(mut buffer.slabs[0].bytes[from..to], 0u8) }
+}
+
+/// Zeroes the first `len` bytes.
+pub fn Buffer.clear(mut buffer: Buffer, len: u64) { buffer.wipe(0, len) }
+
+/// The first `len` bytes.
+pub fn Buffer.view_to(buffer: Buffer, len: u64) -> [u8] from { buffer } { buffer.slabs[0].bytes[0..len] }
+
+priv fn round_to_sector(len: u64) -> u64 { (len + SECTOR_BYTES - 1) / SECTOR_BYTES * SECTOR_BYTES }
+
+priv struct Chunk { offset: u64, len: u64, body: Buffer, digest: u64 }
+
+priv linear enum Parcel { Full { chunk: Shared<Chunk> }, End }
+
+priv fn recycle(move chunk: Shared<Chunk>, empties: std.sync.Sink<Buffer>) {
+    Shared.release_with(move chunk) { move last =>
+        let Chunk { body, .. } = move last
+        let _unwanted = empties.send(move body)
+    }
+}
+
+priv fn discard(move parcel: Parcel, empties: std.sync.Sink<Buffer>) {
+    match move parcel {
+        .Full { chunk } => recycle(move chunk, empties)
+        .End => {}
+    }
+}
+
+/// What every drive of a job goes through.
+@derive(Copy, Eq, Show)
+pub struct Plan { total: u64, verify: bool, eject: bool, rate: u64, readers: u64, is_full: bool = false, is_saving: bool = false }
+
+/// Why a drive stopped early.
+@derive(Eq, Show)
+pub enum Setback { Broken { message: str }, Swapped, Stopped, Abandoned }
+
+/// One drive, its thread's inbox and the plan for it.
+pub linear struct Lane {
+    index: u64
+    drive: etch.Drive
+    fd: Shared<std.os.Fd>
+    is_direct: bool
+    sector: Option<u64>
+    plan: Plan
+    stick: Shared<Option<winstick.Stick>>
+    inbox: std.sync.Channel<Parcel>
+    empties: std.sync.Sink<Buffer>
+    desk: Desk
+}
+
+/// Closes the drive and hands every waiting buffer back.
+pub fn Lane.abandon(move lane: Lane) needs { std.sys.Fs } {
+    let Lane { fd, stick, inbox, empties, desk, .. } = move lane
+    close_shared(move fd)
+    Shared.release(move stick)
+    std.sync.Channel.close_drain(move inbox) { move parcel => discard(move parcel, empties) }
+    std.sync.Sink.release(move empties)
+    desk.release()
+}
+
+priv fn close_shared(move fd: Shared<std.os.Fd>) needs { std.sys.Fs } {
+    Shared.release_with(move fd) { move last => std.sys.Fs.close_quiet(move last) }
+}
+
+@derive(Copy)
+priv struct Settling { from: u64 = 0, span: u64 = FIRST_SETTLE_BYTES }
+
+/// A lane for work that brings its own data instead of taking it from a ring.
+priv fn lone_lane(move opened: Opened, plan: Plan, desk: Desk) -> Lane {
+    let Opened { index, drive, fd, is_direct, sector } = move opened
+    let unused: std.sync.Channel<Buffer> = std.sync.Channel.new(0)
+    let empties = unused.sink()
+    std.sync.Channel.release(move unused)
+    Lane {
+        index, drive: move drive, fd: Shared.new(move fd), is_direct, sector, plan, stick: Shared.new(Option<winstick.Stick>.None)
+        inbox: std.sync.Channel.new(0), empties: move empties, desk: desk.share()
+    }
+}
+
+priv fn tend(move lane: Lane) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Threads, Media } {
+    see_through(move lane) { (at_work: Lane, mut gauge: Gauge) -> Result<(), Setback> => try put_image(at_work, mut gauge) }
+}
+
+/// Does `work` on a drive, then closes the drive and reports how it ended.
+priv fn see_through(move lane: Lane, work: |Lane, mut Gauge| -> Result<(), Setback> from {}) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, Media } {
+    see_through_and(move lane, work, { _ => .Ok(()) })
+}
+
+/// `see_through` with a last step once the drive is closed.
+priv fn see_through_and(move lane: Lane, work: |Lane, mut Gauge| -> Result<(), Setback> from {}, once_closed: |etch.Drive| -> Result<(), Setback> from {}) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, Media } {
+    let index = lane.index
+    let gauge = Gauge { target: index, total: lane.plan.total, rate: lane.plan.rate }
+    let setback = settle_account(lane, work(lane, mut gauge).err(), gauge.has_touched)
+    let is_saving = lane.plan.is_saving
+    let desk = lane.desk.share()
+    let drive = lane.drive.clone()
+    let wants_eject = lane.plan.eject
+    lane.abandon()
+    if setback.is_none() { setback = once_closed(drive).err() }
+    match setback {
+        .None => {
+            desk.settle(index, .Succeeded)
+            if wants_eject { eject_or_warn(drive) }
+            gauge.enter(.Done, gauge.total, desk)
+        }
+        .Some(.Broken { message }) => report_failure(desk, drive, mut gauge, message)
+        .Some(.Swapped) => report_failure(desk, drive, mut gauge, if is_saving { SWAPPED_WHILE_SAVING } else if gauge.has_touched { SWAPPED_MIDWAY } else { SWAPPED })
+        .Some(.Abandoned) if !desk.is_stopped() => {
+            desk.settle(index, .Failed)
+            gauge.enter(.Failed, gauge.bytes, desk)
+        }
+        .Some(.Stopped | .Abandoned) => {
+            desk.settle(index, .Cancelled)
+            gauge.enter(.Cancelled, gauge.bytes, desk)
+        }
+    }
+    desk.release()
+}
+
+priv fn report_failure(desk: Desk, drive: etch.Drive, mut gauge: Gauge, message: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if desk.has_ended(gauge.target) { std.sys.Stdio.eprintln("${drive.path}: $message") }
+    gauge.enter(.Failed, gauge.bytes, desk)
+    desk.fail_target(gauge.target, message)
+}
+
+/// How the work on a drive really ended. What was left unfinished is blanked, but never on a card that took its place.
+priv fn settle_account(lane: Lane, setback: Option<Setback>, has_touched: bool) -> Option<Setback> needs { std.sys.Fs, Media } {
+    let sequence = lane.drive.sequence
+    let .Some(first) = setback else {
+        return if has_touched && (try confront(lane.fd, sequence)).is_err() { .Some(.Swapped) } else { .None }
+    }
+    let cause = cause_of(first, lane.fd, sequence)
+    if !has_touched || cause is .Swapped { return .Some(cause) }
+    let is_same = (try confront(lane.fd, sequence)).is_ok()
+    if !is_same || (lane.fd.with { fd => blank_ends(fd, sequence, lane.drive.size) }) { return .Some(cause) }
+    .Some(cause_of(left_unsafe(cause), lane.fd, sequence))
+}
+
+/// Blanks where a drive's boot sector, partition table and spare table are, so that an unfinished drive cannot pass for a finished one.
+/// Stops at the first refusal, so that a drive which is gone does not keep anyone waiting.
+priv fn blank_ends(fd: std.os.Fd, sequence: u64, capacity: u64) -> bool needs { std.sys.Fs, Media } {
+    let buffer = Buffer.new()
+    let head = std.num.min(MEBIBYTE, capacity)
+    let tail = std.num.min(MEBIBYTE, capacity - head)
+    (try write_at(fd, sequence, 0, buffer.view_to(head))).is_ok() && (try write_at(fd, sequence, capacity - tail, buffer.view_to(tail))).is_ok()
+        && (try std.sys.Fs.sync(fd, .Stable)).is_ok()
+}
+
+priv fn left_unsafe(setback: Setback) -> Setback {
+    .Broken { message: if setback is .Broken { message } { "$message $NOT_BLANKED" } else { NOT_BLANKED } }
+}
+
+priv fn eject_or_warn(drive: etch.Drive) needs { std.sys.Process, std.sys.Stdio } {
+    try { drives.eject(drive)? } catch { drives.Unavailable { message } => std.sys.Stdio.eprintln(message) }
+}
+
+priv fn put_image(lane: Lane, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, std.sys.Threads, Media } fails { Setback } {
+    check_sectors(lane.drive, lane.sector, lane.stick.with { planned => planned.is_some() })?
+    let digests = write_image(lane, mut gauge)?
+    let written = gauge.bytes
+    if lane.plan.is_full { blank_rest(lane, written, mut gauge)? }
+    gauge.total = written
+    gauge.enter(.Flushing, written, lane.desk)
+    flush(lane.fd, .Stable, written)?
+    lane.fd.with { fd => forget_cached(fd, 0, 0) }
+    if lane.plan.verify {
+        gauge.enter(.Verifying, 0, lane.desk)
+        verify_image(lane, move digests, written, mut gauge)?
+    }
+    finish_stick(lane)?
+}
+
+/// Overwrites everything after the first `written` bytes, so that nothing of what was on the drive is left.
+priv fn blank_rest(lane: Lane, written: u64, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let blank = Buffer.new()
+    let tuner = Tuner {}
+    let settling = Settling { from: written }
+    let capacity = lane.drive.size
+    let at = std.num.min(round_to_sector(written), capacity)
+    gauge.total = capacity
+    confront(lane.fd, lane.drive.sequence)?
+    while at < capacity {
+        let len = std.num.min(MEBIBYTE, capacity - at)
+        write_body(lane.fd, lane.drive.sequence, at, blank.view_to(len), len, mut tuner, mut gauge, lane.desk)?
+        at += len
+        if !lane.is_direct { settle(lane.fd, mut settling, at)? }
+    }
+}
+
+priv fn write_image(lane: Lane, mut gauge: Gauge) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let digests: Vec<u64> = []
+    let settling = Settling {}
+    let tuner = Tuner {}
+    gauge.enter(.Writing, 0, lane.desk)
+    loop {
+        match lane.inbox.recv_timeout(TICK_NS) {
+            .Ok(parcel) => match move parcel {
+                .Full { chunk } => {
+                    let written = chunk.with { full =>
+                        digests.push(full.digest)
+                        try write_chunk(lane, full, mut tuner, mut gauge)
+                    }
+                    recycle(move chunk, lane.empties)
+                    written?
+                }
+                .End => break
+            }
+            .Err(.Timeout) => gauge.tick(lane.desk)?
+            .Err(.Closed) => fail Setback.Abandoned
+        }
+        if !lane.is_direct { settle(lane.fd, mut settling, gauge.bytes)? }
+    }
+    digests
+}
+
+priv fn write_chunk(lane: Lane, chunk: Chunk, mut tuner: Tuner, mut gauge: Gauge) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let capacity = lane.drive.size
+    if chunk.offset > capacity || chunk.len > capacity - chunk.offset { fail Setback.Broken { message: TOO_BIG } }
+    let stored = stored_len(lane.drive, chunk.offset, chunk.len)
+    write_body(lane.fd, lane.drive.sequence, chunk.offset, chunk.body.view_to(stored), chunk.len, mut tuner, mut gauge, lane.desk)?
+}
+
+/// Writes `body` at `offset` in the transfer size that suits the drive, and counts `counted` bytes of it as progress.
+priv fn write_body(shared: Shared<std.os.Fd>, sequence: u64, offset: u64, body: [u8], counted: u64, mut tuner: Tuner, mut gauge: Gauge, desk: Desk) needs { std.sys.Fs, std.sys.Clock, Media } fails { Setback } {
+    let is_paced = gauge.rate > 0
+    let stride = if is_paced { paced_stride(gauge.rate) } else { tuner.stride() }
+    if !gauge.has_touched { confront(shared, sequence)? }
+    gauge.has_touched = true
+    let began = std.sys.Clock.now()
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + stride, body.len())
+        (shared.with { fd => try write_at(fd, sequence, offset + at, body[at..end]) })?
+        gauge.advance(std.num.min(end, counted) - at, desk)?
+        at = end
+    }
+    if !is_paced { tuner.learn(body.len(), std.sys.Clock.now() - began) }
+}
+
+priv fn stored_len(drive: etch.Drive, offset: u64, len: u64) -> u64 {
+    if drive.practice { len } else { std.num.min(round_to_sector(len), drive.size - offset) }
+}
+
+/// The only way to a drive for anything that is written to it: what is in it now has to be the disk that was confirmed.
+priv fn write_at(fd: std.os.Fd, sequence: u64, at: u64, bytes: [u8]) needs { std.sys.Fs, Media } fails { Setback } {
+    if !is_same_disk(fd, sequence) { fail Setback.Swapped }
+    let _ = std.sys.Fs.write_at(fd, at, bytes) catch { std.sys.IoError { .. } => fail stopped_accepting(at) }
+}
+
+priv fn flush(shared: Shared<std.os.Fd>, how: std.os.SyncMode, at: u64) needs { std.sys.Fs } fails { Setback } {
+    let is_flushed = shared.with { fd => (try std.sys.Fs.sync(fd, how)).is_ok() }
+    if !is_flushed { fail stopped_accepting(at) }
+}
+
+priv fn stopped_accepting(at: u64) -> Setback {
+    .Broken { message: "The drive stopped accepting data at ${at / MEBIBYTE} MB. Plug it in again and retry, or use another drive." }
+}
+
+priv fn settle(shared: Shared<std.os.Fd>, mut settling: Settling, written: u64) needs { std.sys.Fs, std.sys.Clock } fails { Setback } {
+    if written - settling.from < settling.span { return }
+    let began = std.sys.Clock.now()
+    flush(shared, .Ordered, settling.from)?
+    let took = std.sys.Clock.now() - began
+    shared.with { fd => forget_cached(fd, settling.from, written - settling.from) }
+    settling.from = written
+    if took < QUICK_SETTLE_NS { settling.span = std.num.min(settling.span * 2, MAX_SETTLE_BYTES) }
+    if took > SLOW_SETTLE_NS { settling.span = std.num.max(settling.span / 2, FIRST_SETTLE_BYTES) }
+}
+
+priv fn forget_cached(fd: std.os.Fd, offset: u64, len: u64) needs { std.sys.Fs } {
+    let _advisory = try std.sys.advise_file(fd.borrow(), offset, len, .DontNeed)
+}
+
+priv fn unreadable_at(at: u64) -> Setback {
+    .Broken { message: "The drive could not be read back at ${at / MEBIBYTE} MB. Plug it in again and retry, or use another drive." }
+}
+
+priv fn mismatch_at(at: u64) -> Setback {
+    .Broken { message: "The drive does not match the image at ${at / MEBIBYTE} MB. It may be worn out or fake. Try another drive." }
+}
