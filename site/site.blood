@@ -1,7 +1,7 @@
 /// The website. `site.main FROM TO VERSION` writes every page into the folder TO, with the style of the folder FROM and downloads of the release VERSION.
 namespace site
 
-pub fn pages(version: str) -> Vec<Page> { [home(version), live_usb(), windows_to_go(), windows_usb_on_linux(), compare(), for_blood_developers()] }
+pub fn pages(version: str) -> Vec<Page> { [home(version), live_usb(), windows_to_go(), windows_usb_on_linux(), compare()] }
 
 /// Style rules without the line breaks and the spaces that start each line.
 priv fn tight(style: str) -> str {
